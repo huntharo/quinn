@@ -170,3 +170,5 @@ The defect was reproducible with a raw IPv4 loopback socket in the same guest. W
 | mixed | tx-batch | 1286.31 | 0.819 | 0.295 / 0.158 | 0.295 / 0.071 | 1.261 / 2.193 | 1037 / 157 |
 
 The first round shows a jumbo correctness problem as well as a performance gap. The large-batch candidate combines the byte ceiling with larger sends and a larger driver budget. The isolated ceiling arm is needed to attribute the change. These initial results do not establish a repeatable win at ordinary MTUs or justify raising the driver budget.
+
+The userspace send-readiness candidate in `target/perf-pwr569/send-readiness.patch` avoids creating a fresh writability future and cloning the shared socket on successful nonblocking sends. A blocked send creates a future once and retains it until readiness or an error. The staged test covers the initial `WouldBlock`, a suspended readiness future, and two subsequent successful sends. The candidate still needs a build, a backpressure test run, and a separate A/B.
