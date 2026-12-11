@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Run a randomized, paired matrix of separate-process transport benchmarks on Unix."""
+
+import argparse
+import itertools
+import json
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def wait_until(check, deadline):
+    while True:
+        value = check()
+        if value is not None:
+            return value
+        if time.monotonic() >= deadline:
+            raise TimeoutError("transport process timed out")
+        time.sleep(0.01)
+
+
+class Process:
+    def __init__(self, command, log):
+        self.log = log
+        # Files avoid output-pipe capacity limits and preserve diagnostics on failure.
+        with log.open("w") as output:
+            self.child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+
+    def address(self, deadline):
+        def check():
+            lines = self.log.read_text().splitlines()
+            if lines and lines[0].startswith("ready "):
+                return lines[0].split()[1]
+            if self.child.poll() is not None:
+                raise RuntimeError(f"process exited before ready: {lines}")
+            return None
+
+        return wait_until(check, deadline)
+
+    def metrics(self, deadline):
+        def check():
+            pid, status, usage = os.wait4(self.child.pid, os.WNOHANG)
+            if pid == 0:
+                return None
+            self.child.returncode = os.waitstatus_to_exitcode(status)
+            if self.child.returncode != 0:
+                raise RuntimeError(f"process failed: {self.log.read_text()}")
+            return {
+                "user_s": usage.ru_utime,
+                "system_s": usage.ru_stime,
+                "peak_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+            }
+
+        return wait_until(check, deadline)
+
+    def stop(self):
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait()
+
+    def values(self, key, fields):
+        for line in self.log.read_text().splitlines():
+            name, *values = line.split()
+            if name == key:
+                return dict(zip(fields.split(), map(int, values), strict=True))
+        raise RuntimeError(f"missing {key}: {self.log.read_text()}")
+
+
+def trial(args, run, directory):
+    name, binary, workers, ack, scenario, mtu = run
+    bulk = scenario != "loss"
+    mib = args.mib if bulk else args.loss_mib
+    command = [binary]
+    options = [
+        "--mib", str(mib), "--cert", directory / "cert.der",
+        "--mtu", str(mtu), "--workers", str(workers),
+    ]
+    if scenario == "mixed":
+        options += ["--probe-ms", str(args.probe_ms)]
+    if ack != "default":
+        options += ["--ack-threshold", ack]
+    if scenario == "tcp":
+        options += ["--tcp"]
+    processes = []
+    profilers = []
+    deadline = time.monotonic() + args.timeout
+    try:
+        server = Process(command + ["server", "127.0.0.1:0"] + options, directory / "server")
+        processes.append(server)
+        address = server.address(deadline)
+        if not bulk:
+            relay = Process(
+                command + ["relay", address, "--drop-every", str(args.drop_every)],
+                directory / "relay",
+            )
+            processes.append(relay)
+            address = relay.address(deadline)
+        client = Process(command + ["client", address] + options, directory / "client")
+        processes.append(client)
+        if args.sample_dir:
+            for role, process in (("client", client), ("server", server)):
+                output = args.sample_dir / f"{name}-{scenario}-{mtu}-{role}.txt"
+                profilers.append(subprocess.Popen(
+                    ["/usr/bin/sample", str(process.child.pid), "2", "1", "-file", output]
+                ))
+        result = {
+            "variant": name, "workers": workers, "ack_threshold": ack,
+            "scenario": scenario, "mtu": mtu,
+            "client": client.metrics(deadline), "server": server.metrics(deadline),
+            **client.values("transfer", "bytes wall_ns"),
+        }
+        if scenario == "mixed":
+            result.update(client.values("probe", "probes missed p50_ns p99_ns"))
+        if scenario != "tcp":
+            for peer, proc in (("client", client), ("server", server)):
+                stats = proc.values("quic", "actual_mtu tx rx tx_ios acks lost congestion")
+                if stats["actual_mtu"] != mtu:
+                    raise RuntimeError(f"{peer} used MTU {stats['actual_mtu']}, expected {mtu}")
+                result[peer].update(stats)
+        return result
+    finally:
+        for proc in processes:
+            proc.stop()
+        for proc in profilers:
+            proc.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", nargs=4, action="append", metavar=("NAME", "BINARY", "WORKERS", "ACK"))
+    parser.add_argument("--tcp", type=Path, help="Add a TLS/TCP loopback bulk reference")
+    parser.add_argument("--scenario", choices=["bulk", "mixed", "loss"], nargs="+", default=["bulk", "mixed", "loss"])
+    parser.add_argument("--mtu", nargs="+", type=int, default=[1280, 1452, 8192])
+    parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--seed", type=int, default=569)
+    parser.add_argument("--mib", type=int, default=256)
+    parser.add_argument("--loss-mib", type=int, default=32)
+    parser.add_argument("--drop-every", type=int, default=100)
+    parser.add_argument("--probe-ms", type=int, default=2)
+    parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--sample-dir", type=Path, help="Save macOS sample profiles for a separate, untimed run")
+    args = parser.parse_args()
+    if not args.variant and not args.tcp:
+        parser.error("at least one --variant or --tcp is required")
+    if args.sample_dir:
+        args.sample_dir.mkdir(parents=True, exist_ok=True)
+        args.rounds = 0
+    matrix = [
+        (name, Path(binary).resolve(), int(workers), ack, scenario, mtu)
+        for (name, binary, workers, ack), scenario, mtu in
+        itertools.product(args.variant or [], args.scenario, args.mtu)
+    ]
+    if args.tcp:
+        matrix.append(("tcp-tls", args.tcp.resolve(), 0, "default", "tcp", 8192))
+    rng = random.Random(args.seed)
+    for number in range(args.rounds + 1):
+        rng.shuffle(matrix)
+        for order, run in enumerate(matrix):
+            with tempfile.TemporaryDirectory(prefix="quinn-transport-") as tmp:
+                result = trial(args, run, Path(tmp))
+            if number:
+                print(json.dumps({"round": number, "order": order, "seed": args.seed, **result}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

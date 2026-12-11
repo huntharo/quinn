@@ -387,6 +387,7 @@ dependencies = [
  "clap",
  "hdrhistogram",
  "quinn",
+ "quinn-udp",
  "rcgen",
  "rustls",
  "tokio",

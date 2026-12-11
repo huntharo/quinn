@@ -18,6 +18,25 @@ use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpSenderHelper, UdpSenderHelpe
 #[derive(Debug)]
 pub struct TokioRuntime;
 
+impl TokioRuntime {
+    /// Wrap a UDP socket after applying platform-specific UDP options.
+    ///
+    /// The callback runs after Quinn's socket initialization and before Tokio
+    /// registers the socket for I/O.
+    pub fn wrap_udp_socket_with(
+        &self,
+        sock: std::net::UdpSocket,
+        configure: impl FnOnce(&std::net::UdpSocket, &udp::UdpSocketState) -> io::Result<()>,
+    ) -> io::Result<Box<dyn AsyncUdpSocket>> {
+        let inner = udp::UdpSocketState::new((&sock).into())?;
+        configure(&sock, &inner)?;
+        Ok(Box::new(Arc::new(UdpSocketInner {
+            inner,
+            io: tokio::net::UdpSocket::from_std(sock)?,
+        })))
+    }
+}
+
 impl Runtime for TokioRuntime {
     fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
         Box::pin(sleep_until(t.into()))
@@ -28,10 +47,7 @@ impl Runtime for TokioRuntime {
     }
 
     fn wrap_udp_socket(&self, sock: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
-        Ok(Box::new(Arc::new(UdpSocketInner {
-            inner: udp::UdpSocketState::new((&sock).into())?,
-            io: tokio::net::UdpSocket::from_std(sock)?,
-        })))
+        self.wrap_udp_socket_with(sock, |_, _| Ok(()))
     }
 
     fn now(&self) -> Instant {

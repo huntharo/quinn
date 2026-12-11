@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+fast-apple-datapath = ["dep:quinn-udp", "quinn-udp/fast-apple-datapath"]
+
 [dependencies]
 anyhow = { workspace = true }
 bytes = { workspace = true }
@@ -13,9 +16,12 @@ hdrhistogram = { workspace = true }
 quinn = { path = "../quinn", features = ["ring"] }
 rcgen = { workspace = true }
 rustls = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+quinn-udp = { path = "../quinn-udp", optional = true }
 
 [lints]
 workspace = true
