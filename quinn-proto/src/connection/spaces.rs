@@ -369,26 +369,26 @@ impl Retransmits {
     }
 
     pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
-        !self.max_data
-            && !(self.data_blocked && streams.can_send_data_blocked())
-            && !self.max_stream_id.into_iter().any(|x| x)
-            && !self.streams_blocked.into_iter().any(|x| x)
-            && self.reset_stream.is_empty()
-            && self.stop_sending.is_empty()
-            && self
+        !(self.max_data
+            || (self.data_blocked && streams.can_send_data_blocked())
+            || self.max_stream_id.into_iter().any(|x| x)
+            || self.streams_blocked.into_iter().any(|x| x)
+            || !self.reset_stream.is_empty()
+            || !self.stop_sending.is_empty()
+            || self
                 .max_stream_data
                 .iter()
-                .all(|&id| !streams.can_send_flow_control(id))
-            && self
+                .any(|&id| streams.can_send_flow_control(id))
+            || self
                 .stream_data_blocked
                 .iter()
-                .all(|&id| streams.stream_data_blocked_limit(id).is_none())
-            && self.crypto.is_empty()
-            && self.new_cids.is_empty()
-            && self.retire_cids.is_empty()
-            && !self.ack_frequency
-            && !self.handshake_done
-            && self.new_tokens.is_empty()
+                .any(|&id| streams.stream_data_blocked_limit(id).is_some())
+            || !self.crypto.is_empty()
+            || !self.new_cids.is_empty()
+            || !self.retire_cids.is_empty()
+            || self.ack_frequency
+            || self.handshake_done
+            || !self.new_tokens.is_empty())
     }
 
     /// Ensure `pending_retired` cannot grow without bound
