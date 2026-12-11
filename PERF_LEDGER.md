@@ -247,3 +247,9 @@ The LinuxKit ARM64 userspace cohort used `sh target/perf-pwr569/run-paired.sh li
 | 1452 | mixed | tx-eligibility | 1060.97 | 1.194 | 0.512 / 0.121 | 0.468 / 0.128 | 11.91 / 11.79 | 1.123 / 1.760 | 2847 / 48 |
 
 At 1,280 B mixed load, send-readiness improved median paired throughput by 52.30% and lowered combined CPU by 9.91%. At 1,452 B bulk, paired throughput fell 24.13% and CPU rose 18.93%. Its median missed probes rose from zero to three at 1,452 B mixed load. TX eligibility improved 1,280 B paired mixed throughput by 38.06% and CPU by 12.51%. Its paired changes varied across workloads, including 6.00% lower throughput and 4.94% higher CPU under relay loss at 1,280 B. Neither userspace candidate was applied.
+
+## macOS smoke and confirmation scope
+
+The exclusive macOS smoke run recorded all 72 cases. Seven arms completed all nine MTU and workload combinations. The ACK threshold 10 arm completed the six 1,280 and 1,452 B cases, and each of its three 8,192 B trials hit the eight-second watchdog. In the three failing cases the server reported readiness and the client never reported completing the transfer. This isolates the failure to the tested jumbo and ACK configuration without identifying the cause inside the socket or protocol driver. The earlier all-variant warm-up timeout had no per-trial diagnostics, so its exact failing arm is unknown.
+
+The seven-round confirmation in `target/perf-pwr569/run-macos-seven.sh` uses 128 MiB for bulk and mixed, 8 MiB under relay loss, and a separate discarded warm-up per matrix. It retains ACK threshold 10 at the two ordinary MTUs, excludes it from the jumbo matrix, and includes a same-host TLS/TCP bulk reference. Failed cases are retained with peer logs.
