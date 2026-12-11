@@ -127,7 +127,7 @@ The first macOS screening run returned a peer timeout during warm-up before reco
 
 ## Windows EC2 M28 reference
 
-Operator telemetry for Riser commit `c10f5d7` used a 64 MiB Linux-to-Windows QUIC download at 24 ms RTT on Windows Server 2022, `t3.xlarge`. In the split sample, `Get-Process riserd` measured 11.72 ms/MiB on the server. User time was 6.84 ms/MiB (58.3%) and privileged time was 4.88 ms/MiB (41.7%). The five-round QUIC median was 87.23 MiB/s and 10.99 server ms/MiB, with 2.34 client ms/MiB. The same-machine Riser TCP AES-128-GCM reference was 144.36 MiB/s and 3.42 server ms/MiB. Each QUIC CPU component in the split sample independently exceeded the TCP server total. Process counters separate accounting modes. Function-level attribution needs its own profile.
+Operator telemetry for Riser commit `c10f5d7` used a 64 MiB Linux-to-Windows QUIC download at 24 ms RTT on Windows Server 2022, `t3.xlarge`. In the split sample, `Get-Process riserd` measured 11.72 ms/MiB on the server. User time was 6.84 ms/MiB (58.3%) and privileged time was 4.88 ms/MiB (41.7%). The five-round QUIC median was 87.23 MiB/s and 10.99 server ms/MiB, with 2.34 client ms/MiB. The Riser TCP AES-128-GCM reference on the same Linux-to-Windows path was 144.36 MiB/s and 3.42 server ms/MiB. Each QUIC CPU component in the split sample independently exceeded the TCP server total. Process counters separate accounting modes. Function-level attribution needs its own profile.
 
 The peer advertised `max_udp_payload_size=1472` and the path used 1,452 B, with zero recorded losses and congestion events. The Windows socket advertised a GSO capability of 512 segments and a receive buffer sizing factor of 64. The connection driver still limits a transmit to 10 segments in the baseline. The Linux client received 54,898 datagrams over 6,107 batches and sent 5,670 UDP datagrams, or 88.59 datagrams/MiB, with one datagram per transmit. `udp_tx.datagrams` counts every outbound datagram. `frame_tx.acks` counts ACK frames, including bundled ACKs. For the next ACK-frequency comparison, use both counters and the Windows server's `frame_rx.acks`, user and privileged CPU, throughput, and loss. Socket capability figures give bounds. Actual per-operation batching comes from measured datagrams and I/O counts.
 
@@ -135,7 +135,7 @@ The native candidate under test is `6bdb62df`. For the next userspace ablation, 
 
 ## Native Windows Server 2022 candidate results
 
-The coordinator ran commit `6bdb62df668e1428e8c932905786c0fa7f79d040` on EC2 `t3.xlarge` with 128 MiB transfers and ring AES-128-GCM. The matrix used five randomized rounds, one discarded warm-up, and seed 569. Native tests passed 62/62 across `cargo test --locked -p quinn-udp` (14/14) and `cargo test --locked -p quinn-proto mtu` (48/48), including the short-final segment, malformed metadata, and MTU search cases. These transport benchmark results are separate from the 24 ms Riser M28 reference.
+The Riser coordinator ran commit `6bdb62df668e1428e8c932905786c0fa7f79d040` on a single Windows Server 2022 EC2 `t3.xlarge`, with 128 MiB transfers over IPv4 loopback and ring AES-128-GCM. The Windows benchmark script starts both peers as separate `transport.exe` processes. The server binds to `127.0.0.1` and the client connects to that address. The matrix used five randomized rounds, one discarded warm-up, and seed 569. Native tests passed 62/62 across `cargo test --locked -p quinn-udp` (14/14) and `cargo test --locked -p quinn-proto mtu` (48/48), including the short-final segment, malformed metadata, and MTU search cases. The 24 ms Riser M28 reference used two EC2 machines and the Riser client and server. Cross-host Riser validation of this Quinn candidate remains pending.
 
 | Arm | MiB/s [p25–p75] | Combined ms/MiB | Server user / kernel | Client user / kernel | Server MTU / TX datagrams / RX datagrams / TX operations / ACK frames / lost packets / congestion events | Probes server / client |
 |---|---:|---:|---:|---:|---|---:|
@@ -220,3 +220,30 @@ The LinuxKit ARM64 matrix used `sh target/perf-pwr569/run-paired.sh linux-normal
 | host | tcp | tcp-tls | 3114.21 | 0.463 | 0.168 / 0.075 | 0.166 / 0.059 | 11.78 / 11.78 | — | — |
 
 The larger TX batch reduced median server TX operations per MiB from 87.23 to 20.00 at 1,280 B and from 77.06 to 23.59 at 1,452 B in bulk. Its median paired bulk CPU savings were 21.00% and 7.01%, respectively. At 1,452 B mixed load, paired throughput fell 13.95% and p99 rose 34.88%, with a p25–p75 paired p99 increase of 29.48% to 43.72%. The receive-split candidate's 1,280 B bulk throughput rose 14.45% in the median paired round and mixed throughput fell 28.58%. At 1,452 B, its median paired bulk throughput moved by −2.29% despite the higher independent arm median in the table. This cohort was variable, and within-round changes differ from ratios of independent medians. Neither candidate was applied to the branch.
+
+## Seven-round Linux userspace comparisons
+
+The LinuxKit ARM64 userspace cohort used `sh target/perf-pwr569/run-paired.sh linux-userspace`. All 126 timed trials completed, covering seven matched rounds at 1,280 and 1,452 B. Bulk and mixed runs transferred 256 MiB. Relay runs transferred 16 MiB.
+
+| UDP payload | Workload | Arm | MiB/s | Combined ms/MiB | Client user / kernel | Server user / kernel | Client / server peak RSS MiB | p50 / p99 ms | Server lost / congestion |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | linux-base | 851.47 | 1.405 | 0.573 / 0.134 | 0.518 / 0.148 | 11.79 / 11.79 | — | 2933 / 53 |
+| 1280 | bulk | send-readiness | 931.82 | 1.360 | 0.561 / 0.132 | 0.517 / 0.162 | 11.79 / 11.79 | — | 2817 / 53 |
+| 1280 | bulk | tx-eligibility | 921.45 | 1.347 | 0.577 / 0.115 | 0.535 / 0.144 | 11.79 / 11.79 | — | 2916 / 53 |
+| 1280 | loss | linux-base | 266.37 | 3.862 | 1.239 / 1.040 | 1.172 / 0.659 | 11.79 / 11.79 | — | 135 / 135 |
+| 1280 | loss | send-readiness | 274.13 | 3.831 | 0.999 / 1.133 | 0.950 / 0.788 | 11.91 / 11.91 | — | 135 / 135 |
+| 1280 | loss | tx-eligibility | 259.08 | 4.105 | 1.374 / 1.000 | 1.068 / 0.729 | 11.79 / 11.79 | — | 135 / 135 |
+| 1280 | mixed | linux-base | 732.50 | 1.463 | 0.614 / 0.177 | 0.571 / 0.169 | 11.91 / 11.91 | 0.916 / 1.682 | 2863 / 67 |
+| 1280 | mixed | send-readiness | 1259.27 | 1.267 | 0.570 / 0.093 | 0.501 / 0.128 | 11.79 / 11.91 | 0.959 / 1.670 | 2313 / 19 |
+| 1280 | mixed | tx-eligibility | 902.57 | 1.341 | 0.528 / 0.122 | 0.535 / 0.148 | 11.79 / 11.79 | 0.792 / 1.387 | 3142 / 53 |
+| 1452 | bulk | linux-base | 854.74 | 1.247 | 0.539 / 0.109 | 0.484 / 0.134 | 11.79 / 11.79 | — | 2847 / 62 |
+| 1452 | bulk | send-readiness | 659.54 | 1.560 | 0.597 / 0.185 | 0.546 / 0.176 | 11.79 / 11.79 | — | 3062 / 89 |
+| 1452 | bulk | tx-eligibility | 913.60 | 1.240 | 0.553 / 0.153 | 0.496 / 0.145 | 11.91 / 11.91 | — | 3035 / 70 |
+| 1452 | loss | linux-base | 279.49 | 3.814 | 1.290 / 1.026 | 0.937 / 0.769 | 11.79 / 11.79 | — | 119 / 119 |
+| 1452 | loss | send-readiness | 314.81 | 3.427 | 1.046 / 0.904 | 0.883 / 0.686 | 11.79 / 11.79 | — | 119 / 119 |
+| 1452 | loss | tx-eligibility | 244.19 | 4.299 | 1.180 / 1.110 | 0.948 / 0.778 | 11.91 / 11.91 | — | 119 / 119 |
+| 1452 | mixed | linux-base | 873.12 | 1.351 | 0.541 / 0.134 | 0.512 / 0.142 | 11.91 / 11.91 | 1.040 / 1.768 | 2734 / 74 |
+| 1452 | mixed | send-readiness | 947.50 | 1.246 | 0.518 / 0.147 | 0.466 / 0.140 | 11.79 / 11.79 | 1.207 / 2.072 | 2753 / 67 |
+| 1452 | mixed | tx-eligibility | 1060.97 | 1.194 | 0.512 / 0.121 | 0.468 / 0.128 | 11.91 / 11.79 | 1.123 / 1.760 | 2847 / 48 |
+
+At 1,280 B mixed load, send-readiness improved median paired throughput by 52.30% and lowered combined CPU by 9.91%. At 1,452 B bulk, paired throughput fell 24.13% and CPU rose 18.93%. Its median missed probes rose from zero to three at 1,452 B mixed load. TX eligibility improved 1,280 B paired mixed throughput by 38.06% and CPU by 12.51%. Its paired changes varied across workloads, including 6.00% lower throughput and 4.94% higher CPU under relay loss at 1,280 B. Neither userspace candidate was applied.
