@@ -207,12 +207,7 @@ impl UdpSocketState {
     /// instead.
     #[deprecated(note = "silences I/O errors; use `UdpSocketState::try_send() instead")]
     pub fn send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
-        match send(
-            socket,
-            transmit,
-            self.ecn_v4_supported,
-            self.ecn_v6_supported,
-        ) {
+        match self.try_send(socket, transmit) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
             Err(e) => {
@@ -225,12 +220,24 @@ impl UdpSocketState {
 
     /// Sends a [`Transmit`] on the given socket without any additional error handling.
     pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
-        send(
+        let result = send(
             socket,
             transmit,
             self.ecn_v4_supported,
             self.ecn_v6_supported,
-        )
+        );
+        if let Err(error) = &result
+            && transmit.effective_segment_size().is_some()
+            && matches!(
+                error.raw_os_error(),
+                Some(WinSock::WSAENOPROTOOPT | WinSock::WSAEOPNOTSUPP)
+            )
+        {
+            // The provider rejected the offload despite the startup capability check.
+            // Future transmits will be individual datagrams. QUIC can recover this batch.
+            self.max_gso_segments.store(1, Ordering::Relaxed);
+        }
+        result
     }
 
     /// Receives using the socket supplied to [`Self::new`].
@@ -455,7 +462,8 @@ fn send(
 
     let mut data = WinSock::WSABUF {
         buf: transmit.contents.as_ptr() as *mut _,
-        len: transmit.contents.len() as _,
+        len: u32::try_from(transmit.contents.len())
+            .map_err(|_| io::Error::from_raw_os_error(WinSock::WSAEMSGSIZE))?,
     };
 
     let ctrl = WinSock::WSABUF {
@@ -472,7 +480,8 @@ fn send(
         dwFlags: 0,
     };
 
-    // Add control messages (ECN and PKTINFO)
+    // SAFETY: The control buffer is aligned, writable, and sized for the three
+    // control messages below. The encoder finishes before the send call.
     let mut encoder = unsafe { cmsg::Encoder::new(&mut wsa_msg) };
 
     if let Some(ip) = transmit.src_ip {
@@ -480,6 +489,7 @@ fn send(
         let ip = socket2::SockAddr::from(ip);
         match ip.family() {
             WinSock::AF_INET => {
+                // SAFETY: SockAddr is initialized for AF_INET and its storage is aligned.
                 let src_ip = unsafe { ptr::read(ip.as_ptr() as *const WinSock::SOCKADDR_IN) };
                 let pktinfo = WinSock::IN_PKTINFO {
                     ipi_addr: src_ip.sin_addr,
@@ -488,9 +498,11 @@ fn send(
                 encoder.push(WinSock::IPPROTO_IP, WinSock::IP_PKTINFO, pktinfo);
             }
             WinSock::AF_INET6 => {
+                // SAFETY: SockAddr is initialized for AF_INET6 and its storage is aligned.
                 let src_ip = unsafe { ptr::read(ip.as_ptr() as *const WinSock::SOCKADDR_IN6) };
                 let pktinfo = WinSock::IN6_PKTINFO {
                     ipi6_addr: src_ip.sin6_addr,
+                    // SAFETY: The scope ID is initialized by SockAddr::from and is a u32.
                     ipi6_ifindex: unsafe { src_ip.Anonymous.sin6_scope_id },
                 };
                 encoder.push(WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO, pktinfo);
@@ -517,6 +529,10 @@ fn send(
 
     // Segment size is a u32 https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-wsasetudpsendmessagesize
     if let Some(segment_size) = transmit.effective_segment_size() {
+        // An effective segment size is smaller than the checked WSABUF length.
+        if segment_size == 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
         encoder.push(
             WinSock::IPPROTO_UDP,
             WinSock::UDP_SEND_MSG_SIZE,
@@ -525,8 +541,15 @@ fn send(
     }
 
     encoder.finish();
+    // Winsock providers can reject a non-null pointer for a zero-length control buffer.
+    if wsa_msg.Control.len == 0 {
+        wsa_msg.Control.buf = ptr::null_mut();
+    }
 
     let mut len = 0;
+    // SAFETY: The address, payload, and control buffers are readable for the
+    // advertised sizes. WSASendMsg does not write to them or retain them when
+    // called without an overlapped structure or completion routine.
     let rc = unsafe {
         WinSock::WSASendMsg(
             socket.0.as_raw_socket() as usize,
@@ -540,7 +563,7 @@ fn send(
 
     match rc {
         0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+        _ => Err(last_socket_error()),
     }
 }
 
