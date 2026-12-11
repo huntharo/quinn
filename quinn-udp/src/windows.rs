@@ -513,6 +513,10 @@ fn send(
     }
 
     encoder.finish();
+    // Winsock providers can reject a non-null pointer for a zero-length control buffer.
+    if wsa_msg.Control.len == 0 {
+        wsa_msg.Control.buf = ptr::null_mut();
+    }
 
     let mut len = 0;
     let rc = unsafe {
