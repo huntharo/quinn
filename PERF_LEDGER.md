@@ -334,3 +334,20 @@ The ordinary-MTU matrix completed all 343 timed trials and the jumbo matrix all 
 ACK threshold 10 cut paired bulk CPU by 7.28% at 1,280 B and 5.86% at 1,452 B. Under relay loss, it cut throughput by 58.62% and 55.43%, respectively, in addition to the jumbo smoke timeouts. The larger TX batch cut paired jumbo mixed CPU by 8.96%, but raised 1,452 B mixed p99 by 6.69%. The single-send Apple path cut paired jumbo bulk CPU by 4.44% and raised it by 9.74% under jumbo relay loss. Receive splitting cut paired jumbo mixed CPU by 7.02% but raised 1,280 B bulk CPU by 7.01%. All four remain experimental.
 
 Compared with current-thread, the 18-worker arm used 86.20% more paired CPU at 1,280 B bulk and 91.59% more in jumbo bulk. One worker improved paired jumbo mixed p99 by 33.29% but increased 1,280 B bulk CPU by 7.77% and jumbo relay-loss CPU by 8.71%. Two workers improved paired jumbo mixed p99 by 34.48% with 56.23% more CPU. The current-thread baseline gives the stronger CPU tradeoff across the matrix. These data cover the benchmark's two runtime processes on one host.
+
+## macOS MTU discovery confirmation
+
+The standalone macOS discovery run completed all 56 timed bulk trials. It used 32 MiB, seven randomized rounds, two discovery strategies and four target payload sizes. The portable socket path was used. Both peers reached the requested MTU in every trial, with zero lost MTU probes. Each peer's counts were identical across rounds.
+
+| Target bytes | Search | Final bytes server / client | Probes server / client | MiB/s | Total ms/MiB | Client user / kernel | Server user / kernel | Client / server RSS MiB |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | Binary | 1280 / 1280 | 3 / 3 | 236.49 | 8.342 | 1.010 / 2.995 | 0.849 / 3.486 | 8.53 / 9.61 |
+| 1280 | Ceiling first | 1280 / 1280 | 1 / 1 | 241.70 | 8.217 | 0.994 / 2.987 | 0.839 / 3.415 | 8.62 / 9.61 |
+| 1452 | Binary | 1452 / 1452 | 4 / 4 | 270.08 | 7.357 | 0.911 / 2.631 | 0.772 / 3.042 | 8.59 / 9.58 |
+| 1452 | Ceiling first | 1452 / 1452 | 1 / 1 | 271.98 | 7.311 | 0.899 / 2.622 | 0.772 / 3.021 | 8.64 / 9.58 |
+| 1472 | Binary | 1472 / 1472 | 4 / 4 | 277.99 | 7.216 | 0.891 / 2.580 | 0.756 / 2.984 | 8.75 / 9.58 |
+| 1472 | Ceiling first | 1472 / 1472 | 1 / 1 | 275.78 | 7.263 | 0.899 / 2.603 | 0.765 / 2.998 | 8.62 / 9.58 |
+| 8192 | Binary | 8192 / 8192 | 9 / 9 | 962.66 | 2.096 | 0.391 / 0.617 | 0.373 / 0.712 | 9.38 / 9.44 |
+| 8192 | Ceiling first | 8192 / 8192 | 1 / 1 | 958.76 | 2.067 | 0.390 / 0.608 | 0.370 / 0.700 | 9.23 / 9.44 |
+
+The paired throughput and CPU interquartile ranges crossed zero at every target. The evidence supports fewer probes on these paths, with a steady-transfer throughput or CPU benefit still unestablished. Ceiling-first remains opt-in. This was a bulk run, so mixed-load latency was outside its scope. The raw rows are in `target/perf-pwr569/macos-mtu-ablation.jsonl`.
