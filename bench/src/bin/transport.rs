@@ -367,7 +367,7 @@ fn tcp(args: &Args) -> Result<()> {
         let mut buffer = vec![0; BUFFER.len()];
         let mut remaining = bytes;
         while remaining > 0 {
-            let capacity = buffer.len().min(remaining as usize);
+            let capacity = remaining.min(buffer.len() as u64) as usize;
             let n = stream.read(&mut buffer[..capacity])?;
             ensure!(n != 0, "TCP stream closed with {remaining} bytes remaining");
             remaining -= n as u64;
