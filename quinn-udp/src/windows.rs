@@ -16,7 +16,7 @@ use windows_sys::Win32::Networking::WinSock;
 
 use crate::{
     EcnCodepoint, IO_ERROR_LOG_INTERVAL, RecvMeta, Transmit, UdpSockRef,
-    cmsg::{self, CMsgHdr},
+    cmsg::{self, CMsg, CMsgHdr},
     log::debug,
     log_sendmsg_error,
 };
@@ -185,8 +185,7 @@ impl UdpSocketState {
             match enable {
                 // u32 per
                 // https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options.
-                // Choice of 2^16 - 1 inspired by msquic.
-                true => u16::MAX as u32,
+                true => MAX_URO_PAYLOAD,
                 false => 0,
             },
         )
@@ -223,12 +222,24 @@ impl UdpSocketState {
 
     /// Sends a [`Transmit`] on the given socket without any additional error handling.
     pub fn try_send(&self, socket: UdpSockRef<'_>, transmit: &Transmit<'_>) -> io::Result<()> {
-        send(
+        let result = send(
             socket,
             transmit,
             self.ecn_v4_supported,
             self.ecn_v6_supported,
-        )
+        );
+        if let Err(error) = &result
+            && transmit.effective_segment_size().is_some()
+            && matches!(
+                error.raw_os_error(),
+                Some(WinSock::WSAENOPROTOOPT | WinSock::WSAEOPNOTSUPP)
+            )
+        {
+            // The provider rejected the offload despite the startup capability check.
+            // Future transmits will be individual datagrams. QUIC can recover this batch.
+            self.max_gso_segments.store(1, Ordering::Relaxed);
+        }
+        result
     }
 
     pub fn recv(
@@ -269,64 +280,104 @@ impl UdpSocketState {
                 None,
             );
             if rc == -1 {
-                return Err(io::Error::last_os_error());
+                let error = WinSock::WSAGetLastError();
+                // The overlapped completion form can report this as ERROR_MORE_DATA.
+                return Err(io::Error::from_raw_os_error(
+                    if error == windows_sys::Win32::Foundation::ERROR_MORE_DATA as i32 {
+                        WinSock::WSAEMSGSIZE
+                    } else {
+                        error
+                    },
+                ));
             }
         }
 
+        let control_len = wsa_msg.Control.len as usize;
+        let truncated = WinSock::MSG_TRUNC | WinSock::MSG_CTRUNC | WinSock::MSG_PARTIAL;
+        if wsa_msg.dwFlags & truncated != 0
+            || len as usize > bufs[0].len()
+            || control_len > ctrl_buf.0.len()
+            || (control_len != 0 && !ptr::eq(wsa_msg.Control.buf, ctrl_buf.0.as_ptr()))
+        {
+            return Err(discard_receive());
+        }
+        let address_len = wsa_msg.namelen as usize;
+        let required_address_len = match unsafe { source.si_family } {
+            WinSock::AF_INET => size_of::<WinSock::SOCKADDR_IN>(),
+            WinSock::AF_INET6 => size_of::<WinSock::SOCKADDR_IN6>(),
+            _ => return Err(discard_receive()),
+        };
+        if address_len < required_address_len || address_len > size_of_val(&source) {
+            return Err(discard_receive());
+        }
         let addr = unsafe {
             let (_, addr) = socket2::SockAddr::try_init(|addr_storage, len| {
-                *len = size_of_val(&source) as _;
+                *len = wsa_msg.namelen;
                 ptr::copy_nonoverlapping(&source, addr_storage as _, 1);
                 Ok(())
             })?;
             addr.as_socket()
-        };
+        }
+        .ok_or_else(discard_receive)?;
 
         // Decode control messages (PKTINFO and ECN)
         let mut ecn_bits = 0;
         let mut dst_ip = None;
         let mut interface_index = None;
-        let mut stride = len;
+        let mut coalesced_size = None;
 
+        // SAFETY: the control buffer is aligned, fully initialized, and the
+        // reported length is within its allocation. Windows' iterator bounds
+        // each header and the decoder below checks each typed payload.
         let cmsg_iter = unsafe { cmsg::Iter::new(&wsa_msg) };
+        let control_end = ctrl_buf.0.as_ptr().addr() + control_len;
         for cmsg in cmsg_iter {
             const UDP_COALESCED_INFO: i32 = WinSock::UDP_COALESCED_INFO as i32;
-            // [header (len)][data][padding(len + sizeof(data))] -> [header][data][padding]
+            let payload_len = cmsg
+                .len()
+                .checked_sub(WinSock::CMSGHDR::cmsg_len(0))
+                .ok_or_else(discard_receive)?;
+            if payload_len > control_end.saturating_sub(cmsg.data().addr()) {
+                return Err(discard_receive());
+            }
             match (cmsg.cmsg_level, cmsg.cmsg_type) {
                 (WinSock::IPPROTO_IP, WinSock::IP_PKTINFO) => {
-                    let pktinfo = unsafe { cmsg.decode::<WinSock::IN_PKTINFO>() };
+                    let pktinfo =
+                        unsafe { decode_recv_cmsg::<WinSock::IN_PKTINFO>(cmsg, payload_len)? };
                     // Addr is stored in big endian format
                     let ip4 = Ipv4Addr::from(u32::from_be(unsafe { pktinfo.ipi_addr.S_un.S_addr }));
                     dst_ip = Some(ip4.into());
                     interface_index = Some(pktinfo.ipi_ifindex);
                 }
                 (WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO) => {
-                    let pktinfo = unsafe { cmsg.decode::<WinSock::IN6_PKTINFO>() };
+                    let pktinfo =
+                        unsafe { decode_recv_cmsg::<WinSock::IN6_PKTINFO>(cmsg, payload_len)? };
                     // Addr is stored in big endian format
                     dst_ip = Some(IpAddr::from(unsafe { pktinfo.ipi6_addr.u.Byte }));
                     interface_index = Some(pktinfo.ipi6_ifindex);
                 }
-                (WinSock::IPPROTO_IP, WinSock::IP_ECN) => {
-                    // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
-                    ecn_bits = unsafe { cmsg.decode::<c_int>() };
-                }
-                (WinSock::IPPROTO_IPV6, WinSock::IPV6_ECN) => {
-                    // ECN is a C integer https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ecn
-                    ecn_bits = unsafe { cmsg.decode::<c_int>() };
+                (WinSock::IPPROTO_IP, WinSock::IP_ECN)
+                | (WinSock::IPPROTO_IPV6, WinSock::IPV6_ECN) => {
+                    ecn_bits = unsafe { decode_recv_cmsg::<c_int>(cmsg, payload_len)? };
                 }
                 (WinSock::IPPROTO_UDP, UDP_COALESCED_INFO) => {
-                    // Has type u32 (aka DWORD) per
-                    // https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options
-                    stride = unsafe { cmsg.decode::<u32>() };
+                    if coalesced_size.is_some() {
+                        return Err(discard_receive());
+                    }
+                    coalesced_size = Some(unsafe { decode_recv_cmsg::<u32>(cmsg, payload_len)? });
                 }
                 _ => {}
             }
         }
 
+        if coalesced_size.is_some() && dst_ip.is_none() {
+            // Preserve the local address that applies to every datagram in a coalesced receive.
+            return Err(discard_receive());
+        }
         meta[0] = RecvMeta {
             len: len as usize,
-            stride: stride as usize,
-            addr: addr.unwrap(),
+            stride: receive_stride(len, coalesced_size).ok_or_else(discard_receive)? as usize,
+            addr,
             ecn: EcnCodepoint::from_bits(ecn_bits as u8),
             dst_ip,
             interface_index,
@@ -351,8 +402,7 @@ impl UdpSocketState {
     /// Returns 1 if the platform doesn't support GRO.
     #[inline]
     pub fn gro_segments(&self) -> usize {
-        // Arbitrary reasonable value inspired by Linux and msquic
-        64
+        MAX_URO_DATAGRAMS
     }
 
     /// Resize the send buffer of `socket` to `bytes`
@@ -483,8 +533,43 @@ fn send(
 
     match rc {
         0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+        _ => Err(io::Error::from_raw_os_error(unsafe {
+            WinSock::WSAGetLastError()
+        })),
     }
+}
+
+fn discard_receive() -> io::Error {
+    // The endpoint treats message-size errors as a dropped datagram and keeps receiving.
+    io::Error::from_raw_os_error(WinSock::WSAEMSGSIZE)
+}
+
+/// # Safety
+/// The payload has been checked against the control buffer bounds and all bit
+/// patterns of `T` are valid. The message contains a value of the native type `T`.
+unsafe fn decode_recv_cmsg<T: Copy>(
+    cmsg: CMsg<'_, WinSock::CMSGHDR>,
+    payload_len: usize,
+) -> io::Result<T> {
+    if payload_len != size_of::<T>() {
+        return Err(discard_receive());
+    }
+    Ok(unsafe { cmsg.decode::<T>() })
+}
+
+fn receive_stride(len: u32, coalesced_size: Option<u32>) -> Option<u32> {
+    let Some(stride) = coalesced_size else {
+        return Some(len);
+    };
+    if len == 0
+        || len > MAX_URO_PAYLOAD
+        || !(1..=MAX_URO_PAYLOAD).contains(&stride)
+        || len.div_ceil(stride) > MAX_URO_DATAGRAMS as u32
+    {
+        return None;
+    }
+    // The last datagram may be shorter, including when it is the only one.
+    Some(stride.min(len))
 }
 
 /// Reads a socket option into a zero-initialized `T`.
@@ -538,6 +623,8 @@ fn set_socket_option(
 pub(crate) const BATCH_SIZE: usize = 1;
 // Enough to store max(IP_PKTINFO + IP_ECN, IPV6_PKTINFO + IPV6_ECN) + max(UDP_SEND_MSG_SIZE, UDP_COALESCED_INFO) bytes (header + data) and some extra margin
 const CMSG_LEN: usize = 128;
+const MAX_URO_PAYLOAD: u32 = u16::MAX as u32 - 8; // Exclude the UDP header.
+const MAX_URO_DATAGRAMS: usize = 64;
 const OPTION_ON: u32 = 1;
 
 /// Names the function type inside [`WinSock::LPFN_WSARECVMSG`] without restating its signature.
@@ -612,5 +699,30 @@ fn max_gso_segments(socket: &impl AsRawSocket) -> usize {
             512
         }
         Err(_) => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesced_receive_preserves_full_segments_and_a_short_tail() {
+        assert_eq!(receive_stride(3_840, Some(1_280)), Some(1_280));
+        assert_eq!(receive_stride(3_000, Some(1_280)), Some(1_280));
+        assert_eq!(receive_stride(1_000, Some(1_280)), Some(1_000));
+        assert_eq!(receive_stride(3_000, None), Some(3_000));
+        assert_eq!(receive_stride(0, None), Some(0));
+    }
+
+    #[test]
+    fn coalesced_receive_rejects_invalid_sizes_and_unbounded_splits() {
+        assert_eq!(receive_stride(1_280, Some(0)), None);
+        assert_eq!(receive_stride(1_280, Some(u32::MAX)), None);
+        assert_eq!(receive_stride(0, Some(1_280)), None);
+        assert_eq!(receive_stride(MAX_URO_PAYLOAD + 1, Some(1_280)), None);
+        assert_eq!(receive_stride(64_000, Some(1_000)), Some(1_000));
+        assert_eq!(receive_stride(64_001, Some(1_000)), None);
+        assert_eq!(receive_stride(MAX_URO_PAYLOAD, Some(1)), None);
     }
 }
