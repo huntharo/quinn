@@ -162,8 +162,8 @@ impl<C: CMsgHdr> CMsg<'_, C> {
 
     /// Returns a pointer to the payload of this control message
     ///
-    /// The payload is readable for `self.len()` bytes minus the header, for the lifetime of
-    /// `self`.
+    /// On Windows, validate the record length against the control buffer before
+    /// accessing this pointer. A provider can return a header with an invalid length.
     pub(crate) fn data(&self) -> *const c_uchar {
         // SAFETY: `ptr` points to a header inside the control buffer, per `Iter::new`
         unsafe { C::cmsg_data(self.ptr.as_ptr()) }

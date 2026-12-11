@@ -8,7 +8,7 @@ use windows_sys::Win32::Networking::WinSock;
 use super::{CMsgHdr, MsgHdr};
 
 #[derive(Copy, Clone)]
-#[repr(align(8))] // Conservative bound for align_of<WinSock::CMSGHDR>
+#[repr(C, align(8))] // Keep the buffer at offset zero and align it for WinSock::CMSGHDR.
 pub(crate) struct Aligned<T>(pub(crate) T);
 
 /// Helpers for [`WinSock::WSAMSG`]
@@ -26,7 +26,8 @@ impl MsgHdr for WinSock::WSAMSG {
     }
 
     unsafe fn cmsg_nxt_hdr(&self, cmsg: *const Self::ControlMessage) -> *mut Self::ControlMessage {
-        // SAFETY: the caller guarantees that `cmsg` points to an initialized header.
+        // SAFETY: the caller guarantees that this is an initialized, aligned
+        // header within the current control buffer.
         let len = unsafe { (*cmsg).cmsg_len };
         let offset = cmsg.addr() - self.Control.buf.addr();
         let remaining = self.Control.len as usize - offset;
@@ -93,7 +94,43 @@ fn cmsgdata_align(length: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmsg::Iter;
+    use crate::cmsg::{Encoder, Iter};
+
+    #[test]
+    fn last_received_cmsg_does_not_require_trailing_padding() {
+        let mut buf = Aligned([0; 64]);
+        let mut message = WinSock::WSAMSG {
+            Control: WinSock::WSABUF {
+                buf: buf.0.as_mut_ptr(),
+                len: buf.0.len() as _,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the buffer is writable, aligned, and large enough for both records.
+        let mut encoder = unsafe { Encoder::new(&mut message) };
+        encoder.push(WinSock::IPPROTO_IP, WinSock::IP_ECN, 3u32);
+        encoder.push(
+            WinSock::IPPROTO_UDP,
+            WinSock::UDP_COALESCED_INFO as _,
+            1_452u32,
+        );
+        encoder.finish();
+        let full_record = WinSock::CMSGHDR::cmsg_space(size_of::<u32>());
+        let unpadded_record = WinSock::CMSGHDR::cmsg_len(size_of::<u32>());
+        message.Control.len = (full_record + unpadded_record) as _;
+        // SAFETY: the reported buffer range is initialized and aligned.
+        let mut cmsgs = unsafe { Iter::new(&message) };
+        let ecn = cmsgs.next().unwrap();
+        let stride = cmsgs.next().unwrap();
+        assert_eq!(ecn.len(), unpadded_record);
+        assert_eq!(stride.len(), unpadded_record);
+        // SAFETY: both payloads were written as u32 values above.
+        assert_eq!(
+            unsafe { (ecn.decode::<u32>(), stride.decode::<u32>()) },
+            (3, 1_452)
+        );
+        assert!(cmsgs.next().is_none());
+    }
 
     #[test]
     fn invalid_received_cmsg_length_does_not_advance() {

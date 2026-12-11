@@ -1,6 +1,6 @@
 use std::{
     io::{self, IoSliceMut},
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr},
     os::windows::io::AsRawSocket,
     ptr,
@@ -56,6 +56,8 @@ impl UdpSocketState {
         );
 
         socket.0.set_nonblocking(true)?;
+        // SAFETY: SO_PROTOCOL_INFOW writes a WSAPROTOCOL_INFOW, whose fields
+        // accept all bit patterns.
         let info = unsafe {
             get_socket_option::<WinSock::WSAPROTOCOL_INFOW>(
                 &*socket.0,
@@ -66,6 +68,7 @@ impl UdpSocketState {
         let family = info.iAddressFamily;
         let is_ipv6 = family == c_int::from(WinSock::AF_INET6);
         let is_dual_stack = is_ipv6 && {
+            // SAFETY: IPV6_V6ONLY is an integer option, and all u32 values are valid.
             let v6_only = unsafe {
                 get_socket_option::<u32>(
                     &*socket.0,
@@ -237,6 +240,9 @@ impl UdpSocketState {
         result
     }
 
+    /// Receives using the socket supplied to [`Self::new`].
+    ///
+    /// Winsock extension functions are specific to the socket's provider.
     pub fn recv(
         &self,
         socket: UdpSockRef<'_>,
@@ -245,7 +251,7 @@ impl UdpSocketState {
     ) -> io::Result<usize> {
         // we cannot use [`socket2::MsgHdrMut`] as we do not have access to inner field which holds the WSAMSG
         let mut ctrl_buf = cmsg::Aligned([0; CMSG_LEN]);
-        let mut source: WinSock::SOCKADDR_INET = unsafe { mem::zeroed() };
+        let mut source = WinSock::SOCKADDR_INET::default();
         let mut data = WinSock::WSABUF {
             buf: bufs[0].as_mut_ptr(),
             len: bufs[0].len() as _,
@@ -266,6 +272,9 @@ impl UdpSocketState {
         };
 
         let mut len = 0;
+        // SAFETY: The state is used with its original socket. The message points
+        // to writable buffers of the advertised sizes, and the null overlapped
+        // argument makes Winsock finish using them before this call returns.
         unsafe {
             let rc = (self.wsa_recvmsg)(
                 socket.0.as_raw_socket() as usize,
@@ -297,6 +306,7 @@ impl UdpSocketState {
             return Err(discard_receive());
         }
         let address_len = wsa_msg.namelen as usize;
+        // SAFETY: Both address variants start with the initialized integer family.
         let required_address_len = match unsafe { source.si_family } {
             WinSock::AF_INET => size_of::<WinSock::SOCKADDR_IN>(),
             WinSock::AF_INET6 => size_of::<WinSock::SOCKADDR_IN6>(),
@@ -305,10 +315,17 @@ impl UdpSocketState {
         if address_len < required_address_len || address_len > size_of_val(&source) {
             return Err(discard_receive());
         }
+        // SAFETY: The family and length above identify an initialized IPv4 or IPv6
+        // address. SockAddrStorage can hold either, and the source and destination
+        // do not overlap. The byte copy needs no additional alignment.
         let addr = unsafe {
             let (_, addr) = socket2::SockAddr::try_init(|addr_storage, len| {
                 *len = wsa_msg.namelen;
-                ptr::copy_nonoverlapping(&source, addr_storage as _, 1);
+                ptr::copy_nonoverlapping(
+                    (&raw const source).cast::<u8>(),
+                    addr_storage.cast::<u8>(),
+                    address_len,
+                );
                 Ok(())
             })?;
             addr.as_socket()
@@ -335,11 +352,13 @@ impl UdpSocketState {
             if payload_len > control_end.saturating_sub(cmsg.data().addr()) {
                 return Err(discard_receive());
             }
+            // The exact native size is checked by decode_recv_cmsg, and the
+            // packet-info fields and scalar options accept all bit patterns.
             match (cmsg.cmsg_level, cmsg.cmsg_type) {
                 (WinSock::IPPROTO_IP, WinSock::IP_PKTINFO) => {
                     let pktinfo =
                         unsafe { decode_recv_cmsg::<WinSock::IN_PKTINFO>(cmsg, payload_len)? };
-                    // Addr is stored in big endian format
+                    // SAFETY: Every bit pattern of the network-order u32 is valid.
                     let ip4 = Ipv4Addr::from(u32::from_be(unsafe { pktinfo.ipi_addr.S_un.S_addr }));
                     dst_ip = Some(ip4.into());
                     interface_index = Some(pktinfo.ipi_ifindex);
@@ -347,7 +366,7 @@ impl UdpSocketState {
                 (WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO) => {
                     let pktinfo =
                         unsafe { decode_recv_cmsg::<WinSock::IN6_PKTINFO>(cmsg, payload_len)? };
-                    // Addr is stored in big endian format
+                    // SAFETY: Every bit pattern of the network-order byte array is valid.
                     dst_ip = Some(IpAddr::from(unsafe { pktinfo.ipi6_addr.u.Byte }));
                     interface_index = Some(pktinfo.ipi6_ifindex);
                 }
@@ -443,7 +462,8 @@ fn send(
 
     let mut data = WinSock::WSABUF {
         buf: transmit.contents.as_ptr() as *mut _,
-        len: transmit.contents.len() as _,
+        len: u32::try_from(transmit.contents.len())
+            .map_err(|_| io::Error::from_raw_os_error(WinSock::WSAEMSGSIZE))?,
     };
 
     let ctrl = WinSock::WSABUF {
@@ -460,7 +480,8 @@ fn send(
         dwFlags: 0,
     };
 
-    // Add control messages (ECN and PKTINFO)
+    // SAFETY: The control buffer is aligned, writable, and sized for the three
+    // control messages below. The encoder finishes before the send call.
     let mut encoder = unsafe { cmsg::Encoder::new(&mut wsa_msg) };
 
     if let Some(ip) = transmit.src_ip {
@@ -468,6 +489,7 @@ fn send(
         let ip = socket2::SockAddr::from(ip);
         match ip.family() {
             WinSock::AF_INET => {
+                // SAFETY: SockAddr is initialized for AF_INET and its storage is aligned.
                 let src_ip = unsafe { ptr::read(ip.as_ptr() as *const WinSock::SOCKADDR_IN) };
                 let pktinfo = WinSock::IN_PKTINFO {
                     ipi_addr: src_ip.sin_addr,
@@ -476,9 +498,11 @@ fn send(
                 encoder.push(WinSock::IPPROTO_IP, WinSock::IP_PKTINFO, pktinfo);
             }
             WinSock::AF_INET6 => {
+                // SAFETY: SockAddr is initialized for AF_INET6 and its storage is aligned.
                 let src_ip = unsafe { ptr::read(ip.as_ptr() as *const WinSock::SOCKADDR_IN6) };
                 let pktinfo = WinSock::IN6_PKTINFO {
                     ipi6_addr: src_ip.sin6_addr,
+                    // SAFETY: The scope ID is initialized by SockAddr::from and is a u32.
                     ipi6_ifindex: unsafe { src_ip.Anonymous.sin6_scope_id },
                 };
                 encoder.push(WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO, pktinfo);
@@ -505,6 +529,10 @@ fn send(
 
     // Segment size is a u32 https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-wsasetudpsendmessagesize
     if let Some(segment_size) = transmit.effective_segment_size() {
+        // An effective segment size is smaller than the checked WSABUF length.
+        if segment_size == 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
         encoder.push(
             WinSock::IPPROTO_UDP,
             WinSock::UDP_SEND_MSG_SIZE,
@@ -519,6 +547,9 @@ fn send(
     }
 
     let mut len = 0;
+    // SAFETY: The address, payload, and control buffers are readable for the
+    // advertised sizes. WSASendMsg does not write to them or retain them when
+    // called without an overlapped structure or completion routine.
     let rc = unsafe {
         WinSock::WSASendMsg(
             socket.0.as_raw_socket() as usize,
@@ -532,9 +563,7 @@ fn send(
 
     match rc {
         0 => Ok(()),
-        _ => Err(io::Error::from_raw_os_error(unsafe {
-            WinSock::WSAGetLastError()
-        })),
+        _ => Err(last_socket_error()),
     }
 }
 
@@ -553,6 +582,8 @@ unsafe fn decode_recv_cmsg<T: Copy>(
     if payload_len != size_of::<T>() {
         return Err(discard_receive());
     }
+    // SAFETY: The caller validated the bounds and bit patterns, and the
+    // payload length now matches T. The decoder reads without alignment assumptions.
     Ok(unsafe { cmsg.decode::<T>() })
 }
 
@@ -575,11 +606,13 @@ fn receive_stride(len: u32, coalesced_size: Option<u32>) -> Option<u32> {
 ///
 /// # Safety
 ///
-/// `T` must be valid for the all-zero bit pattern: Windows may fill fewer bytes than
-/// `size_of::<T>()`, as it does for `IPV6_V6ONLY`.
+/// Any bit pattern of `T` must be valid: Winsock can fill any prefix of the
+/// zeroed buffer with option bytes.
 unsafe fn get_socket_option<T>(socket: &impl AsRawSocket, level: i32, name: i32) -> io::Result<T> {
     let mut value = MaybeUninit::<T>::zeroed();
     let mut len = size_of::<T>() as i32;
+    // SAFETY: The output value and length are writable, and the length
+    // advertises the size of the allocation.
     let rc = unsafe {
         WinSock::getsockopt(
             socket.as_raw_socket() as usize,
@@ -593,7 +626,7 @@ unsafe fn get_socket_option<T>(socket: &impl AsRawSocket, level: i32, name: i32)
     match rc == 0 {
         // SAFETY: `value` is zero-initialized and `getsockopt` only writes within it.
         true => Ok(unsafe { value.assume_init() }),
-        false => Err(io::Error::last_os_error()),
+        false => Err(last_socket_error()),
     }
 }
 
@@ -603,6 +636,7 @@ fn set_socket_option(
     name: i32,
     value: u32,
 ) -> io::Result<()> {
+    // SAFETY: The option points to an initialized DWORD for the advertised length.
     let rc = unsafe {
         WinSock::setsockopt(
             socket.as_raw_socket() as usize,
@@ -615,8 +649,13 @@ fn set_socket_option(
 
     match rc == 0 {
         true => Ok(()),
-        false => Err(io::Error::last_os_error()),
+        false => Err(last_socket_error()),
     }
+}
+
+fn last_socket_error() -> io::Error {
+    // SAFETY: WSAGetLastError reads the calling thread's Winsock error and takes no arguments.
+    io::Error::from_raw_os_error(unsafe { WinSock::WSAGetLastError() })
 }
 
 pub(crate) const BATCH_SIZE: usize = 1;
@@ -649,7 +688,9 @@ fn resolve_wsa_recvmsg(socket: &impl AsRawSocket) -> WinSock::LPFN_WSARECVMSG {
     let mut func = None;
     let mut len = 0;
 
-    // Safety: Option handles the NULL pointer with a None value
+    // SAFETY: The GUID and output have the advertised sizes and remain alive
+    // for the synchronous call. The ABI returns either a function pointer or
+    // null, which the nullable function-pointer type represents as None.
     let rc = unsafe {
         WinSock::WSAIoctl(
             socket.as_raw_socket() as _,
@@ -667,7 +708,7 @@ fn resolve_wsa_recvmsg(socket: &impl AsRawSocket) -> WinSock::LPFN_WSARECVMSG {
     if rc == -1 {
         debug!(
             "ignoring WSARecvMsg function pointer due to ioctl error: {}",
-            io::Error::last_os_error()
+            last_socket_error()
         );
         return None;
     }
