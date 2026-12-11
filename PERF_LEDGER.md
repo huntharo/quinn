@@ -150,3 +150,23 @@ The coordinator ran commit `6bdb62df668e1428e8c932905786c0fa7f79d040` on EC2 `t3
 At 1,452 B, adding URO to the 4 MiB buffer arm increased throughput by 51.5%, reduced combined CPU by 35.0%, and kept median loss at zero. Median kernel CPU fell from 1.10 to 0.73 ms/MiB on the server and 2.44 to 1.34 on the client. Moving from default buffers to 4 MiB buffers alone eliminated recorded median packet loss while decreasing throughput by 9.5% and increasing CPU by 13.2%. Ceiling-first reached the same 1,452 B path limit in one probe per peer versus four, with no lost probes. Median steady-transfer throughput fell from 251.01 to 245.80 MiB/s. These data establish a probe-count improvement.
 
 At 8,192 B with URO, the sum of the reported server CPU component medians was 1.22 ms/MiB versus 1.47 for TLS/TCP. Combined CPU was still 2.930 versus 2.319 ms/MiB, and throughput was 475.44 versus 708.43 MiB/s. The 1,452 B URO arm used 2.442 ms/MiB more combined CPU than TLS/TCP. Its separate user medians summed to 3.06 and its kernel medians summed to 2.07 ms/MiB. Component medians and the median combined measurement are computed independently.
+
+## Linux jumbo GSO diagnosis
+
+An initial LinuxKit ARM64 matrix used the isolated `a7f095d9` release binaries with 256 MiB bulk and mixed transfers and 16 MiB for the relay workload. It captured one complete paired round and 25 of 28 trials in round two. The benchmark container was stopped before the 18-slot reservation expired. The usual 1,280 and 1,452 B matrix can run separately from the slower jumbo diagnosis.
+
+The defect was reproducible with a raw IPv4 loopback socket in the same guest. With the `UDP_SEGMENT` ancillary field set to 8,192 B, `sendmsg` accepted 57,344 B (seven segments) and 65,507 B (seven segments and a short tail). It returned `EMSGSIZE` for 65,536 B and 81,920 B. The unbounded driver can schedule ten 8,192 B segments as an 81,920 B send. The Linux fallback disables GSO for EIO and EINVAL, so these `EMSGSIZE` failures can repeat. The isolated `linux-gso-byte-cap.patch` clips Linux and Android aggregate size to 65,507 B while keeping the existing segment ceiling and driver poll budget.
+
+| 8,192 B workload | Variant | Round 1 MiB/s | CPU ms/MiB | Client user / sys | Server user / sys | p50 / p99 ms | Server lost / congestion events |
+|---|---|---:|---:|---:|---:|---:|---:|
+| bulk | linux-base | 10.15 | 4.021 | 0.966 / 0.456 | 1.917 / 0.683 | — | 68127 / 9099 |
+| bulk | recv-split | 11.37 | 3.381 | 0.744 / 0.453 | 1.626 / 0.558 | — | 68454 / 9178 |
+| bulk | tx-batch | 856.75 | 1.200 | 0.373 / 0.287 | 0.368 / 0.173 | — | 991 / 161 |
+| loss | linux-base | 8.29 | 4.989 | 1.179 / 0.971 | 1.974 / 0.864 | — | 3424 / 464 |
+| loss | recv-split | 6.26 | 5.619 | 0.662 / 1.703 | 2.091 / 1.162 | — | 3638 / 477 |
+| loss | tx-batch | 256.59 | 2.807 | 0.686 / 0.801 | 0.854 / 0.466 | — | 82 / 33 |
+| mixed | linux-base | 11.15 | 3.810 | 0.980 / 0.497 | 1.850 / 0.483 | 1.663 / 33.468 | 68192 / 9160 |
+| mixed | recv-split | 10.78 | 3.841 | 0.956 / 0.522 | 1.803 / 0.560 | 1.881 / 32.932 | 68487 / 9167 |
+| mixed | tx-batch | 1286.31 | 0.819 | 0.295 / 0.158 | 0.295 / 0.071 | 1.261 / 2.193 | 1037 / 157 |
+
+The first round shows a jumbo correctness problem as well as a performance gap. The large-batch candidate combines the byte ceiling with larger sends and a larger driver budget. The isolated ceiling arm is needed to attribute the change. These initial results do not establish a repeatable win at ordinary MTUs or justify raising the driver budget.
