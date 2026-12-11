@@ -192,3 +192,31 @@ The randomized comparison used `sh target/perf-pwr569/run-paired.sh linux-gso` o
 All values in the table are medians. Relative to the base arm, the byte ceiling cut the median paired combined CPU by 77.42% in bulk, 82.99% in mixed and 56.41% under relay loss. The mixed p99 fell 96.20% across paired trials, from a median 34.325 ms to 1.242 ms. Faster completion shortened the sample window, with median 11 completed probes in the byte-ceiling arm and 209 in the base arm. Median missed probes fell from 1,519 to zero. Relay-loss client peak RSS increased by 0.83 MiB, while recorded server peak RSS was the same. Peak RSS in bulk and mixed stayed at the observed process floor. These results support landing the byte ceiling while keeping the current driver budget. The larger-batch arm also contains the byte ceiling and still needs separate ordinary-MTU evidence.
 
 The branch passed locked workspace tests (437 passed, five ignored), strict workspace all-target Clippy, formatting, and the native Linux Quinn library suite (48 passed, three ignored) with the byte ceiling applied.
+
+## Seven-round Linux ordinary-MTU comparisons
+
+The LinuxKit ARM64 matrix used `sh target/perf-pwr569/run-paired.sh linux-normal` with 256 MiB in bulk and mixed, 16 MiB in relay loss, and a 256 MiB TLS/TCP bulk reference. All 133 timed trials completed, with seven rows for each arm and workload. The jumbo byte ceiling at `d436dc28` does not bind at these payload sizes with the base driver's segment limit.
+
+| UDP payload | Workload | Arm | MiB/s | Combined ms/MiB | Client user / kernel | Server user / kernel | Client / server peak RSS MiB | p50 / p99 ms | Server lost / congestion |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | linux-base | 877.39 | 1.448 | 0.570 / 0.146 | 0.575 / 0.148 | 11.78 / 11.78 | — | 2627 / 43 |
+| 1280 | bulk | recv-split | 1356.17 | 1.205 | 0.517 / 0.109 | 0.465 / 0.143 | 11.78 / 11.78 | — | 2599 / 29 |
+| 1280 | bulk | tx-batch | 1158.20 | 1.147 | 0.528 / 0.071 | 0.489 / 0.069 | 11.78 / 11.78 | — | 2062 / 19 |
+| 1280 | loss | linux-base | 283.65 | 3.763 | 1.189 / 0.856 | 1.071 / 0.682 | 11.78 / 11.78 | — | 135 / 135 |
+| 1280 | loss | recv-split | 282.68 | 3.595 | 1.136 / 0.856 | 0.947 / 0.802 | 11.78 / 11.78 | — | 135 / 135 |
+| 1280 | loss | tx-batch | 301.58 | 3.447 | 1.157 / 0.871 | 1.100 / 0.610 | 11.90 / 11.90 | — | 135 / 135 |
+| 1280 | mixed | linux-base | 1291.05 | 1.234 | 0.545 / 0.097 | 0.471 / 0.139 | 11.78 / 11.78 | 1.008 / 1.799 | 2986 / 32 |
+| 1280 | mixed | recv-split | 1043.41 | 1.258 | 0.532 / 0.118 | 0.502 / 0.115 | 11.78 / 11.78 | 0.682 / 1.341 | 2405 / 42 |
+| 1280 | mixed | tx-batch | 1114.88 | 1.226 | 0.562 / 0.090 | 0.496 / 0.088 | 11.78 / 11.78 | 0.727 / 1.484 | 2649 / 21 |
+| 1452 | bulk | linux-base | 937.60 | 1.210 | 0.502 / 0.121 | 0.473 / 0.120 | 11.78 / 11.90 | — | 2998 / 58 |
+| 1452 | bulk | recv-split | 1206.42 | 1.139 | 0.498 / 0.087 | 0.452 / 0.116 | 11.78 / 11.78 | — | 2729 / 45 |
+| 1452 | bulk | tx-batch | 1039.01 | 1.098 | 0.488 / 0.106 | 0.442 / 0.071 | 11.78 / 11.78 | — | 2252 / 36 |
+| 1452 | loss | linux-base | 311.04 | 3.444 | 1.017 / 0.889 | 0.953 / 0.741 | 11.78 / 11.78 | — | 119 / 119 |
+| 1452 | loss | recv-split | 321.79 | 3.293 | 1.015 / 0.812 | 0.794 / 0.631 | 11.78 / 11.78 | — | 119 / 119 |
+| 1452 | loss | tx-batch | 327.22 | 3.287 | 1.056 / 0.854 | 0.880 / 0.587 | 11.78 / 11.78 | — | 119 / 119 |
+| 1452 | mixed | linux-base | 986.06 | 1.221 | 0.500 / 0.120 | 0.490 / 0.110 | 11.78 / 11.78 | 1.080 / 1.437 | 2928 / 56 |
+| 1452 | mixed | recv-split | 979.07 | 1.229 | 0.532 / 0.128 | 0.488 / 0.123 | 11.78 / 11.78 | 0.789 / 1.120 | 2677 / 63 |
+| 1452 | mixed | tx-batch | 848.12 | 1.218 | 0.490 / 0.119 | 0.515 / 0.088 | 11.78 / 11.78 | 1.185 / 1.938 | 2733 / 49 |
+| host | tcp | tcp-tls | 3114.21 | 0.463 | 0.168 / 0.075 | 0.166 / 0.059 | 11.78 / 11.78 | — | — |
+
+The larger TX batch reduced median server TX operations per MiB from 87.23 to 20.00 at 1,280 B and from 77.06 to 23.59 at 1,452 B in bulk. Its median paired bulk CPU savings were 21.00% and 7.01%, respectively. At 1,452 B mixed load, paired throughput fell 13.95% and p99 rose 34.88%, with a p25–p75 paired p99 increase of 29.48% to 43.72%. The receive-split candidate's 1,280 B bulk throughput rose 14.45% in the median paired round and mixed throughput fell 28.58%. At 1,452 B, its median paired bulk throughput moved by −2.29% despite the higher independent arm median in the table. This cohort was variable, and within-round changes differ from ratios of independent medians. Neither candidate was applied to the branch.
