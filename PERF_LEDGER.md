@@ -1,0 +1,95 @@
+# Quinn transfer performance
+
+Baseline source is `b209d0c6`. Benchmark commit `a7f095d9` adds the harness and a Tokio socket configuration hook. The macOS benchmark uses the hook to opt in to the existing Apple UDP datapath when built with `fast-apple-datapath`.
+
+## Measurement
+
+- The macOS host was an 18-core M5 Max (Mac17,6), arm64, Darwin 27.2.0. Linux ran in a four-vCPU arm64 LinuxKit 7.0.14 guest on the same host. Both used Rust 1.94.1 and release builds with debug symbols. Native EC2 instances require their own measurements.
+- Each trial transfers bytes from server to client over one ordered stream. The client times from the bulk request to the final byte or FIN and verifies the exact byte count. Each peer runs in its own process. CPU is user and system process time from `wait4`, divided by the application MiB received. Peak RSS is per process. CPU includes setup and teardown. Relay CPU is outside the peer totals.
+- Both QUIC peers fix their advertised UDP payload limit and path MTU at 1,280, 1,452, or 8,192 bytes with discovery disabled. Those numbers exclude IP and UDP headers. The path is IPv4 loopback. The loss relay drops every 100th server-to-client UDP datagram. It also introduces a scheduling hop, so loss should only be compared within the relay workload.
+- The mixed workload adds a high-priority one-byte request and echo stream on the same connection. It measures time from each probe's scheduled deadline to its echo and counts skipped deadlines separately. Table entries are the median of trial p50 and p99 values. Tokio timer granularity contributes to these loopback latencies.
+- The TCP reference uses kernel TCP and TLS 1.3 with the same ring AES-128-GCM cipher. TLS runs in userspace. The TCP reference uses the host's loopback configuration.
+- The runner discards one warm-up round and shuffles variant, MTU, and workload order in each block with seed 569. Each timed matrix reserved all 18 PwrAgent CPU slots. The reservation coordinates other PwrAgent workloads. Host operating-system activity still runs.
+
+## Reproduce the macOS baseline
+
+Use the benchmark commit for both builds. Each build was performed with a four-slot CPU reservation.
+
+```sh
+export RUSTC_WRAPPER="$(command -v sccache || true)"
+export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4
+mkdir -p target/perf-pwr569
+cargo build --release -p bench --bin transport
+cp target/release/transport target/perf-pwr569/portable-base
+cargo build --release -p bench --bin transport --features fast-apple-datapath
+cp target/release/transport target/perf-pwr569/apple-base
+```
+
+Reserve full capacity for the timed matrix. The current-thread runtime is selected with worker count zero.
+
+```sh
+python3 bench/transport_matrix.py \
+  --variant portable target/perf-pwr569/portable-base 0 default \
+  --variant apple target/perf-pwr569/apple-base 0 default \
+  --tcp target/perf-pwr569/portable-base \
+  --rounds 7 --mib 256 --loss-mib 16 > target/perf-pwr569/macos-baseline.jsonl
+```
+
+Run profiles separately with `--scenario bulk --mtu 1280 8192 --mib 2048` and `--sample-dir target/perf-pwr569/baseline-profiles`. The 1,280 B portable server had 952 top-of-stack samples in `__sendmsg`, 32 in AES-GCM seal, 20 in `poll_transmit`, 12 in memmove, and 7 in sent-packet insertion. The Apple server had 959 in `sendmsg_x`, 49 in AES-GCM seal, and 14 in memmove. At 8 KiB, the Apple server had 665 in `sendmsg_x`, 189 in AES-GCM seal, and 23 in memmove. The receivers had substantial idle samples in `kevent`. These stack sample counts include waits. The tables use process CPU time.
+
+## macOS baseline
+
+The table reports median throughput and combined peer CPU over seven randomized rounds. The per-peer breakdown appears in the paired comparisons below. The existing Apple opt-in reduced bulk CPU by 20.2%, 24.3%, and 15.3% at 1,280, 1,452, and 8,192 B. Its 1,280 B loss throughput fell 14.9% and loss CPU rose 7.2%. At 8 KiB, mixed p99 rose 3.1% and loss CPU rose 10.6%.
+
+| UDP payload | Workload | Portable MiB/s | Apple MiB/s | Portable ms/MiB | Apple ms/MiB | Portable p50 / p99 (ms) | Apple p50 / p99 (ms) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | 219.62 | 288.42 | 8.370 | 6.678 | — | — |
+| 1280 | mixed | 213.22 | 271.52 | 8.618 | 7.029 | 3.504 / 6.937 | 2.783 / 6.137 |
+| 1280 | loss | 110.95 | 94.45 | 13.810 | 14.800 | — | — |
+| 1452 | bulk | 235.24 | 331.77 | 7.714 | 5.838 | — | — |
+| 1452 | mixed | 229.95 | 304.11 | 7.924 | 6.232 | 3.008 / 6.464 | 2.683 / 5.522 |
+| 1452 | loss | 109.96 | 118.04 | 13.290 | 13.016 | — | — |
+| 8192 | bulk | 1103.96 | 1339.03 | 1.690 | 1.432 | — | — |
+| 8192 | mixed | 1054.29 | 1419.39 | 1.756 | 1.392 | 0.772 / 1.596 | 1.269 / 1.645 |
+| 8192 | loss | 560.89 | 601.17 | 3.082 | 3.410 | — | — |
+
+The TLS/TCP reference reached **3,609.90 MiB/s at 0.568 ms/MiB**.
+
+## Windows verification
+
+`cargo clippy --target x86_64-pc-windows-gnu -p quinn-udp --all-targets` passed on macOS using Command Line Tools Clang to compile the `alloca` dependency. MinGW GCC is absent on the host. Reproduce with the same four-slot environment and these compiler overrides.
+
+```sh
+CC_x86_64_pc_windows_gnu=/Library/Developer/CommandLineTools/usr/bin/clang \
+CFLAGS_x86_64_pc_windows_gnu=-ffreestanding \
+AR_x86_64_pc_windows_gnu=/Library/Developer/CommandLineTools/usr/bin/ar \
+cargo clippy --target x86_64-pc-windows-gnu -p quinn-udp --all-targets
+```
+
+[Quinn #2041](https://github.com/quinn-rs/quinn/issues/2041) remains open. The thread includes oversized datagrams and driver-dependent URO/RSC reports. Several possible causes remain under investigation. [Winsock specifies that the final segment in a coalesced message may differ in size](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options). Cross-Clippy verifies Rust compilation and linting. Native tests must cover short final segments, truncation and missing control messages, and actual coalescing on an affected NIC before enabling URO by default. The Windows lab reported its provider executor as unconfigured.
+
+## macOS baseline per peer
+
+CPU columns are medians in ms/MiB. The median of the total can differ from the sum of the rounded component medians. The endpoint's send counter records logical UDP transmit operations. A segmented transmit can carry multiple datagrams.
+
+| Payload | Workload | Variant | Rounds | MiB/s | Total CPU | Client user / sys | Server user / sys | Client / server RSS (MiB) | p50 / p99 (ms) | Missed probes | Server sends / MiB | Client ACKs / MiB |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | apple | 7 | 288.42 | 6.678 | 0.677 / 2.574 | 0.492 / 2.934 | 10.89 / 9.77 | — | — | 86.88 | 83.86 |
+| 1280 | bulk | portable | 7 | 219.62 | 8.370 | 0.936 / 2.987 | 0.776 / 3.658 | 8.80 / 9.66 | — | — | 843.71 | 186.04 |
+| 1280 | loss | apple | 7 | 94.45 | 14.800 | 1.749 / 6.469 | 1.450 / 5.139 | 8.73 / 9.53 | — | — | 233.75 | 299.19 |
+| 1280 | loss | portable | 7 | 110.95 | 13.810 | 1.825 / 5.161 | 1.572 / 5.296 | 8.47 / 9.47 | — | — | 849.06 | 326.44 |
+| 1280 | mixed | apple | 7 | 271.52 | 7.029 | 0.706 / 2.719 | 0.511 / 3.092 | 11.02 / 9.86 | 2.783 / 6.137 | 236 | 87.06 | 85.35 |
+| 1280 | mixed | portable | 7 | 213.22 | 8.618 | 0.976 / 3.084 | 0.788 / 3.715 | 9.06 / 9.70 | 3.504 / 6.937 | 352 | 844.72 | 194.79 |
+| 1452 | bulk | apple | 7 | 331.77 | 5.838 | 0.607 / 2.240 | 0.452 / 2.529 | 10.69 / 9.73 | — | — | 76.42 | 74.51 |
+| 1452 | bulk | portable | 7 | 235.24 | 7.714 | 0.908 / 2.743 | 0.730 / 3.351 | 8.98 / 9.64 | — | — | 741.73 | 165.22 |
+| 1452 | loss | apple | 7 | 118.04 | 13.016 | 1.493 / 5.738 | 1.302 / 4.535 | 8.88 / 9.52 | — | — | 204.75 | 265.81 |
+| 1452 | loss | portable | 7 | 109.96 | 13.290 | 1.802 / 4.887 | 1.476 / 5.125 | 8.53 / 9.47 | — | — | 746.31 | 280.19 |
+| 1452 | mixed | apple | 7 | 304.11 | 6.232 | 0.654 / 2.383 | 0.481 / 2.714 | 10.98 / 9.86 | 2.683 / 5.522 | 190 | 76.77 | 76.89 |
+| 1452 | mixed | portable | 7 | 229.95 | 7.924 | 0.920 / 2.829 | 0.735 / 3.439 | 8.92 / 9.66 | 3.008 / 6.464 | 286 | 742.72 | 165.99 |
+| 8192 | bulk | apple | 7 | 1339.03 | 1.432 | 0.245 / 0.460 | 0.224 / 0.503 | 12.36 / 9.80 | — | — | 13.91 | 17.75 |
+| 8192 | bulk | portable | 7 | 1103.96 | 1.690 | 0.290 / 0.525 | 0.264 / 0.615 | 9.69 / 9.47 | — | — | 131.67 | 33.53 |
+| 8192 | loss | apple | 7 | 601.17 | 3.410 | 0.562 / 1.217 | 0.570 / 1.052 | 10.12 / 9.67 | — | — | 36.19 | 47.56 |
+| 8192 | loss | portable | 7 | 560.89 | 3.082 | 0.567 / 0.953 | 0.545 / 1.018 | 9.11 / 9.44 | — | — | 130.06 | 50.31 |
+| 8192 | mixed | apple | 7 | 1419.39 | 1.392 | 0.239 / 0.448 | 0.221 / 0.488 | 11.47 / 9.81 | 1.269 / 1.645 | 0 | 14.25 | 18.02 |
+| 8192 | mixed | portable | 7 | 1054.29 | 1.756 | 0.303 / 0.541 | 0.269 / 0.640 | 9.91 / 9.48 | 0.772 / 1.596 | 0 | 132.08 | 31.68 |
+| host | tcp | tcp-tls | 7 | 3609.90 | 0.568 | 0.189 / 0.093 | 0.165 / 0.121 | 7.44 / 7.52 | — | — | — | — |
