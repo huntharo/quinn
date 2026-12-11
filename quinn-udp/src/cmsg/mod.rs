@@ -95,7 +95,8 @@ impl<'a, M: MsgHdr> Iter<'a, M> {
     ///
     /// `hdr` must hold a pointer to memory outliving `'a` which can be soundly read for the
     /// lifetime of the constructed `Iter` and contains a buffer of native cmsgs, i.e. is aligned
-    //  for native `cmsghdr`, is fully initialized, and has correct internal links.
+    /// for native `cmsghdr` and is fully initialized. On Unix the caller must also guarantee
+    /// correct internal links. On Windows the iterator checks that each next header fits.
     pub(crate) unsafe fn new(hdr: &'a M) -> Self {
         Self {
             hdr,
@@ -112,7 +113,8 @@ impl<'a, M: MsgHdr> Iterator for Iter<'a, M> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.cmsg.take()?;
-        // SAFETY: `new` guarantees that the buffer contains valid, correctly linked cmsgs
+        // SAFETY: the current header fits in the control buffer, either by the caller's
+        // guarantee on Unix or by the bounds checks in the Windows header implementation.
         self.cmsg = NonNull::new(unsafe { self.hdr.cmsg_nxt_hdr(current.as_ptr()) });
         let current = CMsg {
             ptr: current,
@@ -160,8 +162,8 @@ impl<C: CMsgHdr> CMsg<'_, C> {
 
     /// Returns a pointer to the payload of this control message
     ///
-    /// The payload is readable for `self.len()` bytes minus the header, for the lifetime of
-    /// `self`.
+    /// On Windows, validate the record length against the control buffer before
+    /// accessing this pointer. A provider can return a header with an invalid length.
     pub(crate) fn data(&self) -> *const c_uchar {
         // SAFETY: `ptr` points to a header inside the control buffer, per `Iter::new`
         unsafe { C::cmsg_data(self.ptr.as_ptr()) }
