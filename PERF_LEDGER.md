@@ -253,3 +253,84 @@ At 1,280 B mixed load, send-readiness improved median paired throughput by 52.30
 The exclusive macOS smoke run recorded all 72 cases. Seven arms completed all nine MTU and workload combinations. The ACK threshold 10 arm completed the six 1,280 and 1,452 B cases, and each of its three 8,192 B trials hit the eight-second watchdog. In the three failing cases the server reported readiness and the client never reported completing the transfer. This isolates the failure to the tested jumbo and ACK configuration without identifying the cause inside the socket or protocol driver. The earlier all-variant warm-up timeout had no per-trial diagnostics, so its exact failing arm is unknown.
 
 The seven-round confirmation in `target/perf-pwr569/run-macos-seven.sh` uses 128 MiB for bulk and mixed, 8 MiB under relay loss, and a separate discarded warm-up per matrix. It retains ACK threshold 10 at the two ordinary MTUs, excludes it from the jumbo matrix, and includes a same-host TLS/TCP bulk reference. Failed cases are retained with peer logs.
+
+### Seven-round macOS results
+
+The ordinary-MTU matrix completed all 343 timed trials and the jumbo matrix all 147. Both completed their discarded warm-up without errors. These are M5 Max loopback results. Each table row is an arm median over seven trials. The paired changes below use each round's Apple baseline and then take the median of the within-round change.
+
+| Payload | Workload | Arm | Rounds | MiB/s | Total ms/MiB | Client user / kernel | Server user / kernel | Client / server RSS MiB | p50 / p99 ms | Server lost / congestion |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | ack10 | 7 | 328.34 | 5.958 | 0.625 / 2.290 | 0.459 / 2.588 | 9.59 / 9.73 | — | 0 / 0 |
+| 1280 | bulk | apple-base | 7 | 305.67 | 6.406 | 0.653 / 2.474 | 0.493 / 2.784 | 10.05 / 9.75 | — | 0 / 0 |
+| 1280 | bulk | apple-single | 7 | 310.22 | 6.361 | 0.637 / 2.476 | 0.481 / 2.768 | 10.08 / 9.75 | — | 0 / 0 |
+| 1280 | bulk | recv-split | 7 | 268.00 | 7.219 | 0.719 / 2.767 | 0.523 / 3.181 | 10.58 / 9.78 | — | 0 / 0 |
+| 1280 | bulk | tx-batch | 7 | 314.24 | 6.221 | 0.644 / 2.384 | 0.449 / 2.748 | 10.14 / 9.81 | — | 0 / 0 |
+| 1280 | bulk | worker1 | 7 | 297.85 | 6.953 | 0.776 / 2.761 | 0.524 / 2.890 | 9.55 / 9.83 | — | 0 / 0 |
+| 1280 | bulk | worker18 | 7 | 270.51 | 11.735 | 1.209 / 5.542 | 0.834 / 4.208 | 10.00 / 10.00 | — | 0 / 0 |
+| 1280 | bulk | worker2 | 7 | 269.79 | 11.032 | 1.109 / 5.068 | 0.795 / 4.060 | 9.47 / 9.55 | — | 0 / 0 |
+| 1280 | loss | ack10 | 7 | 46.69 | 12.655 | 1.662 / 5.238 | 1.289 / 4.557 | 8.91 / 9.52 | — | 67 / 67 |
+| 1280 | loss | apple-base | 7 | 112.85 | 15.195 | 1.793 / 6.548 | 1.659 / 5.209 | 8.67 / 9.52 | — | 67 / 67 |
+| 1280 | loss | apple-single | 7 | 111.10 | 15.659 | 1.804 / 6.766 | 1.694 / 5.322 | 8.66 / 9.52 | — | 67 / 67 |
+| 1280 | loss | recv-split | 7 | 113.08 | 15.342 | 1.768 / 6.628 | 1.672 / 5.272 | 8.69 / 9.55 | — | 67 / 67 |
+| 1280 | loss | tx-batch | 7 | 113.82 | 15.219 | 1.785 / 6.556 | 1.663 / 5.215 | 8.69 / 9.58 | — | 67 / 67 |
+| 1280 | loss | worker1 | 7 | 107.83 | 16.582 | 2.202 / 7.464 | 1.684 / 5.341 | 8.72 / 9.50 | — | 67 / 67 |
+| 1280 | loss | worker18 | 7 | 105.67 | 28.568 | 3.476 / 14.117 | 2.742 / 8.325 | 9.22 / 10.02 | — | 67 / 67 |
+| 1280 | loss | worker2 | 7 | 106.96 | 23.824 | 2.846 / 11.525 | 2.247 / 6.978 | 8.69 / 9.52 | — | 67 / 67 |
+| 1280 | mixed | ack10 | 7 | 319.61 | 6.105 | 0.646 / 2.346 | 0.469 / 2.652 | 9.75 / 9.84 | 2.345 / 3.682 | 0 / 0 |
+| 1280 | mixed | apple-base | 7 | 310.15 | 6.444 | 0.656 / 2.519 | 0.497 / 2.773 | 10.38 / 9.86 | 2.464 / 3.732 | 0 / 0 |
+| 1280 | mixed | apple-single | 7 | 299.81 | 6.513 | 0.665 / 2.516 | 0.497 / 2.839 | 10.47 / 9.84 | 2.514 / 4.080 | 0 / 0 |
+| 1280 | mixed | recv-split | 7 | 311.18 | 6.359 | 0.642 / 2.476 | 0.481 / 2.759 | 9.88 / 9.86 | 2.477 / 3.754 | 0 / 0 |
+| 1280 | mixed | tx-batch | 7 | 316.48 | 6.214 | 0.645 / 2.388 | 0.452 / 2.728 | 10.09 / 9.92 | 2.432 / 3.631 | 0 / 0 |
+| 1280 | mixed | worker1 | 7 | 291.16 | 7.094 | 0.813 / 2.812 | 0.530 / 2.954 | 9.88 / 9.91 | 1.285 / 5.113 | 0 / 0 |
+| 1280 | mixed | worker18 | 7 | 269.08 | 11.985 | 1.254 / 5.696 | 0.863 / 4.229 | 10.14 / 10.06 | 0.999 / 4.772 | 0 / 0 |
+| 1280 | mixed | worker2 | 7 | 268.73 | 10.960 | 1.107 / 4.942 | 0.801 / 4.056 | 9.45 / 9.81 | 0.472 / 3.067 | 0 / 0 |
+| 1452 | bulk | ack10 | 7 | 363.70 | 5.350 | 0.578 / 2.037 | 0.429 / 2.309 | 9.81 / 9.70 | — | 0 / 0 |
+| 1452 | bulk | apple-base | 7 | 347.43 | 5.657 | 0.592 / 2.171 | 0.456 / 2.438 | 10.06 / 9.72 | — | 0 / 0 |
+| 1452 | bulk | apple-single | 7 | 353.60 | 5.626 | 0.578 / 2.187 | 0.444 / 2.417 | 10.14 / 9.72 | — | 0 / 0 |
+| 1452 | bulk | recv-split | 7 | 343.75 | 5.724 | 0.598 / 2.204 | 0.454 / 2.471 | 10.36 / 9.75 | — | 0 / 0 |
+| 1452 | bulk | tx-batch | 7 | 351.40 | 5.581 | 0.590 / 2.122 | 0.424 / 2.445 | 10.06 / 9.78 | — | 0 / 0 |
+| 1452 | bulk | worker1 | 7 | 327.07 | 6.358 | 0.738 / 2.503 | 0.495 / 2.622 | 9.66 / 9.80 | — | 0 / 0 |
+| 1452 | bulk | worker18 | 7 | 312.08 | 10.700 | 1.117 / 5.137 | 0.761 / 3.633 | 9.98 / 10.00 | — | 0 / 0 |
+| 1452 | bulk | worker2 | 7 | 300.59 | 9.832 | 1.009 / 4.440 | 0.733 / 3.650 | 9.52 / 9.56 | — | 0 / 0 |
+| 1452 | loss | ack10 | 7 | 56.90 | 10.488 | 1.432 / 4.312 | 1.105 / 3.704 | 9.17 / 9.53 | — | 59 / 59 |
+| 1452 | loss | apple-base | 7 | 126.84 | 13.693 | 1.645 / 5.883 | 1.489 / 4.690 | 8.80 / 9.52 | — | 59 / 59 |
+| 1452 | loss | apple-single | 7 | 126.51 | 13.709 | 1.632 / 5.916 | 1.492 / 4.677 | 8.75 / 9.50 | — | 59 / 59 |
+| 1452 | loss | recv-split | 7 | 123.95 | 13.991 | 1.684 / 5.924 | 1.533 / 4.745 | 8.77 / 9.56 | — | 59 / 59 |
+| 1452 | loss | tx-batch | 7 | 126.50 | 13.524 | 1.633 / 5.771 | 1.508 / 4.617 | 8.86 / 9.61 | — | 59 / 59 |
+| 1452 | loss | worker1 | 7 | 123.47 | 15.529 | 2.048 / 6.856 | 1.641 / 4.890 | 8.73 / 9.50 | — | 59 / 59 |
+| 1452 | loss | worker18 | 7 | 116.02 | 25.542 | 3.088 / 12.255 | 2.471 / 7.647 | 9.23 / 10.02 | — | 59 / 59 |
+| 1452 | loss | worker2 | 7 | 119.55 | 22.058 | 2.686 / 10.757 | 2.163 / 6.588 | 8.73 / 9.50 | — | 59 / 59 |
+| 1452 | mixed | ack10 | 7 | 355.71 | 5.488 | 0.599 / 2.080 | 0.443 / 2.365 | 10.05 / 9.81 | 2.211 / 3.357 | 0 / 0 |
+| 1452 | mixed | apple-base | 7 | 348.73 | 5.712 | 0.599 / 2.212 | 0.455 / 2.446 | 10.03 / 9.83 | 1.874 / 3.348 | 0 / 0 |
+| 1452 | mixed | apple-single | 7 | 346.84 | 5.724 | 0.597 / 2.211 | 0.456 / 2.465 | 10.09 / 9.84 | 1.936 / 3.334 | 0 / 0 |
+| 1452 | mixed | recv-split | 7 | 344.32 | 5.716 | 0.600 / 2.201 | 0.452 / 2.464 | 10.34 / 9.86 | 2.128 / 3.389 | 0 / 0 |
+| 1452 | mixed | tx-batch | 7 | 351.32 | 5.585 | 0.599 / 2.120 | 0.424 / 2.442 | 10.42 / 9.92 | 2.262 / 3.617 | 0 / 0 |
+| 1452 | mixed | worker1 | 7 | 344.54 | 6.076 | 0.708 / 2.402 | 0.480 / 2.501 | 9.56 / 9.86 | 0.925 / 3.515 | 0 / 0 |
+| 1452 | mixed | worker18 | 7 | 294.43 | 11.205 | 1.205 / 5.333 | 0.809 / 3.858 | 10.23 / 10.06 | 0.990 / 3.401 | 0 / 0 |
+| 1452 | mixed | worker2 | 7 | 306.66 | 9.738 | 1.003 / 4.479 | 0.719 / 3.564 | 9.45 / 9.78 | 0.505 / 2.675 | 0 / 0 |
+| 8192 | bulk | apple-base | 7 | 1304.90 | 1.497 | 0.263 / 0.474 | 0.241 / 0.521 | 11.88 / 9.81 | — | 0 / 0 |
+| 8192 | bulk | apple-single | 7 | 1399.36 | 1.430 | 0.251 / 0.451 | 0.235 / 0.492 | 10.84 / 9.80 | — | 0 / 0 |
+| 8192 | bulk | recv-split | 7 | 1377.87 | 1.436 | 0.249 / 0.454 | 0.231 / 0.495 | 11.02 / 9.81 | — | 0 / 0 |
+| 8192 | bulk | tx-batch | 7 | 1441.73 | 1.348 | 0.248 / 0.399 | 0.228 / 0.480 | 11.45 / 9.92 | — | 0 / 0 |
+| 8192 | bulk | worker1 | 7 | 1420.97 | 1.503 | 0.272 / 0.491 | 0.235 / 0.504 | 10.30 / 9.75 | — | 0 / 0 |
+| 8192 | bulk | worker18 | 7 | 1238.44 | 2.803 | 0.418 / 1.226 | 0.326 / 0.832 | 11.45 / 10.12 | — | 0 / 0 |
+| 8192 | bulk | worker2 | 7 | 1197.26 | 2.560 | 0.380 / 1.051 | 0.309 / 0.811 | 10.80 / 9.62 | — | 0 / 0 |
+| 8192 | loss | apple-base | 7 | 590.36 | 3.916 | 0.735 / 1.293 | 0.744 / 1.162 | 10.44 / 9.62 | — | 10 / 10 |
+| 8192 | loss | apple-single | 7 | 624.14 | 4.298 | 0.800 / 1.421 | 0.834 / 1.232 | 10.00 / 9.61 | — | 10 / 10 |
+| 8192 | loss | recv-split | 7 | 561.55 | 4.078 | 0.776 / 1.356 | 0.773 / 1.190 | 10.11 / 9.64 | — | 10 / 10 |
+| 8192 | loss | tx-batch | 7 | 685.30 | 3.745 | 0.702 / 1.232 | 0.719 / 1.086 | 9.92 / 9.84 | — | 10 / 10 |
+| 8192 | loss | worker1 | 7 | 595.63 | 4.330 | 0.844 / 1.504 | 0.778 / 1.210 | 9.89 / 9.61 | — | 10 / 10 |
+| 8192 | loss | worker18 | 7 | 472.54 | 7.482 | 1.182 / 3.128 | 1.022 / 2.080 | 10.59 / 10.11 | — | 10 / 10 |
+| 8192 | loss | worker2 | 7 | 538.01 | 6.041 | 1.027 / 2.459 | 0.892 / 1.664 | 10.02 / 9.61 | — | 10 / 10 |
+| 8192 | mixed | apple-base | 7 | 1275.57 | 1.516 | 0.265 / 0.482 | 0.246 / 0.526 | 11.22 / 9.83 | 0.997 / 1.927 | 0 / 0 |
+| 8192 | mixed | apple-single | 7 | 1363.89 | 1.463 | 0.257 / 0.464 | 0.238 / 0.505 | 11.95 / 9.77 | 1.202 / 1.857 | 0 / 0 |
+| 8192 | mixed | recv-split | 7 | 1417.43 | 1.428 | 0.251 / 0.454 | 0.229 / 0.495 | 11.34 / 9.83 | 0.669 / 1.073 | 0 / 0 |
+| 8192 | mixed | tx-batch | 7 | 1477.70 | 1.380 | 0.251 / 0.412 | 0.229 / 0.488 | 11.66 / 9.98 | 1.244 / 1.888 | 0 / 0 |
+| 8192 | mixed | worker1 | 7 | 1420.50 | 1.515 | 0.278 / 0.487 | 0.236 / 0.508 | 10.64 / 9.77 | 0.507 / 1.244 | 0 / 0 |
+| 8192 | mixed | worker18 | 7 | 1310.00 | 2.747 | 0.408 / 1.195 | 0.318 / 0.820 | 11.12 / 10.12 | 1.150 / 1.817 | 0 / 0 |
+| 8192 | mixed | worker2 | 7 | 1261.59 | 2.381 | 0.364 / 0.973 | 0.301 / 0.749 | 10.64 / 9.78 | 0.673 / 1.248 | 0 / 0 |
+| host | tcp | tcp-tls | 7 | 3831.47 | 0.582 | 0.201 / 0.092 | 0.176 / 0.121 | 7.42 / 7.52 | — | — |
+
+ACK threshold 10 cut paired bulk CPU by 7.28% at 1,280 B and 5.86% at 1,452 B. Under relay loss, it cut throughput by 58.62% and 55.43%, respectively, in addition to the jumbo smoke timeouts. The larger TX batch cut paired jumbo mixed CPU by 8.96%, but raised 1,452 B mixed p99 by 6.69%. The single-send Apple path cut paired jumbo bulk CPU by 4.44% and raised it by 9.74% under jumbo relay loss. Receive splitting cut paired jumbo mixed CPU by 7.02% but raised 1,280 B bulk CPU by 7.01%. All four remain experimental.
+
+Compared with current-thread, the 18-worker arm used 86.20% more paired CPU at 1,280 B bulk and 91.59% more in jumbo bulk. One worker improved paired jumbo mixed p99 by 33.29% but increased 1,280 B bulk CPU by 7.77% and jumbo relay-loss CPU by 8.71%. Two workers improved paired jumbo mixed p99 by 34.48% with 56.23% more CPU. The current-thread baseline gives the stronger CPU tradeoff across the matrix. These data cover the benchmark's two runtime processes on one host.
