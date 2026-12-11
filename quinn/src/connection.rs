@@ -1238,6 +1238,9 @@ impl State {
         let mut transmits = 0;
 
         let max_datagrams = sender.max_transmit_segments().min(MAX_TRANSMIT_SEGMENTS);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let max_datagrams = max_datagrams
+            .min((MAX_KERNEL_GSO_PAYLOAD / usize::from(self.inner.current_mtu())).max(1));
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -1551,3 +1554,7 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+/// The Linux UDP segmentation syscall accepts a single aggregate UDP payload.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MAX_KERNEL_GSO_PAYLOAD: usize = 65_507;

@@ -172,3 +172,23 @@ The defect was reproducible with a raw IPv4 loopback socket in the same guest. W
 The first round shows a jumbo correctness problem as well as a performance gap. The large-batch candidate combines the byte ceiling with larger sends and a larger driver budget. The isolated ceiling arm is needed to attribute the change. These initial results do not establish a repeatable win at ordinary MTUs or justify raising the driver budget.
 
 The userspace send-readiness candidate in `target/perf-pwr569/send-readiness.patch` avoids creating a fresh writability future and cloning the shared socket on successful nonblocking sends. A blocked send creates a future once and retains it until readiness or an error. The staged test covers the initial `WouldBlock`, a suspended readiness future, and two subsequent successful sends. Both userspace candidates built as isolated Linux ARM64 release binaries. The send-readiness tests passed on macOS, along with strict Quinn all-target Clippy. Paired benchmarks remain pending for both.
+
+## Seven-round Linux jumbo byte-ceiling confirmation
+
+The randomized comparison used `sh target/perf-pwr569/run-paired.sh linux-gso` on LinuxKit ARM64. It transferred 32 MiB in bulk and mixed trials, and 4 MiB in the relay workload. All 63 timed trials were present and each arm ran once in each of seven rounds. The shell wrapper reported a parse error after the matrix because it was edited while running. The result rows were complete and every process produced its expected transfer and connection records.
+
+| Workload | Arm | MiB/s | Combined ms/MiB | Client user / kernel | Server user / kernel | Client / server peak RSS MiB | p50 / p99 ms | Server lost / congestion events |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Bulk | Linux base | 8.81 | 5.658 | 1.299 / 0.729 | 2.769 / 0.816 | 11.77 / 11.77 | — | 8282 / 1103 |
+| Bulk | Byte ceiling | 1035.65 | 1.168 | 0.392 / 0.241 | 0.385 / 0.210 | 11.77 / 11.77 | — | 302 / 24 |
+| Bulk | Larger TX batch | 1207.34 | 1.094 | 0.319 / 0.190 | 0.398 / 0.201 | 11.77 / 11.77 | — | 315 / 24 |
+| Mixed | Linux base | 9.20 | 5.690 | 1.428 / 0.836 | 2.634 / 0.835 | 11.77 / 11.77 | 25.170 / 34.325 | 8368 / 1107 |
+| Mixed | Byte ceiling | 1295.46 | 0.968 | 0.291 / 0.183 | 0.304 / 0.177 | 11.77 / 11.77 | 0.545 / 1.242 | 335 / 27 |
+| Mixed | Larger TX batch | 1213.64 | 1.066 | 0.303 / 0.215 | 0.352 / 0.164 | 11.77 / 11.77 | 0.964 / 1.931 | 297 / 23 |
+| Relay loss | Linux base | 10.24 | 8.505 | 1.386 / 2.171 | 2.480 / 2.013 | 11.77 / 11.77 | — | 530 / 72 |
+| Relay loss | Byte ceiling | 594.55 | 3.707 | 0.790 / 0.921 | 0.649 / 1.202 | 12.60 / 11.77 | — | 52 / 8 |
+| Relay loss | Larger TX batch | 552.75 | 4.011 | 0.829 / 1.397 | 0.827 / 1.102 | 16.25 / 11.77 | — | 61 / 9 |
+
+All values in the table are medians. Relative to the base arm, the byte ceiling cut the median paired combined CPU by 77.42% in bulk, 82.99% in mixed and 56.41% under relay loss. The mixed p99 fell 96.20% across paired trials, from a median 34.325 ms to 1.242 ms. Faster completion shortened the sample window, with median 11 completed probes in the byte-ceiling arm and 209 in the base arm. Median missed probes fell from 1,519 to zero. Relay-loss client peak RSS increased by 0.83 MiB, while recorded server peak RSS was the same. Peak RSS in bulk and mixed stayed at the observed process floor. These results support landing the byte ceiling while keeping the current driver budget. The larger-batch arm also contains the byte ceiling and still needs separate ordinary-MTU evidence.
+
+The branch passed locked workspace tests (437 passed, five ignored), strict workspace all-target Clippy, formatting, and the native Linux Quinn library suite (48 passed, three ignored) with the byte ceiling applied.
