@@ -107,7 +107,7 @@ The isolated release binaries and patches for these candidates are in `target/pe
 | Apple single send | Use the single-message syscall for an unbatched transmit on the Apple path. | macOS Apple path |
 | ACK threshold and placement | Compare a negotiated threshold of 10 and Tokio worker counts 1, 2, and 18 with the existing configuration and current-thread scheduler. | macOS Apple path |
 
-The checkout service timed out earlier requests for an exclusive run while other reservations were active. The prepared commands in `target/perf-pwr569/run-paired.sh` run the macOS screening or Linux comparison once an exclusive grant is available. Candidate results, native Windows measurements, and TCP parity remain open. Riser has a measured baseline for review and still needs a verified candidate before choosing a fork revision.
+The checkout service timed out earlier requests for an exclusive run while other reservations were active. The prepared commands in `target/perf-pwr569/run-paired.sh` run the macOS screening or Linux comparison once an exclusive grant is available. The subsequent validation results appear below. Cross-host Riser A/B and TCP parity remain open.
 
 ## Reference comparison and native Windows handoff
 
@@ -131,7 +131,7 @@ Operator telemetry for Riser commit `c10f5d7` used a 64 MiB Linux-to-Windows QUI
 
 The peer advertised `max_udp_payload_size=1472` and the path used 1,452 B, with zero recorded losses and congestion events. The Windows socket advertised a GSO capability of 512 segments and a receive buffer sizing factor of 64. The connection driver still limits a transmit to 10 segments in the baseline. The Linux client received 54,898 datagrams over 6,107 batches and sent 5,670 UDP datagrams, or 88.59 datagrams/MiB, with one datagram per transmit. `udp_tx.datagrams` counts every outbound datagram. `frame_tx.acks` counts ACK frames, including bundled ACKs. For the next ACK-frequency comparison, use both counters and the Windows server's `frame_rx.acks`, user and privileged CPU, throughput, and loss. Socket capability figures give bounds. Actual per-operation batching comes from measured datagrams and I/O counts.
 
-The native candidate under test is `6bdb62df`. For the next userspace ablation, `target/perf-pwr569/tx-eligibility.patch` skips fit calculations when no loss probe is queued and reuses the already-computed frame eligibility flags when assembling each packet. It is staged for a paired comparison against the same release source and runtime settings.
+The native candidate tested below is `6bdb62df`. For the userspace ablation, `target/perf-pwr569/tx-eligibility.patch` skips fit calculations when no loss probe is queued and reuses the already-computed frame eligibility flags when assembling each packet. The Linux userspace comparison below uses that candidate against the same release source and runtime settings.
 
 ## Native Windows Server 2022 candidate results
 
@@ -351,3 +351,17 @@ The standalone macOS discovery run completed all 56 timed bulk trials. It used 3
 | 8192 | Ceiling first | 8192 / 8192 | 1 / 1 | 958.76 | 2.067 | 0.390 / 0.608 | 0.370 / 0.700 | 9.23 / 9.44 |
 
 The paired throughput and CPU interquartile ranges crossed zero at every target. The evidence supports fewer probes on these paths, with a steady-transfer throughput or CPU benefit still unestablished. Ceiling-first remains opt-in. This was a bulk run, so mixed-load latency was outside its scope. The raw rows are in `target/perf-pwr569/macos-mtu-ablation.jsonl`.
+
+## Focused macOS jumbo ACK reproduction
+
+The follow-up used one 32 MiB bulk transfer per arm on M5 Max IPv4 loopback, with an 8,192 B payload limit and an eight-second watchdog. All five arms were attempted. The raw rows and peer logs are in `target/perf-pwr569/macos-jumbo-ack-diagnostic.jsonl`.
+
+| Socket path and options | Result |
+|---|---|
+| Apple fast path, baseline ACK policy | Completed at 921.58 MiB/s and 2.720 combined ms/MiB, 8,192 B on both peers, zero recorded server loss |
+| Apple fast path, ACK threshold 10, original harness | Timed out |
+| Portable socket path, ACK threshold 10 | Timed out |
+| Apple fast path, ACK threshold 10, rebuilt harness | Timed out |
+| Apple fast path, ACK threshold 10, rebuilt harness with 4 MiB socket buffers | Timed out |
+
+In each timeout the server reported readiness and the client produced no transfer record. The failure reproduced on both socket paths, and it persisted with the 4 MiB buffer setting. These runs establish the observed timeout pattern. They leave the internal cause open. ACK threshold 10 remains an experimental setting.
