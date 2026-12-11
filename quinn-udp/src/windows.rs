@@ -251,7 +251,9 @@ impl UdpSocketState {
     ) -> io::Result<usize> {
         // we cannot use [`socket2::MsgHdrMut`] as we do not have access to inner field which holds the WSAMSG
         let mut ctrl_buf = cmsg::Aligned([0; CMSG_LEN]);
-        let mut source = WinSock::SOCKADDR_INET::default();
+        // SAFETY: SOCKADDR_INET is a plain C union of integer/byte address fields;
+        // all-zero bytes are valid and work across windows-sys versions that omit Default.
+        let mut source: WinSock::SOCKADDR_INET = unsafe { std::mem::zeroed() };
         let mut data = WinSock::WSABUF {
             buf: bufs[0].as_mut_ptr(),
             len: bufs[0].len() as _,
