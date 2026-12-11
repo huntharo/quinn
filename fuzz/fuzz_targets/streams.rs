@@ -1,13 +1,22 @@
-#![no_main]
+#![cfg_attr(fuzzing, no_main)]
 
+#[cfg(fuzzing)]
 use arbitrary::Arbitrary;
+#[cfg(fuzzing)]
 use libfuzzer_sys::fuzz_target;
+#[cfg(fuzzing)]
+use proto::{
+    fuzzing::{ConnectionState, ResetStream, Retransmits, StreamsState},
+    Dir, SendStream, Side, StreamId, Streams, VarInt,
+};
 
-extern crate proto;
-use proto::fuzzing::{ConnectionState, ResetStream, Retransmits, StreamsState};
-use proto::{Dir, Side, StreamId, VarInt};
-use proto::{SendStream, Streams};
+#[cfg(not(fuzzing))]
+fn main() {
+    eprintln!("Run this target with `cargo fuzz run streams`.");
+    std::process::exit(2);
+}
 
+#[cfg(fuzzing)]
 #[derive(Arbitrary, Debug)]
 struct StreamParams {
     side: Side,
@@ -19,6 +28,7 @@ struct StreamParams {
     dir: Dir,
 }
 
+#[cfg(fuzzing)]
 #[derive(Arbitrary, Debug)]
 enum Operation {
     Open,
@@ -29,6 +39,7 @@ enum Operation {
     Reset(StreamId),
 }
 
+#[cfg(fuzzing)]
 fuzz_target!(|input: (StreamParams, Vec<Operation>)| {
     let (params, operations) = input;
     let (mut pending, conn_state) = (Retransmits::default(), ConnectionState::Established);

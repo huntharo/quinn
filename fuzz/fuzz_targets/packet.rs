@@ -1,13 +1,20 @@
-#![no_main]
+#![cfg_attr(fuzzing, no_main)]
 
-extern crate proto;
-
+#[cfg(fuzzing)]
 use libfuzzer_sys::fuzz_target;
+#[cfg(fuzzing)]
 use proto::{
     fuzzing::{PacketParams, PartialDecode},
     FixedLengthConnectionIdParser, DEFAULT_SUPPORTED_VERSIONS,
 };
 
+#[cfg(not(fuzzing))]
+fn main() {
+    eprintln!("Run this target with `cargo fuzz run packet`.");
+    std::process::exit(2);
+}
+
+#[cfg(fuzzing)]
 fuzz_target!(|data: PacketParams| {
     let len = data.buf.len();
     let supported_versions = DEFAULT_SUPPORTED_VERSIONS.to_vec();
