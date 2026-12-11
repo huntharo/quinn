@@ -19,6 +19,12 @@ enum Role {
     Relay,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum MtuSearch {
+    Binary,
+    UpperBoundFirst,
+}
+
 #[derive(Parser)]
 struct Args {
     role: Role,
@@ -32,6 +38,16 @@ struct Args {
     /// UDP payload size, excluding the IP and UDP headers.
     #[arg(long, default_value_t = 1452, value_parser = clap::value_parser!(u16).range(1200..=8192))]
     mtu: u16,
+    /// Discover the path MTU from 1200 bytes, up to the limit given by --mtu.
+    #[arg(long)]
+    mtu_search: Option<MtuSearch>,
+    /// Requested socket send and receive buffer sizes in MiB.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    udp_buffer_mib: Option<u16>,
+    /// Opt into Windows UDP receive coalescing for this trial.
+    #[cfg(windows)]
+    #[arg(long)]
+    windows_uro: bool,
     /// Zero uses a current-thread runtime. Positive values use the work-stealing runtime.
     #[arg(long, default_value_t = 0)]
     workers: usize,
@@ -116,10 +132,18 @@ async fn quic(args: &Args) -> Result<()> {
     let mut config = EndpointConfig::default();
     config.max_udp_payload_size(args.mtu)?;
     let mut transport = TransportConfig::default();
-    transport
-        .initial_mtu(args.mtu)
-        .min_mtu(args.mtu)
-        .mtu_discovery_config(None);
+    if let Some(search) = args.mtu_search {
+        let mut discovery = quinn::MtuDiscoveryConfig::default();
+        discovery
+            .upper_bound(args.mtu)
+            .probe_upper_bound_first(matches!(search, MtuSearch::UpperBoundFirst));
+        transport.mtu_discovery_config(Some(discovery));
+    } else {
+        transport
+            .initial_mtu(args.mtu)
+            .min_mtu(args.mtu)
+            .mtu_discovery_config(None);
+    }
     if let Some(threshold) = args.ack_threshold {
         let mut acks = quinn::AckFrequencyConfig::default();
         acks.ack_eliciting_threshold(threshold.into());
@@ -144,7 +168,7 @@ async fn quic(args: &Args) -> Result<()> {
     let socket = UdpSocket::bind(bind)?;
     let runtime = Arc::new(TokioRuntime);
     #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
-    let endpoint = {
+    {
         let os = std::process::Command::new("/usr/bin/uname")
             .arg("-r")
             .output()?;
@@ -157,16 +181,26 @@ async fn quic(args: &Args) -> Result<()> {
             os.status.success() && major >= 20,
             "requires macOS 11 or newer"
         );
-        let socket = runtime.wrap_udp_socket_with(socket, |_, udp| {
+    }
+    let socket = runtime.wrap_udp_socket_with(socket, |socket, udp| {
+        if let Some(mib) = args.udp_buffer_mib {
+            let bytes = usize::from(mib) * 1024 * 1024;
+            udp.set_send_buffer_size(socket.into(), bytes)?;
+            udp.set_recv_buffer_size(socket.into(), bytes)?;
+        }
+        #[cfg(windows)]
+        if args.windows_uro {
+            udp.set_gro(socket.into(), true)?;
+        }
+        #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
+        {
             // SAFETY: the benchmark requires macOS 11 or later. Quinn's UDP
             // backend resolves both private API symbols before use.
             unsafe { udp.set_apple_fast_path() };
-            Ok(())
-        })?;
-        Endpoint::new_with_abstract_socket(config, server_config, socket, runtime)?
-    };
-    #[cfg(not(all(target_os = "macos", feature = "fast-apple-datapath")))]
-    let endpoint = Endpoint::new(config, server_config, socket, runtime)?;
+        }
+        Ok(())
+    })?;
+    let endpoint = Endpoint::new_with_abstract_socket(config, server_config, socket, runtime)?;
 
     let bytes = u64::from(args.mib) * 1024 * 1024;
     if server {
@@ -308,6 +342,10 @@ fn print_stats(connection: &Connection) {
         stats.frame_tx.acks,
         stats.path.lost_packets,
         stats.path.congestion_events,
+    );
+    println!(
+        "mtu_probes {} {}",
+        stats.path.sent_plpmtud_probes, stats.path.lost_plpmtud_probes,
     );
 }
 

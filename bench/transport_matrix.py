@@ -136,12 +136,14 @@ def main():
     parser.add_argument("--scenario", choices=["bulk", "mixed", "loss"], nargs="+", default=["bulk", "mixed", "loss"])
     parser.add_argument("--mtu", nargs="+", type=int, default=[1280, 1452, 8192])
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--warmup-rounds", type=int, default=1)
     parser.add_argument("--seed", type=int, default=569)
     parser.add_argument("--mib", type=int, default=256)
     parser.add_argument("--loss-mib", type=int, default=32)
     parser.add_argument("--drop-every", type=int, default=100)
     parser.add_argument("--probe-ms", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=90)
+    parser.add_argument("--keep-going", action="store_true", help="Record failed trials and continue")
     parser.add_argument("--sample-dir", type=Path, help="Save macOS sample profiles for a separate, untimed run")
     args = parser.parse_args()
     if not args.variant and not args.tcp:
@@ -157,12 +159,30 @@ def main():
     if args.tcp:
         matrix.append(("tcp-tls", args.tcp.resolve(), 0, "default", "tcp", 8192))
     rng = random.Random(args.seed)
-    for number in range(args.rounds + 1):
+    for number in range(1 - args.warmup_rounds, args.rounds + 1):
         rng.shuffle(matrix)
         for order, run in enumerate(matrix):
             with tempfile.TemporaryDirectory(prefix="quinn-transport-") as tmp:
-                result = trial(args, run, Path(tmp))
-            if number:
+                directory = Path(tmp)
+                try:
+                    result = trial(args, run, directory)
+                except (OSError, RuntimeError) as error:
+                    name, _, workers, ack, scenario, mtu = run
+                    logs = {
+                        role: (directory / role).read_text()
+                        for role in ("client", "server", "relay")
+                        if (directory / role).exists()
+                    }
+                    if not args.keep_going:
+                        raise RuntimeError(
+                            f"{name}: {scenario} at {mtu} B in round {number}: {logs}"
+                        ) from error
+                    result = {
+                        "variant": name, "workers": workers, "ack_threshold": ack,
+                        "scenario": scenario, "mtu": mtu,
+                        "error": str(error), "logs": logs,
+                    }
+            if number > 0 or "error" in result:
                 print(json.dumps({"round": number, "order": order, "seed": args.seed, **result}), flush=True)
 
 
