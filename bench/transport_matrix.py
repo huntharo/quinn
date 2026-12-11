@@ -83,6 +83,9 @@ def trial(args, run, directory):
         options += ["--probe-ms", str(args.probe_ms)]
     if ack != "default":
         options += ["--ack-threshold", ack]
+    discovery = args.discovery.get(name)
+    if discovery:
+        options += ["--mtu-search", discovery]
     if scenario == "tcp":
         options += ["--tcp"]
     processes = []
@@ -118,7 +121,9 @@ def trial(args, run, directory):
         if scenario != "tcp":
             for peer, proc in (("client", client), ("server", server)):
                 stats = proc.values("quic", "actual_mtu tx rx tx_ios acks lost congestion")
-                if stats["actual_mtu"] != mtu:
+                if discovery:
+                    stats.update(proc.values("mtu_probes", "mtu_probes_sent mtu_probes_lost"))
+                elif stats["actual_mtu"] != mtu:
                     raise RuntimeError(f"{peer} used MTU {stats['actual_mtu']}, expected {mtu}")
                 result[peer].update(stats)
         return result
@@ -132,6 +137,8 @@ def trial(args, run, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--variant", nargs=4, action="append", metavar=("NAME", "BINARY", "WORKERS", "ACK"))
+    parser.add_argument("--discovery", nargs=2, action="append", default=[], metavar=("NAME", "MODE"),
+                        help="Run a named variant with binary or upper-bound-first MTU discovery")
     parser.add_argument("--tcp", type=Path, help="Add a TLS/TCP loopback bulk reference")
     parser.add_argument("--scenario", choices=["bulk", "mixed", "loss"], nargs="+", default=["bulk", "mixed", "loss"])
     parser.add_argument("--mtu", nargs="+", type=int, default=[1280, 1452, 8192])
@@ -148,6 +155,10 @@ def main():
     args = parser.parse_args()
     if not args.variant and not args.tcp:
         parser.error("at least one --variant or --tcp is required")
+    args.discovery = dict(args.discovery)
+    names = {name for name, *_ in args.variant or []}
+    if args.discovery.keys() - names or set(args.discovery.values()) - {"binary", "upper-bound-first"}:
+        parser.error("--discovery requires a declared variant and binary or upper-bound-first")
     if args.sample_dir:
         args.sample_dir.mkdir(parents=True, exist_ok=True)
         args.rounds = 0
