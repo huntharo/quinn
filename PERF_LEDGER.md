@@ -93,3 +93,18 @@ CPU columns are medians in ms/MiB. The median of the total can differ from the s
 | 8192 | mixed | apple | 7 | 1419.39 | 1.392 | 0.239 / 0.448 | 0.221 / 0.488 | 11.47 / 9.81 | 1.269 / 1.645 | 0 | 14.25 | 18.02 |
 | 8192 | mixed | portable | 7 | 1054.29 | 1.756 | 0.303 / 0.541 | 0.269 / 0.640 | 9.91 / 9.48 | 0.772 / 1.596 | 0 | 132.08 | 31.68 |
 | host | tcp | tcp-tls | 7 | 3609.90 | 0.568 | 0.189 / 0.093 | 0.165 / 0.121 | 7.44 / 7.52 | — | — | — | — |
+
+## Verification and pending comparisons
+
+The workspace tests passed with 434 tests and doctests passing and five ignored. Workspace all-target Clippy passed with warnings denied, as did Clippy for the Apple benchmark and UDP feature build. The two fuzz targets that use instrumented protocol internals now select them under `cfg(fuzzing)`. The instrumented fuzz package also passed all-target Clippy.
+
+The isolated release binaries and patches for these candidates are in `target/perf-pwr569/`.
+
+| Candidate | Change | Built for |
+|---|---|---|
+| Transmit batch | Raise the segment cap from 10 to 48 and allow up to 96 datagrams per offloaded poll. Bound Linux and Windows kernel batches to 65,507 UDP payload bytes. | macOS Apple path and Linux arm64 |
+| Receive split | Split the owned extent directly into its datagrams and avoid the intermediate reference-counted split per receive message. | macOS Apple path and Linux arm64 |
+| Apple single send | Use the single-message syscall for an unbatched transmit on the Apple path. | macOS Apple path |
+| ACK threshold and placement | Compare a negotiated threshold of 10 and Tokio worker counts 1, 2, and 18 with the existing configuration and current-thread scheduler. | macOS Apple path |
+
+The checkout service timed out earlier requests for an exclusive run while other reservations were active. The prepared commands in `target/perf-pwr569/run-paired.sh` run the macOS screening or Linux comparison once an exclusive grant is available. Candidate results, native Windows measurements, and TCP parity remain open. Riser has a measured baseline for review and still needs a verified candidate before choosing a fork revision.
