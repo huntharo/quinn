@@ -132,3 +132,21 @@ Operator telemetry for Riser commit `c10f5d7` used a 64 MiB Linux-to-Windows QUI
 The peer advertised `max_udp_payload_size=1472` and the path used 1,452 B, with zero recorded losses and congestion events. The Windows socket advertised a GSO capability of 512 segments and a receive buffer sizing factor of 64. The connection driver still limits a transmit to 10 segments in the baseline. The Linux client received 54,898 datagrams over 6,107 batches and sent 5,670 UDP datagrams, or 88.59 datagrams/MiB, with one datagram per transmit. `udp_tx.datagrams` counts every outbound datagram. `frame_tx.acks` counts ACK frames, including bundled ACKs. For the next ACK-frequency comparison, use both counters and the Windows server's `frame_rx.acks`, user and privileged CPU, throughput, and loss. Socket capability figures give bounds. Actual per-operation batching comes from measured datagrams and I/O counts.
 
 The native candidate under test is `6bdb62df`. For the next userspace ablation, `target/perf-pwr569/tx-eligibility.patch` skips fit calculations when no loss probe is queued and reuses the already-computed frame eligibility flags when assembling each packet. It is staged for a paired comparison against the same release source and runtime settings.
+
+## Native Windows Server 2022 candidate results
+
+The coordinator ran commit `6bdb62df668e1428e8c932905786c0fa7f79d040` on EC2 `t3.xlarge` with 128 MiB transfers and ring AES-128-GCM. The matrix used five randomized rounds, one discarded warm-up, and seed 569. Native tests passed 62/62 across `cargo test --locked -p quinn-udp` (14/14) and `cargo test --locked -p quinn-proto mtu` (48/48), including the short-final segment, malformed metadata, and MTU search cases. These transport benchmark results are separate from the 24 ms Riser M28 reference.
+
+| Arm | MiB/s [p25–p75] | Combined ms/MiB | Server user / kernel | Client user / kernel | Server MTU / TX datagrams / RX datagrams / TX operations / ACK frames / lost packets / congestion events | Probes server / client |
+|---|---:|---:|---:|---:|---|---:|
+| TLS/TCP | 708.43 [689.1–741.1] | 2.319 | 0.37 / 1.10 | 0.37 / 0.24 | — | — |
+| QUIC 1,452 B, default | 274.27 [271.6–275.1] | 6.470 | 1.22 / 1.22 | 1.83 / 1.71 | 1452 / 94741 / 9228 / 13469 / 813 / 211 / 80 | 0 / 0 |
+| QUIC 1,452 B, 4 MiB buffers | 248.21 [242.6–248.3] | 7.324 | 1.95 / 1.10 | 1.59 / 2.44 | 1452 / 94774 / 9987 / 9773 / 332 / 0 / 0 | 0 / 0 |
+| QUIC 1,452 B, 4 MiB buffers and URO | 375.98 [363.9–377.9] | 4.761 | 1.59 / 0.73 | 1.47 / 1.34 | 1452 / 94688 / 5392 / 9635 / 191 / 0 / 0 | 0 / 0 |
+| QUIC MTU binary search | 251.01 [241.9–260.9] | 7.324 | 1.71 / 1.83 | 1.71 / 2.32 | 1452 / — / — / — / — / 0 / 0 | 4 / 4 |
+| QUIC MTU ceiling first | 245.80 [238.8–258.9] | 7.446 | 2.08 / 1.34 | 2.20 / 1.83 | 1452 / — / — / — / — / 0 / 0 | 1 / 1 |
+| QUIC 8,192 B, 4 MiB buffers and URO | 475.44 [469.0–478.5] | 2.930 | 0.61 / 0.61 | 0.85 / 0.85 | 8192 / 16525 / 3360 / 1731 / 112 / 0 / 0 | 0 / 0 |
+
+At 1,452 B, adding URO to the 4 MiB buffer arm increased throughput by 51.5%, reduced combined CPU by 35.0%, and kept median loss at zero. Median kernel CPU fell from 1.10 to 0.73 ms/MiB on the server and 2.44 to 1.34 on the client. Moving from default buffers to 4 MiB buffers alone eliminated recorded median packet loss while decreasing throughput by 9.5% and increasing CPU by 13.2%. Ceiling-first reached the same 1,452 B path limit in one probe per peer versus four, with no lost probes. Median steady-transfer throughput fell from 251.01 to 245.80 MiB/s. These data establish a probe-count improvement.
+
+At 8,192 B with URO, the sum of the reported server CPU component medians was 1.22 ms/MiB versus 1.47 for TLS/TCP. Combined CPU was still 2.930 versus 2.319 ms/MiB, and throughput was 475.44 versus 708.43 MiB/s. The 1,452 B URO arm used 2.442 ms/MiB more combined CPU than TLS/TCP. Its separate user medians summed to 3.06 and its kernel medians summed to 2.07 ms/MiB. Component medians and the median combined measurement are computed independently.
