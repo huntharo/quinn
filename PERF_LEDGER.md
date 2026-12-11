@@ -66,7 +66,7 @@ AR_x86_64_pc_windows_gnu=/Library/Developer/CommandLineTools/usr/bin/ar \
 cargo clippy --target x86_64-pc-windows-gnu -p quinn-udp --all-targets
 ```
 
-[Quinn #2041](https://github.com/quinn-rs/quinn/issues/2041) remains open. The thread includes oversized datagrams and driver-dependent URO/RSC reports. Several possible causes remain under investigation. [Winsock specifies that the final segment in a coalesced message may differ in size](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options). Cross-Clippy verifies Rust compilation and linting. Native tests must cover short final segments, truncation and missing control messages, and actual coalescing on an affected NIC before enabling URO by default. The Windows lab reported its provider executor as unconfigured.
+[Quinn #2041](https://github.com/quinn-rs/quinn/issues/2041) remains open. The thread includes oversized datagrams and driver-dependent URO/RSC reports. Several possible causes remain under investigation. [Winsock specifies that the final segment in a coalesced message may differ in size](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options). Cross-Clippy verifies Rust compilation and linting. Native tests must cover short final segments, truncation and missing control messages, and actual coalescing on an affected NIC before enabling URO by default. The coordinator owns the native Windows Server 2022 EC2 harness for this validation.
 
 ## macOS baseline per peer
 
