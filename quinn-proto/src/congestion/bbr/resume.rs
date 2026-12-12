@@ -386,7 +386,7 @@ impl Bbr {
             r.tokens = self.init_cwnd.min(10 * self.current_mtu);
             self.cwnd = jump;
             self.min_rtt = min_rtt;
-            self.probe_rtt_last_started_at = Some(now);
+            self.min_rtt_stamp = Some(now);
             self.pacing_rate = BandwidthEstimation::bw_from_delta(jump, rtt).unwrap();
             self.current_round_trip_end_packet_number = self.max_sent_packet_number;
             return;
@@ -430,7 +430,7 @@ impl Bbr {
         self.round_wo_bw_gain = 0;
         self.ack_aggregation = Default::default();
         self.current_round_trip_end_packet_number = self.max_sent_packet_number;
-        self.probe_rtt_last_started_at = Some(now);
+        self.min_rtt_stamp = Some(now);
     }
 }
 

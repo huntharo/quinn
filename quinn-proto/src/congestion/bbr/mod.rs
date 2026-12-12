@@ -47,7 +47,9 @@ pub struct Bbr {
     min_cwnd: u64,
     prev_in_flight_count: u64,
     exit_probe_rtt_at: Option<Instant>,
-    probe_rtt_last_started_at: Option<Instant>,
+    min_rtt_stamp: Option<Instant>,
+    latest_acked_send_time: Option<Instant>,
+    probe_rtt_round_passed: bool,
     min_rtt: Duration,
     exiting_quiescence: bool,
     pacing_rate: u64,
@@ -89,7 +91,9 @@ impl Bbr {
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
-            probe_rtt_last_started_at: None,
+            min_rtt_stamp: None,
+            latest_acked_send_time: None,
+            probe_rtt_round_passed: false,
             min_rtt: Default::default(),
             exiting_quiescence: false,
             pacing_rate: 0,
@@ -214,12 +218,22 @@ impl Bbr {
         }
     }
 
-    fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
-        !app_limited
-            && self
-                .probe_rtt_last_started_at
-                .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
-                .unwrap_or(true)
+    // Consume the shortest positive sample in this ACK batch. The connection
+    // updates its path RTT estimator only after calling on_end_acks.
+    fn update_min_rtt(&mut self, now: Instant, app_limited: bool) -> bool {
+        let Some(sent) = self.latest_acked_send_time.take() else {
+            return false;
+        };
+        let sample = now.saturating_duration_since(sent);
+        let expired = !app_limited
+            && self.min_rtt_stamp.is_some_and(|stamp| {
+                now.saturating_duration_since(stamp) > Duration::from_secs(10)
+            });
+        if self.min_rtt_stamp.is_none() || sample < self.min_rtt || expired {
+            self.min_rtt = sample;
+            self.min_rtt_stamp = Some(now);
+        }
+        expired
     }
 
     fn maybe_enter_or_exit_probe_rtt(
@@ -227,16 +241,15 @@ impl Bbr {
         now: Instant,
         is_round_start: bool,
         bytes_in_flight: u64,
-        app_limited: bool,
+        min_rtt_expired: bool,
     ) {
-        let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
         if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
             // |bytes_in_flight| is at the target small value.
             self.exit_probe_rtt_at = None;
-            self.probe_rtt_last_started_at = Some(now);
+            self.probe_rtt_round_passed = false;
         }
 
         if self.mode == Mode::ProbeRtt {
@@ -251,14 +264,17 @@ impl Bbr {
                         self.exit_probe_rtt_at = Some(now + K_PROBE_RTT_TIME);
                     }
                 }
-                Some(exit_time) if is_round_start && now >= exit_time => {
-                    if !self.is_at_full_bandwidth {
-                        self.enter_startup_mode();
-                    } else {
-                        self.enter_probe_bandwidth_mode(now);
+                Some(exit_time) => {
+                    self.probe_rtt_round_passed |= is_round_start;
+                    if self.probe_rtt_round_passed && now >= exit_time {
+                        self.min_rtt_stamp = Some(now);
+                        if !self.is_at_full_bandwidth {
+                            self.enter_startup_mode();
+                        } else {
+                            self.enter_probe_bandwidth_mode(now);
+                        }
                     }
                 }
-                Some(_) => {}
             }
         }
 
@@ -415,7 +431,7 @@ impl Controller for Bbr {
         sent: Instant,
         bytes: u64,
         app_limited: bool,
-        rtt: &RttEstimator,
+        _rtt: &RttEstimator,
     ) {
         if self.controlling() {
             self.acked_bytes += bytes;
@@ -424,8 +440,9 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
+        // Every packet in the batch has the same ACK time.
+        if sent < now && self.latest_acked_send_time.is_none_or(|prev| sent > prev) {
+            self.latest_acked_send_time = Some(sent);
         }
     }
 
@@ -439,6 +456,7 @@ impl Controller for Bbr {
         if self.controlling() {
             return;
         }
+        let min_rtt_expired = self.update_min_rtt(now, app_limited);
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
             bytes_acked,
@@ -474,7 +492,7 @@ impl Controller for Bbr {
         self.maybe_exit_startup_or_drain(now, in_flight);
 
         if self.resume_phase() != Some(ResumePhase::Reconnaissance) {
-            self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+            self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, min_rtt_expired);
         }
 
         // After the model is updated, recalculate the pacing rate and congestion window.
@@ -754,6 +772,108 @@ mod tests {
         bbr.max_acked_packet_number = 13;
         bbr.update_recovery_state(true);
         assert_eq!(bbr.recovery_state, RecoveryState::NotInRecovery);
+    }
+
+    fn ack(bbr: &mut Bbr, now: Instant, sample: Duration, app_limited: bool) {
+        let sent = now - sample;
+        let pn = bbr.max_sent_packet_number + 1;
+        bbr.on_sent(sent, 1200, pn);
+        bbr.on_ack(
+            now,
+            sent,
+            1200,
+            app_limited,
+            &RttEstimator::new(Duration::from_millis(333)),
+        );
+        bbr.on_end_acks(now, 0, app_limited, Some(pn));
+    }
+
+    #[test]
+    fn first_ack_starts_the_min_rtt_clock() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        let sample = Duration::from_millis(80);
+        ack(&mut bbr, start, sample, false);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert_eq!(bbr.min_rtt, sample);
+        assert_eq!(bbr.min_rtt_stamp, Some(start));
+
+        let lower = start + Duration::from_secs(9);
+        ack(&mut bbr, lower, sample / 2, false);
+        assert_eq!(bbr.min_rtt, sample / 2);
+        assert_eq!(bbr.min_rtt_stamp, Some(lower));
+        ack(&mut bbr, lower + Duration::from_secs(10), sample, false);
+        assert_ne!(bbr.mode, Mode::ProbeRtt);
+        assert_eq!(bbr.min_rtt_stamp, Some(lower));
+    }
+
+    #[test]
+    fn min_rtt_uses_shortest_positive_sample_in_ack_batch() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let now = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        for ms in [90, 30, 0, 60] {
+            bbr.on_ack(now, now - Duration::from_millis(ms), 1200, true, &rtt);
+        }
+        bbr.on_end_acks(now, 0, true, Some(4));
+        assert_eq!(bbr.min_rtt, Duration::from_millis(30));
+        assert_eq!(bbr.mode, Mode::Startup);
+        bbr.on_end_acks(now + Duration::from_secs(11), 0, false, None);
+        assert_ne!(bbr.mode, Mode::ProbeRtt);
+    }
+
+    #[test]
+    fn probe_rtt_requires_expiry_drain_time_and_a_round() {
+        let start = Instant::now();
+        let sample = Duration::from_millis(40);
+        for full in [false, true] {
+            let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+            ack(&mut bbr, start, sample, false);
+            bbr.is_at_full_bandwidth = full;
+            let stale = start + Duration::from_secs(11);
+            ack(&mut bbr, stale, sample, true);
+            assert_ne!(bbr.mode, Mode::ProbeRtt);
+            let probe = stale + sample;
+            ack(&mut bbr, probe, sample * 2, false);
+            assert_eq!(bbr.mode, Mode::ProbeRtt);
+            assert_eq!(bbr.min_rtt, sample * 2);
+            let exit = probe + Duration::from_millis(200);
+            ack(&mut bbr, exit - Duration::from_millis(1), sample * 2, false);
+            assert_eq!(bbr.mode, Mode::ProbeRtt);
+            bbr.on_end_acks(exit, 0, false, None);
+            assert_eq!(bbr.mode, if full { Mode::ProbeBw } else { Mode::Startup });
+            assert_eq!(bbr.min_rtt_stamp, Some(exit));
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    proptest::proptest! {
+        #[test]
+        fn min_rtt_clock_tracks_only_improvements(
+            observations in proptest::collection::vec((1u64..=9000, 1u64..=250_000, proptest::bool::ANY), 1..80)
+        ) {
+            let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+            let mut now = Instant::now();
+            let mut minimum = Duration::MAX;
+            let mut stamp = now;
+            for (gap, micros, limited) in observations {
+                now += Duration::from_millis(gap);
+                let sample = Duration::from_micros(micros);
+                if now - stamp > Duration::from_secs(10) {
+                    break;
+                }
+                if sample < minimum {
+                    minimum = sample;
+                    stamp = now;
+                }
+                ack(&mut bbr, now, sample, limited);
+                proptest::prop_assert_eq!(bbr.min_rtt, minimum);
+                proptest::prop_assert_eq!(bbr.min_rtt_stamp, Some(stamp));
+                proptest::prop_assert_ne!(bbr.mode, Mode::ProbeRtt);
+            }
+            ack(&mut bbr, stamp + Duration::from_secs(10) + Duration::from_nanos(1), minimum, false);
+            proptest::prop_assert_eq!(bbr.mode, Mode::ProbeRtt);
+        }
     }
 
     #[test]
