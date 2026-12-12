@@ -91,6 +91,11 @@ def trial(args, run, directory):
         options += ["--mtu-search", discovery]
     if scenario == "tcp":
         options += ["--tcp"]
+    else:
+        if args.bbr:
+            options += ["--bbr"]
+        if args.no_gso:
+            options += ["--no-gso"]
     processes = []
     profilers = []
     deadline = time.monotonic() + args.timeout
@@ -117,6 +122,8 @@ def trial(args, run, directory):
             "variant": name, "workers": workers, "ack_threshold": ack,
             "scenario": scenario, "mtu": mtu,
             "udp_buffer_mib": int(buffer_mib) if buffer_mib else None,
+            "quic_bbr": args.bbr and scenario != "tcp",
+            "quic_no_gso": args.no_gso and scenario != "tcp",
             "client": client.metrics(deadline), "server": server.metrics(deadline),
             **client.values("transfer", "bytes wall_ns"),
         }
@@ -125,6 +132,8 @@ def trial(args, run, directory):
         if scenario != "tcp":
             for peer, proc in (("client", client), ("server", server)):
                 stats = proc.values("quic", "actual_mtu tx rx tx_ios acks lost congestion")
+                if args.bbr:
+                    stats.update(proc.values("path", "rtt_us cwnd rx_ios"))
                 if discovery:
                     stats.update(proc.values("mtu_probes", "mtu_probes_sent mtu_probes_lost"))
                 elif stats["actual_mtu"] != mtu:
@@ -145,6 +154,10 @@ def main():
                         help="Run a named variant with binary or upper-bound-first MTU discovery")
     parser.add_argument("--udp-buffer-mib", nargs=2, action="append", default=[], metavar=("NAME", "MIB"),
                         help="Request UDP send and receive buffers for both peers of a variant")
+    parser.add_argument("--bbr", action="store_true",
+                        help="Use Quinn BBR for all QUIC arms. TCP retains the kernel setting.")
+    parser.add_argument("--no-gso", action="store_true",
+                        help="Send individual QUIC datagrams, e.g. with netem random loss")
     parser.add_argument("--tcp", type=Path, help="Add a TLS/TCP loopback bulk reference")
     parser.add_argument("--scenario", choices=["bulk", "mixed", "loss"], nargs="+", default=["bulk", "mixed", "loss"])
     parser.add_argument("--mtu", nargs="+", type=int, default=[1280, 1452, 8192])
