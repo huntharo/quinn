@@ -63,6 +63,15 @@ struct Args {
     /// Use Quinn's BBR controller for both QUIC peers.
     #[arg(long, conflicts_with = "tcp")]
     bbr: bool,
+    /// Observe a cold BBR transfer for a later Careful Resume run.
+    #[arg(long, requires = "bbr", conflicts_with = "resume_rtt_us")]
+    observe_bbr: bool,
+    /// Saved minimum RTT of the loopback test peer in microseconds.
+    #[arg(long, requires_all = ["bbr", "resume_cwnd"])]
+    resume_rtt_us: Option<u64>,
+    /// Bytes delivered in a previously observed RTT.
+    #[arg(long, requires = "resume_rtt_us")]
+    resume_cwnd: Option<u64>,
     /// Submit individual datagrams so netem can drop packets independently.
     #[arg(long, conflicts_with = "tcp")]
     no_gso: bool,
@@ -146,7 +155,25 @@ async fn quic(args: &Args) -> Result<()> {
         transport.stream_receive_window((u32::from(kib) * 1024).into());
     }
     if args.bbr {
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        let mut bbr = quinn::congestion::BbrConfig::default();
+        if server && (args.observe_bbr || args.resume_rtt_us.is_some()) {
+            ensure!(args.address.ip().is_loopback(), "resume requires loopback");
+            let saved = if let Some(us) = args.resume_rtt_us {
+                Some(
+                    quinn::congestion::BbrResume::new(
+                        args.address.ip(),
+                        Duration::from_micros(us),
+                        args.resume_cwnd.unwrap(),
+                        Instant::now(),
+                    )
+                    .context("invalid resume parameters")?,
+                )
+            } else {
+                None
+            };
+            bbr.careful_resume(saved);
+        }
+        transport.congestion_controller_factory(Arc::new(bbr));
     }
     if let Some(search) = args.mtu_search {
         let mut discovery = quinn::MtuDiscoveryConfig::default();
@@ -349,6 +376,25 @@ async fn probe_round_trips(
 
 fn print_stats(connection: &Connection) {
     let stats = connection.stats();
+    if let Some((phase, bbr)) = connection
+        .congestion_state()
+        .into_any()
+        .downcast::<quinn::congestion::Bbr>()
+        .ok()
+        .and_then(|bbr| bbr.resume_phase().map(|phase| (phase, bbr)))
+    {
+        let (rtt, window) = bbr
+            .resume_snapshot()
+            .map(|s| s.parameters())
+            .unwrap_or_default();
+        println!(
+            "resume {phase:?} {:?} {} {} {}",
+            bbr.resume_outcome(),
+            bbr.resume_jump().unwrap_or_default(),
+            rtt.as_micros(),
+            window
+        );
+    }
     println!(
         "path {} {} {}",
         stats.path.rtt.as_micros(),

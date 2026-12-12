@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Run only in a disposable Linux network namespace with a private loopback."""
+import argparse
+import json
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import time
+
+from transport_matrix import Process, wait_until
+
+
+def udp():
+    keys, values = (line.split()[1:] for line in Path("/proc/net/snmp").read_text().splitlines()
+                    if line.startswith("Udp:"))
+    return dict(zip(keys, map(int, values), strict=True))
+
+
+def netem(delay, loss, operation="replace"):
+    subprocess.run(["tc", "qdisc", operation, "dev", "lo", "root", "netem",
+                    "limit", "50000", "delay", f"{delay}ms", "loss", "random", f"{loss}%"],
+                   check=True)
+
+
+def trial(binary, directory, case, size, arm, saved):
+    delay = 70 if case == "high" else 40
+    netem(delay, 1 if case in ("loss", "high") else 0)
+    peers = []
+    options = ["--cert", directory / "cert.der", "--mib", str(size), "--mtu", "1452",
+               "--stream-window-kib", "8192", "--udp-buffer-mib", "4", "--bbr", "--no-gso"]
+    extra = []
+    if arm == "observe":
+        extra = ["--observe-bbr"]
+    elif arm == "warm":
+        extra = ["--resume-rtt-us", str(saved[0]), "--resume-cwnd", str(saved[1])]
+    start = udp()
+    deadline = time.monotonic() + 120
+    try:
+        server = Process([binary, "server", "127.0.0.1:0", *options, *extra], directory / "server")
+        peers.append(server)
+        client = Process([binary, "client", server.address(deadline), *options], directory / "client")
+        peers.append(client)
+        if case == "step":
+            # Keep the handshake and IW clean. Add loss during the probe.
+            wait_until(lambda: True if udp()["OutDatagrams"] - start["OutDatagrams"] >= 480 else None, deadline)
+            netem(delay, 1, "change")
+        result = dict(case=case, mib=size, arm=arm, client=client.metrics(deadline),
+                      server=server.metrics(deadline), saved=saved)
+        for role, proc in zip(("server", "client"), peers):
+            result[role].update(proc.values("quic", "mtu tx rx tx_ios acks lost congestion"))
+            result[role].update(proc.values("path", "rtt_us cwnd rx_ios"))
+        result.update(client.values("transfer", "bytes wall_ns"))
+        if result["bytes"] != size * 2**20:
+            raise ValueError("incomplete transfer")
+        if extra:
+            line, = (line for line in server.log.read_text().splitlines() if line.startswith("resume "))
+            _, phase, outcome, jump, rtt, cwnd = line.split()
+            result.update(phase=phase, outcome=outcome, jump=int(jump), snapshot=[int(rtt), int(cwnd)])
+        result["overruns"] = udp()["RcvbufErrors"] - start["RcvbufErrors"]
+        return result
+    except Exception:
+        for proc in peers:
+            print(proc.log.read_text(), file=sys.stderr)
+        raise
+    finally:
+        for proc in peers:
+            proc.stop()
+        subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--cases", nargs="+", choices=["clean64", "clean512", "loss", "step", "high"],
+                        default=["clean64", "clean512", "loss", "step", "high"])
+    args = parser.parse_args()
+    # LinuxKit also exposes dormant tunnel devices in --network none.
+    links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"]))
+    if [link["ifname"] for link in links if "UP" in link["flags"]] != ["lo"]:
+        raise RuntimeError("requires private loopback as the only active link")
+    rng = random.Random(569)
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        calibration = trial(args.binary, directory, "clean", 64, "observe", None)
+        print(json.dumps(calibration), flush=True)
+        saved = calibration["snapshot"]
+        if not all(saved):
+            raise RuntimeError("no complete delivery interval")
+        for index in range(args.rounds):
+            for case in args.cases:
+                size = 512 if case == "clean512" else 64
+                for arm in rng.sample(["cold", "warm"], 2):
+                    result = trial(args.binary, directory, case, size, arm, saved)
+                    print(json.dumps(dict(result, round=index)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
