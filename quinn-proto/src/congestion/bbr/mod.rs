@@ -679,6 +679,35 @@ mod tests {
     }
 
     #[test]
+    fn recovery_tracks_the_latest_loss_and_exits_on_new_progress() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let now = Instant::now();
+        bbr.on_sent(now, 1200, 10);
+        bbr.on_congestion_event(now, now, false, false, 1200);
+        bbr.update_recovery_state(false);
+        assert_eq!(bbr.recovery_state, RecoveryState::Conservation);
+        bbr.calculate_recovery_window(1200, 1200, 6000);
+        assert_eq!(bbr.recovery_window, 7200);
+
+        bbr.loss_state.reset();
+        bbr.on_sent(now, 1200, 12);
+        bbr.on_congestion_event(now, now, false, false, 9600);
+        bbr.update_recovery_state(true);
+        assert_eq!(bbr.recovery_state, RecoveryState::Growth);
+        bbr.calculate_recovery_window(1200, 9600, 0);
+        assert_eq!(bbr.recovery_window, bbr.min_cwnd);
+
+        bbr.loss_state.reset();
+        bbr.max_acked_packet_number = 12;
+        bbr.update_recovery_state(false);
+        assert_eq!(bbr.recovery_state, RecoveryState::Growth);
+        bbr.on_sent(now, 1200, 13);
+        bbr.max_acked_packet_number = 13;
+        bbr.update_recovery_state(true);
+        assert_eq!(bbr.recovery_state, RecoveryState::NotInRecovery);
+    }
+
+    #[test]
     fn metrics_report_bandwidth_estimate() {
         let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
         assert_eq!(bbr.metrics().bandwidth_estimate, None);
