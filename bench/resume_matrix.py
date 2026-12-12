@@ -18,15 +18,16 @@ def udp():
     return dict(zip(keys, map(int, values), strict=True))
 
 
-def netem(delay, loss, operation="replace"):
+def netem(delay, loss, rate, operation="replace"):
+    limit = ["rate", f"{rate}mbit"] if rate else []
     subprocess.run(["tc", "qdisc", operation, "dev", "lo", "root", "netem",
-                    "limit", "50000", "delay", f"{delay}ms", "loss", "random", f"{loss}%"],
+                    "limit", "50000", "delay", f"{delay}ms", "loss", "random", f"{loss}%", *limit],
                    check=True)
 
 
-def trial(binary, directory, case, size, arm, saved):
+def trial(binary, directory, case, size, arm, saved, rate):
     delay = 70 if case == "high" else 40
-    netem(delay, 1 if case in ("loss", "high") else 0)
+    netem(delay, 1 if case in ("loss", "high") else 0, rate)
     peers = []
     options = ["--cert", directory / "cert.der", "--mib", str(size), "--mtu", "1452",
                "--stream-window-kib", "8192", "--udp-buffer-mib", "4", "--bbr", "--no-gso"]
@@ -45,9 +46,9 @@ def trial(binary, directory, case, size, arm, saved):
         if case == "step":
             # Keep the handshake and IW clean. Add loss during the probe.
             wait_until(lambda: True if udp()["OutDatagrams"] - start["OutDatagrams"] >= 480 else None, deadline)
-            netem(delay, 1, "change")
+            netem(delay, 1, rate, "change")
         result = dict(case=case, mib=size, arm=arm, client=client.metrics(deadline),
-                      server=server.metrics(deadline), saved=saved)
+                      server=server.metrics(deadline), saved=saved, rate_mbit=rate)
         for role, proc in zip(("server", "client"), peers):
             result[role].update(proc.values("quic", "mtu tx rx tx_ios acks lost congestion"))
             result[role].update(proc.values("path", "rtt_us cwnd rx_ios"))
@@ -74,6 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--rate-mbit", type=int, help="Optional shared loopback qdisc rate")
     parser.add_argument("--cases", nargs="+", choices=["clean64", "clean512", "loss", "step", "high"],
                         default=["clean64", "clean512", "loss", "step", "high"])
     args = parser.parse_args()
@@ -84,7 +86,7 @@ def main():
     rng = random.Random(569)
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
-        calibration = trial(args.binary, directory, "clean", 64, "observe", None)
+        calibration = trial(args.binary, directory, "clean", 64, "observe", None, args.rate_mbit)
         print(json.dumps(calibration), flush=True)
         saved = calibration["snapshot"]
         if not all(saved):
@@ -93,7 +95,7 @@ def main():
             for case in args.cases:
                 size = 512 if case == "clean512" else 64
                 for arm in rng.sample(["cold", "warm"], 2):
-                    result = trial(args.binary, directory, case, size, arm, saved)
+                    result = trial(args.binary, directory, case, size, arm, saved, args.rate_mbit)
                     print(json.dumps(dict(result, round=index)), flush=True)
 
 
