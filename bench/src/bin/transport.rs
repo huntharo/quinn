@@ -60,6 +60,9 @@ struct Args {
     /// Use Quinn's BBR controller for both QUIC peers.
     #[arg(long, conflicts_with = "tcp")]
     bbr: bool,
+    /// Submit individual datagrams so netem can drop packets independently.
+    #[arg(long, conflicts_with = "tcp")]
+    no_gso: bool,
     /// Send every Nth server-to-client UDP datagram to the loss counter instead.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(2..))]
     drop_every: u32,
@@ -135,6 +138,7 @@ async fn quic(args: &Args) -> Result<()> {
     let mut config = EndpointConfig::default();
     config.max_udp_payload_size(args.mtu)?;
     let mut transport = TransportConfig::default();
+    transport.enable_segmentation_offload(!args.no_gso);
     if args.bbr {
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
