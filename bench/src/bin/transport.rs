@@ -44,6 +44,9 @@ struct Args {
     /// Requested socket send and receive buffer sizes in MiB.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1024))]
     udp_buffer_mib: Option<u16>,
+    /// Advertised per-stream receive window, in KiB.
+    #[arg(long, conflicts_with = "tcp", value_parser = clap::value_parser!(u16).range(1..))]
+    stream_window_kib: Option<u16>,
     /// Opt into Windows UDP receive coalescing for this trial.
     #[cfg(windows)]
     #[arg(long)]
@@ -139,6 +142,9 @@ async fn quic(args: &Args) -> Result<()> {
     config.max_udp_payload_size(args.mtu)?;
     let mut transport = TransportConfig::default();
     transport.enable_segmentation_offload(!args.no_gso);
+    if let Some(kib) = args.stream_window_kib {
+        transport.stream_receive_window((u32::from(kib) * 1024).into());
+    }
     if args.bbr {
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }

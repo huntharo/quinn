@@ -80,6 +80,9 @@ def trial(args, run, directory):
         "--mtu", str(mtu), "--workers", str(workers),
     ]
     buffer_mib = args.udp_buffer_mib.get(name)
+    window_kib = args.stream_window_kib.get(name)
+    if window_kib:
+        options += ["--stream-window-kib", window_kib]
     if buffer_mib:
         options += ["--udp-buffer-mib", buffer_mib]
     if scenario == "mixed":
@@ -122,6 +125,7 @@ def trial(args, run, directory):
             "variant": name, "workers": workers, "ack_threshold": ack,
             "scenario": scenario, "mtu": mtu,
             "udp_buffer_mib": int(buffer_mib) if buffer_mib else None,
+            "stream_window_kib": int(window_kib) if window_kib else None,
             "quic_bbr": args.bbr and scenario != "tcp",
             "quic_no_gso": args.no_gso and scenario != "tcp",
             "client": client.metrics(deadline), "server": server.metrics(deadline),
@@ -154,6 +158,8 @@ def main():
                         help="Run a named variant with binary or upper-bound-first MTU discovery")
     parser.add_argument("--udp-buffer-mib", nargs=2, action="append", default=[], metavar=("NAME", "MIB"),
                         help="Request UDP send and receive buffers for both peers of a variant")
+    parser.add_argument("--stream-window-kib", nargs=2, action="append", default=[], metavar=("NAME", "KIB"),
+                        help="Override per-stream receive credit for a QUIC variant")
     parser.add_argument("--bbr", action="store_true",
                         help="Use Quinn BBR for all QUIC arms. TCP retains the kernel setting.")
     parser.add_argument("--no-gso", action="store_true",
@@ -176,6 +182,11 @@ def main():
         parser.error("at least one --variant or --tcp is required")
     args.discovery = dict(args.discovery)
     names = {name for name, *_ in args.variant or []}
+    args.stream_window_kib = dict(args.stream_window_kib)
+    if args.stream_window_kib.keys() - names or any(
+        not v.isdecimal() or not 1 <= int(v) <= 65535 for v in args.stream_window_kib.values()
+    ):
+        parser.error("--stream-window-kib requires a declared variant and 1..65535 KiB")
     args.udp_buffer_mib = dict(args.udp_buffer_mib)
     if args.udp_buffer_mib.keys() - names or any(
         not v.isdecimal() or not 1 <= int(v) <= 1024 for v in args.udp_buffer_mib.values()
