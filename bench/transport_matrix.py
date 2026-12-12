@@ -79,6 +79,9 @@ def trial(args, run, directory):
         "--mib", str(mib), "--cert", directory / "cert.der",
         "--mtu", str(mtu), "--workers", str(workers),
     ]
+    buffer_mib = args.udp_buffer_mib.get(name)
+    if buffer_mib:
+        options += ["--udp-buffer-mib", buffer_mib]
     if scenario == "mixed":
         options += ["--probe-ms", str(args.probe_ms)]
     if ack != "default":
@@ -113,6 +116,7 @@ def trial(args, run, directory):
         result = {
             "variant": name, "workers": workers, "ack_threshold": ack,
             "scenario": scenario, "mtu": mtu,
+            "udp_buffer_mib": int(buffer_mib) if buffer_mib else None,
             "client": client.metrics(deadline), "server": server.metrics(deadline),
             **client.values("transfer", "bytes wall_ns"),
         }
@@ -139,6 +143,8 @@ def main():
     parser.add_argument("--variant", nargs=4, action="append", metavar=("NAME", "BINARY", "WORKERS", "ACK"))
     parser.add_argument("--discovery", nargs=2, action="append", default=[], metavar=("NAME", "MODE"),
                         help="Run a named variant with binary or upper-bound-first MTU discovery")
+    parser.add_argument("--udp-buffer-mib", nargs=2, action="append", default=[], metavar=("NAME", "MIB"),
+                        help="Request UDP send and receive buffers for both peers of a variant")
     parser.add_argument("--tcp", type=Path, help="Add a TLS/TCP loopback bulk reference")
     parser.add_argument("--scenario", choices=["bulk", "mixed", "loss"], nargs="+", default=["bulk", "mixed", "loss"])
     parser.add_argument("--mtu", nargs="+", type=int, default=[1280, 1452, 8192])
@@ -157,6 +163,11 @@ def main():
         parser.error("at least one --variant or --tcp is required")
     args.discovery = dict(args.discovery)
     names = {name for name, *_ in args.variant or []}
+    args.udp_buffer_mib = dict(args.udp_buffer_mib)
+    if args.udp_buffer_mib.keys() - names or any(
+        not v.isdecimal() or not 1 <= int(v) <= 1024 for v in args.udp_buffer_mib.values()
+    ):
+        parser.error("--udp-buffer-mib requires a declared variant and 1..1024 MiB")
     if args.discovery.keys() - names or set(args.discovery.values()) - {"binary", "upper-bound-first"}:
         parser.error("--discovery requires a declared variant and binary or upper-bound-first")
     if args.sample_dir:
