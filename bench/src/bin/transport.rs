@@ -57,6 +57,9 @@ struct Args {
     /// Set a negotiated ACK-eliciting threshold. Omit to use the transport default.
     #[arg(long)]
     ack_threshold: Option<u32>,
+    /// Use Quinn's BBR controller for both QUIC peers.
+    #[arg(long, conflicts_with = "tcp")]
+    bbr: bool,
     /// Send every Nth server-to-client UDP datagram to the loss counter instead.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(2..))]
     drop_every: u32,
@@ -132,6 +135,9 @@ async fn quic(args: &Args) -> Result<()> {
     let mut config = EndpointConfig::default();
     config.max_udp_payload_size(args.mtu)?;
     let mut transport = TransportConfig::default();
+    if args.bbr {
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    }
     if let Some(search) = args.mtu_search {
         let mut discovery = quinn::MtuDiscoveryConfig::default();
         discovery
@@ -333,6 +339,12 @@ async fn probe_round_trips(
 
 fn print_stats(connection: &Connection) {
     let stats = connection.stats();
+    println!(
+        "path {} {} {}",
+        stats.path.rtt.as_micros(),
+        stats.path.cwnd,
+        stats.udp_rx.ios,
+    );
     println!(
         "quic {} {} {} {} {} {} {}",
         stats.path.current_mtu,
