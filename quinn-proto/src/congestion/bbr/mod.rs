@@ -324,7 +324,7 @@ impl Bbr {
         // time.
         if self.is_at_full_bandwidth {
             self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
+        } else if self.cwnd < target_window || self.acked_bytes < self.init_cwnd {
             // If the connection is not yet out of startup phase, do not decrease
             // the window.
             self.cwnd += bytes_acked;
@@ -657,6 +657,26 @@ const DRAIN_TO_TARGET: bool = true;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_growth_compares_windows_in_bytes() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        // Without a bandwidth sample the target is the initial window.
+        let initial = bbr.init_cwnd;
+        bbr.acked_bytes = 1200;
+        bbr.calculate_cwnd(1200, 0);
+        assert_eq!(bbr.cwnd, initial + 1200);
+
+        bbr.acked_bytes = initial;
+        for window in [initial, initial + 1200] {
+            bbr.cwnd = window;
+            bbr.calculate_cwnd(1200, 0);
+            assert_eq!(bbr.cwnd, window);
+        }
+        bbr.cwnd = initial - 1200;
+        bbr.calculate_cwnd(1200, 0);
+        assert_eq!(bbr.cwnd, initial);
+    }
 
     #[test]
     fn metrics_report_bandwidth_estimate() {
