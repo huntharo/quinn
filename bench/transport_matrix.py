@@ -50,6 +50,8 @@ class Process:
             if self.child.returncode != 0:
                 raise RuntimeError(f"process failed: {self.log.read_text()}")
             return {
+                "voluntary": usage.ru_nvcsw,
+                "involuntary": usage.ru_nivcsw,
                 "user_s": usage.ru_utime,
                 "system_s": usage.ru_stime,
                 "peak_rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),

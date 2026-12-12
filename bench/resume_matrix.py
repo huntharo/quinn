@@ -27,17 +27,22 @@ def netem(delay, loss, rate, operation="replace"):
 
 def trial(binary, directory, case, size, arm, saved, rate):
     delay = 70 if case == "high" else 40
-    netem(delay, 1 if case in ("loss", "high") else 0, rate)
+    if case != "loop":
+        netem(delay, 1 if case in ("loss", "high") else 0, rate)
     peers = []
     options = ["--cert", directory / "cert.der", "--mib", str(size), "--mtu", "1452",
-               "--stream-window-kib", "8192", "--udp-buffer-mib", "4", "--bbr", "--no-gso"]
+               "--workers", "0", "--udp-buffer-mib", "1" if case == "loop" else "4"]
+    if case != "loop":
+        options.extend(["--stream-window-kib", "8192", "--no-gso"])
+    if arm != "cubic":
+        options.append("--bbr")
     extra = []
     if arm == "observe":
         extra = ["--observe-bbr"]
     elif arm == "warm":
         extra = ["--resume-rtt-us", str(saved[0]), "--resume-cwnd", str(saved[1])]
     start = udp()
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + (360 if arm == "cubic" else 120)
     try:
         server = Process([binary, "server", "127.0.0.1:0", *options, *extra], directory / "server")
         peers.append(server)
@@ -68,7 +73,8 @@ def trial(binary, directory, case, size, arm, saved, rate):
     finally:
         for proc in peers:
             proc.stop()
-        subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
+        if case != "loop":
+            subprocess.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=True)
 
 
 def main():
