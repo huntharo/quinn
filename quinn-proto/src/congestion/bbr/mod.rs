@@ -283,9 +283,9 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
-        let bdpf = bdp as f64;
-        let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
+        // Preserve sub-microsecond samples and avoid overflowing an integer
+        // duration * rate intermediate before applying the gain.
+        let cwnd = (self.min_rtt.as_secs_f64() * bw as f64 * f64::from(gain)) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
             return self.init_cwnd;
@@ -874,6 +874,19 @@ mod tests {
             ack(&mut bbr, stamp + Duration::from_secs(10) + Duration::from_nanos(1), minimum, false);
             proptest::prop_assert_eq!(bbr.mode, Mode::ProbeRtt);
         }
+    }
+
+    #[test]
+    fn bandwidth_delay_product_preserves_fractional_microseconds() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        bbr.min_rtt = Duration::from_nanos(500);
+        bbr.max_bandwidth.seed(1, 12_000_000_000);
+        assert_eq!(bbr.get_target_cwnd(2.0), 12_000);
+
+        // The microseconds * bytes/second intermediate used to overflow u64.
+        bbr.min_rtt = Duration::from_secs(20);
+        bbr.max_bandwidth.seed(2, 1_000_000_000_000);
+        assert_eq!(bbr.get_target_cwnd(1.0), 20_000_000_000_000);
     }
 
     #[test]
