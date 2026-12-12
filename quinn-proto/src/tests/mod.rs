@@ -5670,3 +5670,69 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     let stats = pair.client_conn_mut(client_ch).stats();
     assert_eq!(stats.path.spurious_congestion_events, 1);
 }
+
+#[test]
+fn bbr_resume_over_simulated_path() {
+    use congestion::{Bbr, BbrConfig, BbrResume, ResumeOutcome, ResumePhase};
+
+    for mark in [false, true] {
+        let mut config = server_config();
+        let mut bbr = BbrConfig::default();
+        bbr.initial_window(12_000).careful_resume(BbrResume::new(
+            Ipv6Addr::LOCALHOST.into(),
+            Duration::from_millis(80),
+            480_000,
+            Instant::now(),
+        ));
+        let mut transport = TransportConfig::default();
+        transport
+            .mtu_discovery_config(None)
+            .congestion_controller_factory(Arc::new(bbr));
+        config.transport_config(Arc::new(transport));
+        let mut pair = Pair::new(Default::default(), config);
+        pair.latency = Duration::from_millis(40);
+        let (_, server) = pair.connect();
+        let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
+        let payload = vec![0x42; 768 * 1024];
+        assert_eq!(
+            pair.server_send(server, stream).write(&payload).unwrap(),
+            payload.len()
+        );
+        pair.server_send(server, stream).finish().unwrap();
+        let mut probing = false;
+        let deadline = pair.time + Duration::from_secs(15);
+        while pair.step() {
+            assert!(pair.time < deadline);
+            let state = pair
+                .server_conn_mut(server)
+                .congestion_state()
+                .clone_box()
+                .into_any()
+                .downcast::<Bbr>()
+                .unwrap();
+            if state.resume_phase() == Some(ResumePhase::Unvalidated) {
+                probing = true;
+            }
+            pair.congestion_experienced =
+                mark && state.resume_phase() == Some(ResumePhase::Unvalidated);
+        }
+        let state = pair
+            .server_conn_mut(server)
+            .congestion_state()
+            .clone_box()
+            .into_any()
+            .downcast::<Bbr>()
+            .unwrap();
+        assert!(probing, "{state:?}");
+        assert_eq!(state.resume_phase(), Some(ResumePhase::Normal));
+        assert_eq!(
+            state.resume_outcome(),
+            Some(if mark {
+                ResumeOutcome::Retreated
+            } else {
+                ResumeOutcome::Validated
+            })
+        );
+        assert_eq!(pair.server_conn_mut(server).stats().path.lost_packets, 0);
+    }
+}

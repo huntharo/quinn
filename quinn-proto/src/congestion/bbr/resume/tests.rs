@@ -1,0 +1,264 @@
+use super::*;
+use crate::congestion::{BbrConfig, Controller};
+use proptest::prelude::*;
+use std::net::Ipv4Addr;
+
+const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const RTT: Duration = Duration::from_millis(80);
+const IW: u64 = 12_000;
+
+fn prepared(now: Instant, bytes: u64) -> Bbr {
+    let mut config = BbrConfig::default();
+    config
+        .initial_window(IW)
+        .careful_resume(BbrResume::new(PEER, RTT, bytes, now));
+    let mut b = Bbr::new(Arc::new(config), 1200);
+    assert!(b.bind_resume(PEER, now));
+    for pn in 1..=10 {
+        b.resume_sent(pn, 1200, pn * 1200);
+    }
+    b
+}
+
+fn jumped(now: Instant) -> Bbr {
+    let mut b = prepared(now, 240_000);
+    b.resume_ack(now, Some(RTT), RTT, IW, 10, None, 0);
+    assert_eq!(b.resume_phase(), Some(Unvalidated));
+    assert_eq!(b.window(), 120_000);
+    b
+}
+
+#[test]
+fn disabled_uses_ordinary_bbr() {
+    let mut b = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+    let mut reference = b.clone();
+    let now = Instant::now();
+    assert!(!b.bind_resume(PEER, now));
+    assert!(b.resume.is_none());
+    for x in [&mut b, &mut reference] {
+        x.on_sent(now, 1200, 1);
+        x.on_congestion_event(now, now, false, false, 1200);
+        x.on_end_acks(now, 0, false, Some(1));
+    }
+    assert_eq!(b.window(), reference.window());
+    assert_eq!(b.pacing_rate, reference.pacing_rate);
+    assert!(b.resume_snapshot().is_none());
+}
+
+#[test]
+fn rejects_invalid_and_stale_parameters() {
+    let now = Instant::now();
+    assert!(BbrResume::new(PEER, Duration::ZERO, IW, now).is_none());
+    assert!(BbrResume::new(PEER, Duration::MAX, IW, now).is_none());
+    assert!(BbrResume::new(PEER, RTT, 0, now).is_none());
+    let s = BbrResume::new(PEER, RTT, IW, now + RTT).unwrap();
+    assert!(!s.claim(now, PEER));
+    assert!(!s.claim(now + RTT + Duration::from_secs(300), PEER));
+    let mut b = prepared(now, 240_000);
+    b.resume_ack(
+        now + Duration::from_secs(300),
+        Some(RTT),
+        RTT,
+        IW,
+        10,
+        None,
+        0,
+    );
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Rejected));
+}
+
+#[test]
+fn cache_is_peer_bound_and_single_use_across_config_clones() {
+    let now = Instant::now();
+    let mut cfg = BbrConfig::default();
+    cfg.careful_resume(BbrResume::new(PEER, RTT, 240_000, now));
+    for (addr, phase) in [
+        (IpAddr::V4(Ipv4Addr::UNSPECIFIED), Normal),
+        (PEER, Reconnaissance),
+        (PEER, Normal),
+    ] {
+        let mut b = Bbr::new(Arc::new(cfg.clone()), 1200);
+        b.bind_resume(addr, now);
+        assert_eq!(b.resume_phase(), Some(phase));
+    }
+}
+
+#[test]
+fn snapshot_counts_only_completed_delivery_intervals() {
+    let now = Instant::now();
+    let mut b = prepared(now, 0);
+    b.resume_ack(now, Some(RTT), RTT, 500, 1, None, 0);
+    assert!(b.resume_snapshot().is_none());
+    b.resume_ack(now + RTT, Some(RTT), RTT, 9000, 2, None, 0);
+    let saved = b.resume_snapshot().unwrap();
+    assert_eq!(saved.parameters(), (RTT, 9000));
+    assert_eq!(saved.observed_at(), now + RTT);
+    b.interrupt_resume();
+    assert!(b.resume_snapshot().is_none());
+}
+
+#[test]
+fn initial_flight_requires_every_packet_and_an_rtt() {
+    let now = Instant::now();
+    let mut b = prepared(now, 240_000);
+    b.resume_ack(now, Some(RTT), RTT, 10800, 10, Some(3), 1200);
+    b.resume_ack(now, None, RTT, 1200, 10, None, 0);
+    assert_eq!(b.resume_phase(), Some(Reconnaissance));
+    b.resume_ack(now, Some(RTT), RTT, 1200, 11, None, 0);
+    assert_eq!(b.resume_phase(), Some(Unvalidated));
+}
+
+#[test]
+fn rejects_rtt_mismatch_and_early_congestion() {
+    let now = Instant::now();
+    for ms in [0, 40, 121, 900] {
+        let mut b = prepared(now, 240_000);
+        b.resume_ack(now, Some(Duration::from_millis(ms)), RTT, IW, 10, None, 0);
+        assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Rejected));
+        assert_eq!(b.window(), IW);
+    }
+    for ecn in [true, false] {
+        let mut b = prepared(now, 240_000);
+        b.on_congestion_event(now, now, false, ecn, if ecn { 0 } else { 1200 });
+        b.resume_ack(now, Some(RTT), RTT, IW, 10, None, 0);
+        assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Rejected));
+        assert!(b.resume_jump().is_none());
+    }
+}
+
+#[test]
+fn window_bounds_and_configurable_cap() {
+    let now = Instant::now();
+    for (bytes, expected) in [(1, IW), (IW * 2, IW), (u64::MAX, 4 << 20)] {
+        let mut b = prepared(now, bytes);
+        b.resume_ack(now, Some(RTT), RTT, IW, 10, None, 0);
+        assert_eq!(b.window(), expected);
+    }
+    let mut b = prepared(now, u64::MAX);
+    Arc::make_mut(&mut b.config).max_jump_cwnd(54000);
+    b.resume_ack(now, Some(RTT), RTT, IW, 10, None, 0);
+    assert_eq!(b.window(), 54000);
+}
+
+#[test]
+fn paced_flight_and_out_of_order_validation() {
+    let now = Instant::now();
+    let mut b = jumped(now);
+    for i in 0..10 {
+        let at = now + Duration::from_millis(i * 8);
+        assert_eq!(b.resume_delay(at, IW, i * IW), None);
+        b.resume_sent(i + 11, IW, (i + 1) * IW);
+        if i < 9 {
+            assert_eq!(b.resume_delay(at, 1200, (i + 1) * IW), Some(at + RTT / 10));
+        }
+    }
+    assert_eq!(b.resume_phase(), Some(Validating));
+    b.resume_ack(now + RTT, Some(RTT), RTT, 9 * IW, 20, Some(14), IW);
+    assert_eq!(b.resume_phase(), Some(Validating));
+    b.resume_ack(now + RTT, None, RTT, IW, 20, None, 0);
+    assert_eq!(b.resume_phase(), Some(Normal));
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Validated));
+    assert_eq!(b.max_bandwidth.get_estimate(), 1_500_000);
+}
+
+#[test]
+fn idle_and_underused_flights_release_speculative_credit() {
+    let now = Instant::now();
+    for size in [0, 1200] {
+        let mut b = jumped(now);
+        if size != 0 {
+            b.resume_sent(11, size, size);
+        }
+        assert_eq!(b.resume_delay(now + RTT, 1200, size), None);
+        assert_eq!(b.window(), IW);
+        assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Underused));
+    }
+}
+
+#[test]
+fn loss_ecn_and_inflation_freeze_then_drain() {
+    let now = Instant::now();
+    for flight in [IW, 10 * IW] {
+        for signal in 0..3 {
+            let mut b = jumped(now);
+            b.resume_sent(11, 1200, flight);
+            match signal {
+                0 => b.on_congestion_event(now, now, false, false, 1200),
+                1 => b.on_congestion_event(now, now, false, true, 0),
+                _ => b.resume_ack(now, Some(2 * RTT), RTT, 1200, 10, Some(11), flight),
+            }
+            assert_eq!(b.resume_phase(), Some(SafeRetreat));
+            assert_eq!(b.window(), 2400);
+            b.on_end_acks(now, flight, false, Some(10));
+            b.resume_ack(now, Some(RTT), RTT, IW, 10, Some(11), flight);
+            assert_eq!(b.window(), 2400);
+            b.resume_ack(now, Some(RTT), RTT, 1200, 12, None, 0);
+            assert_eq!(b.resume_phase(), Some(Normal));
+            assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Retreated));
+            assert_eq!(b.max_bandwidth.get_estimate(), 0);
+        }
+    }
+}
+
+#[test]
+fn partially_acked_flight_retreats_to_half_pipe() {
+    let now = Instant::now();
+    let mut b = jumped(now);
+    b.resume_sent(11, IW, IW);
+    b.resume_sent(12, IW, 3 * IW);
+    b.resume_ack(now, Some(RTT), RTT, IW, 11, Some(12), 2 * IW);
+    assert_eq!(b.window(), 2 * IW);
+    b.interrupt_resume();
+    assert_eq!(b.window(), IW / 2);
+    b.abandon_resume();
+    assert!(b.resume_phase().is_none());
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_windows_never_exceed_half_or_cap(bytes in any::<u64>(), cap in any::<u64>()) {
+        let now = Instant::now();
+        let mut b = prepared(now, bytes);
+        Arc::make_mut(&mut b.config).max_jump_cwnd(cap);
+        b.resume_ack(now, Some(RTT), RTT, IW, 10, None, 0);
+        prop_assert_eq!(b.window(), (bytes/2).min(cap).clamp(IW, 16<<20));
+    }
+
+    #[test]
+    fn hostile_event_sequences_do_not_resume_twice(events in prop::collection::vec((0u8..7,0u64..100), 1..100)) {
+        let mut now = Instant::now();
+        let mut b = jumped(now);
+        let mut pn = 10;
+        let mut flight = 0u64;
+        let mut total = 0;
+        let start = now;
+        for (event, elapsed) in events {
+            now += Duration::from_millis(elapsed);
+            let previous = b.resume_phase();
+            let window = b.window();
+            match event {
+                0 | 1 if previous == Some(Unvalidated) => {
+                    if b.resume_delay(now, 1200, flight).is_none() && b.resume_phase() == Some(Unvalidated) {
+                        pn += 1;
+                        flight += 1200;
+                        total += 1200;
+                        b.resume_sent(pn, 1200, flight);
+                    }
+                }
+                2 | 3 => b.on_congestion_event(now, now, false, event == 2, 1200),
+                4 => b.interrupt_resume(),
+                _ => {
+                    let sample = if event == 5 { RTT } else { RTT*2 };
+                    b.resume_ack(now, Some(sample), RTT, flight, pn, None, 0);
+                    flight = 0;
+                }
+            }
+            prop_assert!(total <= IW as u128 + (now-start).as_nanos()*120_000/RTT.as_nanos());
+            if previous == Some(Normal) { prop_assert_eq!(b.resume_phase(), Some(Normal)); }
+            if previous == Some(SafeRetreat) { prop_assert!(b.window() <= window); }
+            if b.resume_outcome() == Some(ResumeOutcome::Retreated) {
+                prop_assert!(matches!(b.resume_phase(), Some(SafeRetreat | Normal)));
+            }
+        }
+    }
+}

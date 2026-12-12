@@ -62,6 +62,9 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 rustls-pki-types = { workspace = true, features = ["web"] } # only added as dependency to enforce the `web` feature for this target
 web-time = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+proptest = { version = "1.9", default-features = false, features = ["std"] }
+
 [dev-dependencies]
 assert_matches = { workspace = true }
 hex-literal = { workspace = true  }

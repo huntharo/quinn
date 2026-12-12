@@ -148,6 +148,8 @@ pub struct Connection {
     ///
     /// Stored separately from `path.generation` to account for aborted migrations
     path_counter: u64,
+    // Cache once so disabled connections make no additional per-packet virtual calls.
+    resume_enabled: bool,
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     prev_path: Option<(ConnectionId, PathData)>,
@@ -298,6 +300,7 @@ impl Connection {
             ),
             path: PathData::new(remote, allow_mtud, None, 0, now, &config),
             path_counter: 0,
+            resume_enabled: false,
             allow_mtud,
             local_ip,
             prev_path: None,
@@ -373,6 +376,11 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        this.resume_enabled = this
+            .path
+            .congestion
+            .bbr_mut()
+            .is_some_and(|bbr| bbr.bind_resume(remote.ip(), now));
         if path_validated {
             this.on_path_validated();
         }
@@ -640,6 +648,18 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
+                    if self.resume_enabled
+                        && space_id == SpaceId::Data
+                        && let Some(delay) = self.path.congestion.bbr_mut().unwrap().resume_delay(
+                            now,
+                            bytes_to_send,
+                            self.path.in_flight.bytes,
+                        )
+                    {
+                        self.timers.set(Timer::Pacing, delay);
+                        congestion_blocked = true;
+                        break;
+                    }
                     if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
                         space_ids.next();
                         congestion_blocked = true;
@@ -984,7 +1004,11 @@ impl Connection {
         // Send MTU probe if necessary. Only probe validated paths: probes bypass the
         // anti-amplification check above, and until a migrated path is validated, its budget is
         // needed for PATH_CHALLENGE.
-        if buf.is_empty() && self.state.is_established() && self.path.validated {
+        if buf.is_empty()
+            && self.state.is_established()
+            && self.path.validated
+            && !(self.resume_enabled && self.path.congestion.bbr_mut().unwrap().controlling())
+        {
             let space_id = SpaceId::Data;
             let probe_size = self
                 .path
@@ -1463,6 +1487,7 @@ impl Connection {
     /// faster or reduce loss to settle on optimal values by restarting from the initial
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
+        self.resume_enabled = false;
         self.path.reset(now, &self.config);
         self.datagrams().drop_oversized();
     }
@@ -1544,6 +1569,7 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let mut delivered = 0u64;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1555,6 +1581,9 @@ impl Connection {
                     self.spaces[space].pending_acks.subtract_below(acked);
                 }
                 ack_eliciting_acked |= info.ack_eliciting;
+                if self.resume_enabled && info.ack_eliciting {
+                    delivered += u64::from(info.size);
+                }
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
@@ -1578,6 +1607,7 @@ impl Connection {
             self.spaces[space].largest_acked_packet,
         );
 
+        let mut sample = None;
         if new_largest && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
@@ -1589,6 +1619,7 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            sample = Some(rtt.saturating_sub(ack_delay).max(self.path.rtt.min()));
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
@@ -1620,6 +1651,33 @@ impl Connection {
             }
         }
 
+        // The ACK can itself signal congestion. Process it before approving a jump.
+        if self.resume_enabled
+            && space == SpaceId::Data
+            && self.state.is_established()
+            && self.path.validated
+            && self.path.challenge.is_none()
+        {
+            let data = &self.spaces[space];
+            let bbr = self.path.congestion.bbr_mut().unwrap();
+            let oldest = if bbr.resume_phase() == Some(crate::congestion::ResumePhase::Normal) {
+                None
+            } else {
+                data.sent_packets
+                    .range(..)
+                    .find(|(_, p)| p.ack_eliciting)
+                    .map(|(pn, _)| pn)
+            };
+            bbr.resume_ack(
+                now,
+                sample,
+                self.path.rtt.min(),
+                delivered,
+                data.largest_acked_packet.unwrap(),
+                oldest,
+                self.path.in_flight.bytes,
+            );
+        }
         self.set_loss_detection_timer(now);
         Ok(())
     }
@@ -1751,6 +1809,9 @@ impl Connection {
             "PTO fired"
         );
 
+        if self.resume_enabled {
+            self.path.congestion.bbr_mut().unwrap().interrupt_resume();
+        }
         let count = match self.path.in_flight.ack_eliciting {
             // A PTO when we're not expecting any ACKs must be due to handshake anti-amplification
             // deadlock preventions
@@ -3257,6 +3318,7 @@ impl Connection {
     }
 
     fn migrate(&mut self, now: Instant, remote: SocketAddr) {
+        self.invalidate_resume();
         trace!(%remote, "migration initiated");
         self.path_counter = self.path_counter.wrapping_add(1);
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
@@ -3300,8 +3362,16 @@ impl Connection {
         );
     }
 
+    fn invalidate_resume(&mut self) {
+        if self.resume_enabled {
+            self.path.congestion.bbr_mut().unwrap().abandon_resume();
+            self.resume_enabled = false;
+        }
+    }
+
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
+        self.invalidate_resume();
         self.update_rem_cid();
         self.ping();
     }

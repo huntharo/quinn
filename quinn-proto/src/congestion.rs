@@ -9,12 +9,25 @@ mod bbr;
 mod cubic;
 mod new_reno;
 
-pub use bbr::{Bbr, BbrConfig};
+pub use bbr::{Bbr, BbrConfig, BbrResume, ResumeOutcome, ResumePhase};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
 /// Common interface for different congestion controllers
 pub trait Controller: Send + Sync {
+    /// Latest validated delivery estimate for the current path. Available only
+    /// when observation is enabled with [`BbrConfig::careful_resume`].
+    /// See [`BbrResume`] for cache scope, expiration and single-use rules.
+    fn resume_snapshot(&self) -> Option<BbrResume> {
+        None
+    }
+
+    /// Access the built-in BBR controller for optional transport feedback.
+    #[doc(hidden)]
+    fn bbr_mut(&mut self) -> Option<&mut Bbr> {
+        None
+    }
+
     /// One or more packets were just sent
     #[allow(unused_variables)]
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {}

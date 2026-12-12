@@ -15,6 +15,8 @@ use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 
 mod bw_estimation;
 mod min_max;
+mod resume;
+pub use resume::{BbrResume, ResumeOutcome, ResumePhase};
 
 /// Experimental! Use at your own risk.
 ///
@@ -25,6 +27,7 @@ mod min_max;
 #[derive(Debug, Clone)]
 pub struct Bbr {
     config: Arc<BbrConfig>,
+    resume: Option<Box<resume::Resume>>,
     current_mtu: u64,
     max_bandwidth: BandwidthEstimation,
     acked_bytes: u64,
@@ -66,6 +69,7 @@ impl Bbr {
         let initial_window = config.initial_window;
         Self {
             config,
+            resume: None,
             current_mtu: current_mtu as u64,
             max_bandwidth: BandwidthEstimation::default(),
             acked_bytes: 0,
@@ -392,6 +396,14 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
+    fn resume_snapshot(&self) -> Option<BbrResume> {
+        Self::resume_snapshot(self)
+    }
+
+    fn bbr_mut(&mut self) -> Option<&mut Bbr> {
+        Some(self)
+    }
+
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.max_sent_packet_number = last_packet_number;
         self.max_bandwidth.on_sent(now, bytes);
@@ -405,6 +417,10 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        if self.controlling() {
+            self.acked_bytes += bytes;
+            return;
+        }
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
@@ -420,6 +436,9 @@ impl Controller for Bbr {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        if self.controlling() {
+            return;
+        }
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
             bytes_acked,
@@ -454,7 +473,9 @@ impl Controller for Bbr {
 
         self.maybe_exit_startup_or_drain(now, in_flight);
 
-        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+        if self.resume_phase() != Some(ResumePhase::Reconnaissance) {
+            self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+        }
 
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
@@ -473,6 +494,7 @@ impl Controller for Bbr {
         _is_ecn: bool,
         lost_bytes: u64,
     ) {
+        self.interrupt_resume();
         self.loss_state.lost_bytes += lost_bytes;
     }
 
@@ -484,6 +506,9 @@ impl Controller for Bbr {
     }
 
     fn window(&self) -> u64 {
+        if self.controlling() {
+            return self.cwnd;
+        }
         if self.mode == Mode::ProbeRtt {
             return self.get_probe_rtt_cwnd();
         } else if self.recovery_state.in_recovery() && self.mode != Mode::Startup {
@@ -520,9 +545,30 @@ impl Controller for Bbr {
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
     initial_window: u64,
+    saved: Option<BbrResume>,
+    observe: bool,
+    max_jump: u64,
 }
 
 impl BbrConfig {
+    /// Enable RFC 9959 observation and optionally try a single saved estimate.
+    ///
+    /// Off by default. Pass `None` for a cold connection that only observes.
+    /// Install a fresh config per peer and sending interface. Clones share the
+    /// single-use claim. See [`BbrResume`] for cache lifetime and path rules.
+    pub fn careful_resume(&mut self, saved: Option<BbrResume>) -> &mut Self {
+        self.observe = true;
+        self.saved = saved;
+        self
+    }
+
+    /// Upper bound in bytes for a paced jump (default 4 MiB, at most 16 MiB).
+    /// A zero bound prevents a jump. The saved window is always at least halved.
+    pub fn max_jump_cwnd(&mut self, bytes: u64) -> &mut Self {
+        self.max_jump = bytes.min(16 * 1024 * 1024);
+        self
+    }
+
     /// Default limit on the amount of outstanding data in bytes.
     ///
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
@@ -536,6 +582,9 @@ impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            observe: false,
+            saved: None,
+            max_jump: 4 * 1024 * 1024,
         }
     }
 }

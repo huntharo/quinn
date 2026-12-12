@@ -238,6 +238,18 @@ impl PacketBuilder {
         conn.reset_keep_alive(now);
         if size != 0 {
             if ack_eliciting {
+                if conn.resume_enabled
+                    && space_id == SpaceId::Data
+                    && conn.state.is_established()
+                    && conn.path.validated
+                    && conn.path.challenge.is_none()
+                {
+                    conn.path.congestion.bbr_mut().unwrap().resume_sent(
+                        exact_number,
+                        u64::from(size),
+                        conn.path.in_flight.bytes,
+                    );
+                }
                 conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
                 if conn.permit_idle_reset {
                     conn.reset_idle_timeout(now, space_id);

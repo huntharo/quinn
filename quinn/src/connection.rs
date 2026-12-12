@@ -665,6 +665,20 @@ impl Connection {
         self.0.state.lock("stats").inner.stats()
     }
 
+    /// Latest completed delivery estimate for a future BBR connection to this peer.
+    ///
+    /// Enable observation with [`crate::congestion::BbrConfig::careful_resume`].
+    /// Cache only one estimate per peer and sending interface. Discard it when
+    /// the path changes. See [`crate::congestion::BbrResume`] for details.
+    pub fn resume_snapshot(&self) -> Option<crate::congestion::BbrResume> {
+        self.0
+            .state
+            .lock("resume_snapshot")
+            .inner
+            .congestion_state()
+            .resume_snapshot()
+    }
+
     /// Current state of the congestion control algorithm, for debugging purposes
     pub fn congestion_state(&self) -> Box<dyn Controller> {
         self.0

@@ -18,6 +18,10 @@ pub(crate) struct BandwidthEstimation {
 }
 
 impl BandwidthEstimation {
+    pub(super) fn seed(&mut self, round: u64, bytes_per_second: u64) {
+        self.max_filter.update_max(round, bytes_per_second);
+    }
+
     pub(crate) fn on_sent(&mut self, now: Instant, bytes: u64) {
         self.prev_total_sent = self.total_sent;
         self.total_sent += bytes;
