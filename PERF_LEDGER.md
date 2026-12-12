@@ -689,3 +689,65 @@ All 1,008 timed Cubic matrix rows were checked for complete matched sets of seve
 | 8192 tcp | tcp-tls | 2341.40 | 0.606 | 0.189/0.084 | 0.226/0.112 | — | 12.04/12.04 | 0 | — |
 
 </details>
+
+## BBR Careful Resume on December 12
+
+`da2ff4d8c02238ae4015bf40c1ed10f597a568ad` implements opt-in [RFC 9959](https://www.rfc-editor.org/rfc/rfc9959.html) phases for experimental BBR. Default BBR and Cubic do not consult a cache. This uses the byte-window rules of sections 3 and 4, with a BBR Startup gate and Drain on retreat. The experimental BBR guidance in Appendix C describes an alternative gain-based rate probe. Quinn uses an additional transport pacing limit since its normal pacer uses the effective window.
+
+### Integration
+
+- On a cold transfer call `BbrConfig::careful_resume(None)`. Read `Connection::resume_snapshot()` after at least one full interval of clean delivery. The snapshot's `parameters()` return the minimum RTT and bytes delivered per RTT capped by the window. This avoids persisting a speculative or inflated window. Keep the observation time from `observed_at()`.
+- Pass the snapshot to `BbrConfig::careful_resume(Some(snapshot))` on the next connection. Keep one trusted entry per peer and sending interface, remove it atomically before use and discard it on changes to route, interface, peer identity or traffic class. Clones share one claim. For disk storage restore the original observation age on the local monotonic clock using `BbrResume::new`. Only the IP address, age and one-shot claim are checked in Quinn. The application owns cache isolation, identity checks and persistence across processes.
+- Wait for the established, validated path to acknowledge the initial flight, including gaps. Reject early congestion, observations aged five minutes or more, and samples outside (0.5, 1.5] times the saved RTT. On pre-jump loss or ECN, ordinary BBR handles the signal per section 3.2. A jump is at most half the saved delivery window, default cap 4 MiB, hard cap 16 MiB. Pace over the measured RTT with a burst limit of the lesser of IW and ten MTUs. A partial flight gets credit only for the capacity used.
+- On loss, CE, a timeout or excessive RTT during the attempt, freeze at most half the tracked pipe with a two-packet floor, drain, discard tainted rate samples and return to BBR without retry. A validated jump seeds BBR from the acknowledged flight. Migration invalidates the attempt.
+
+### Paired WAN emulation
+
+LinuxKit arm64, two local processes on private IPv4 loopback in an isolated Docker network namespace, IP MTU 1500 and QUIC payload 1452. BBR at both peers, current-thread runtimes, no GSO, 4 MiB socket buffer requests, 8 MiB stream credit. Quinn BBR defaults to 200 base packets (240,000 bytes), so this differs from an IW10 deployment. Only the server receives the saved estimate. The cold comparator runs with the feature disabled. Each matrix calibrates once from a separate observed 64 MiB transfer, then reconstructs that input for independent trials. Three paired rounds randomize arm order with seed 569. Netem random packet losses are independent across arms. Four shared CPU slots per matrix.
+
+Each pair is cold / warm. Rates and combined client plus server CPU are medians, paired change is the median of within-round throughput changes. Lost counts are median sender-reported losses. Overruns are summed namespace UDP RcvbufErrors across all three trials. These counters can overlap. RSS is client peak. RTT is the median final sender estimate. The relay and previous Riser deployment are outside these measurements.
+
+- Clean cases use 40 ms delay each direction with zero configured loss. All degraded cases transfer 64 MiB. Loss applies 1% random loss in both directions from the start. Step adds the same loss after the namespace has sent at least 480 datagrams. High uses 70 ms each way plus 1% loss from the start.
+- The unshaped matrix (`a08399ca58c74a6c5551ad00e53e8c306a85baa7`) measured 80,016 µs and 7,423,388 bytes, allowing a 3,711,694-byte jump. **Receive overruns increased on the clean workloads** even though all six jumps validated. The speed and CPU results therefore include recovery costs. A clean validation only covers the trial flight.
+
+| Case | MiB/s | Paired Δ | CPU ms/MiB | Lost | Overruns | RSS MiB | RTT ms | Warm outcomes |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Clean 64 MiB | 37.52 / 48.03 | +17.7% | 5.434 / 5.134 | 2 / 155 | 0 / 2045 | 12.60 / 12.73 | 82.6 / 81.8 | 3 validated |
+| Clean 512 MiB | 70.59 / 75.77 | +7.9% | 3.873 / 3.724 | 2537 / 9140 | 7392 / 28034 | 14.99 / 17.53 | 81.9 / 82.0 | 3 validated |
+| loss | 24.79 / 25.01 | +2.2% | 6.321 / 6.813 | 504 / 462 | 0 / 0 | 20.25 / 20.70 | 81.2 / 81.6 | 2 rejected, 1 retreated |
+| step | 24.36 / 28.63 | +16.6% | 6.029 / 5.903 | 494 / 464 | 0 / 0 | 22.09 / 22.50 | 81.4 / 81.5 | 3 retreated |
+| high | 15.61 / 15.08 | -4.4% | 7.123 / 7.477 | 460 / 484 | 0 / 0 | 20.57 / 19.57 | 141.2 / 141.4 | 3 rejected |
+
+### Rate-limited control
+
+`4e9aa4cde0e5ee64e1ca0fd68d487a08d01d8f68` adds a shared 400 Mbit/s rate to the same loopback netem queue. This controls delivery bursts and also introduces queueing delay, including for ACKs. The 80 ms base RTT does not imply an 80 ms loaded RTT. Calibration measured 80,075 µs and 2,924,343 bytes, allowing a 1,462,171-byte jump.
+
+| Case | MiB/s | Paired Δ | CPU ms/MiB | Lost | Overruns | RSS MiB | RTT ms | Warm outcomes |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Clean 64 MiB | 28.22 / 34.84 | +23.1% | 10.763 / 9.941 | 0 / 0 | 0 / 0 | 12.71 / 12.71 | 135.5 / 143.8 | 3 validated |
+| Clean 512 MiB | 42.99 / 42.75 | -0.4% | 9.465 / 9.568 | 0 / 0 | 0 / 0 | 12.71 / 12.71 | 100.3 / 138.9 | 3 validated |
+| loss | 25.08 / 25.88 | +3.0% | 11.350 / 10.834 | 473 / 470 | 0 / 0 | 22.38 / 21.53 | 86.2 / 86.5 | 3 rejected |
+| step | 25.55 / 23.03 | -9.9% | 12.401 / 10.033 | 473 / 493 | 0 / 0 | 22.23 / 26.91 | 84.9 / 84.9 | 3 retreated |
+| high | 17.78 / 18.72 | +6.4% | 12.930 / 11.446 | 460 / 457 | 0 / 0 | 22.09 / 18.86 | 141.3 / 141.7 | 3 rejected |
+
+All 60 measured transfers and both calibration runs completed. The 400 Mbit/s control eliminated receive overruns. The warm 64 MiB case improved in both matrices. On the rate-limited 512 MiB case throughput was flat, CPU rose slightly and the final RTT was higher. On the step workload all six attempts retreated. Paired throughput fell 9.9% in the rate-limited step case with 493 vs 473 median losses. Independent random drops and three trials per arm cannot establish equal loss rates or attribute that difference to the controller. High RTT plus loss rejected every attempt before the jump. No cross-host or Riser performance claim follows from these measurements. Keep this opt-in pending a deployment-specific test of queueing, mixed p99 and loss.
+
+### Reproduction
+
+Use a private Linux network namespace with only loopback active and NET_ADMIN for that namespace. The harness replaces and deletes its loopback qdisc. Reserve four CPUs on the shared host before running. The release executable is identical in both matrices.
+
+```sh
+export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 RUSTC_WRAPPER="$(command -v sccache || true)"
+cargo build --locked --release -p bench --bin transport
+# Only in the isolated network namespace
+ip link set dev lo mtu 1500 up
+ethtool -K lo gso off gro off tso off tx-udp-segmentation off
+python3 -B bench/resume_matrix.py target/release/transport --rounds 3 > paired.jsonl
+python3 -B bench/resume_matrix.py target/release/transport --rounds 3 --rate-mbit 400 > rate.jsonl
+```
+
+### Validation
+
+- Locked workspace tests passed on macOS (453 passed, 5 ignored) and LinuxKit arm64 (459 passed, 4 ignored). Both ran 14 new tests covering 11 deterministic controller cases, two proptest properties and one simulated connection test with both a clean path and CE marking.
+- Strict Clippy passed with `--locked --workspace --exclude fuzz --all-targets -- -D warnings` on macOS, Linux and the `x86_64-pc-windows-gnu` cross target. Native builds also linted fuzz separately from its own directory to pick up its Cargo flags. The Windows check used Apple Clang with MinGW-w64 10.0.0 headers and did not run Windows binaries.
+- All verification and timing grants used four CPU slots and were released after each run. No native Riser or cross-host tests were run for this change.
