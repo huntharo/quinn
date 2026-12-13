@@ -325,7 +325,15 @@ pub(super) fn drain_expired(
     history: &mut BTreeMap<u64, LostPacket>,
     mut expired: impl FnMut(Instant) -> bool,
 ) {
-    history.retain(|_, info| !expired(info.time_sent));
+    // Connection time is monotonic and packet numbers increase on send.
+    // The map is ordered by packet number, not when loss was detected, so
+    // the first unexpired send bounds every remaining record.
+    while let Some(first) = history.first_entry() {
+        if !expired(first.get().time_sent) {
+            break;
+        }
+        first.remove();
+    }
 }
 
 /// Retransmittable data queue
