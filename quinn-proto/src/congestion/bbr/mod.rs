@@ -675,4 +675,72 @@ mod tests {
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
     }
+
+    fn ack(bbr: &mut Bbr, now: Instant, sample: Duration, app_limited: bool) {
+        let sent = now - sample;
+        let pn = bbr.max_sent_packet_number + 1;
+        bbr.on_sent(sent, 1200, pn);
+        bbr.on_ack(
+            now,
+            sent,
+            1200,
+            app_limited,
+            &RttEstimator::new(Duration::from_millis(333)),
+        );
+        bbr.on_end_acks(now, 0, app_limited, Some(pn));
+    }
+
+    #[test]
+    fn first_ack_starts_the_min_rtt_clock() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        let sample = Duration::from_millis(80);
+        ack(&mut bbr, start, sample, false);
+        assert_eq!(bbr.mode, Mode::Startup);
+        assert_eq!(bbr.min_rtt, sample);
+
+        let lower = start + Duration::from_secs(9);
+        ack(&mut bbr, lower, sample / 2, false);
+        assert_eq!(bbr.min_rtt, sample / 2);
+        ack(&mut bbr, lower + Duration::from_secs(10), sample, false);
+        assert_ne!(bbr.mode, Mode::ProbeRtt);
+    }
+
+    #[test]
+    fn min_rtt_uses_shortest_positive_sample_in_ack_batch() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let now = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(333));
+        for ms in [90, 30, 0, 60] {
+            bbr.on_ack(now, now - Duration::from_millis(ms), 1200, true, &rtt);
+        }
+        bbr.on_end_acks(now, 0, true, Some(4));
+        assert_eq!(bbr.min_rtt, Duration::from_millis(30));
+        assert_eq!(bbr.mode, Mode::Startup);
+        bbr.on_end_acks(now + Duration::from_secs(11), 0, false, None);
+        assert_ne!(bbr.mode, Mode::ProbeRtt);
+    }
+
+    #[test]
+    fn probe_rtt_requires_expiry_drain_time_and_a_round() {
+        let start = Instant::now();
+        let sample = Duration::from_millis(40);
+        for full in [false, true] {
+            let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+            ack(&mut bbr, start, sample, false);
+            bbr.is_at_full_bandwidth = full;
+            let stale = start + Duration::from_secs(11);
+            ack(&mut bbr, stale, sample, true);
+            assert_ne!(bbr.mode, Mode::ProbeRtt);
+            let probe = stale + sample;
+            ack(&mut bbr, probe, sample * 2, false);
+            assert_eq!(bbr.mode, Mode::ProbeRtt);
+            assert_eq!(bbr.min_rtt, sample * 2);
+            let exit = probe + Duration::from_millis(200);
+            ack(&mut bbr, exit - Duration::from_millis(1), sample * 2, false);
+            assert_eq!(bbr.mode, Mode::ProbeRtt);
+            bbr.on_end_acks(exit, 0, false, None);
+            assert_eq!(bbr.mode, if full { Mode::ProbeBw } else { Mode::Startup });
+        }
+    }
 }
