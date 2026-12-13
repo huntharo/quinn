@@ -133,6 +133,7 @@ pub struct ModelBbr {
     cwnd: u64,
     rate: u64,
     min_rtt: Option<(Duration, Instant)>,
+    // Earliest exit time and last delivery ID sent before the drain completed.
     rtt_exit: Option<(Instant, u64)>,
     saved_window: u64,
     max_bw: MinMax,
@@ -351,8 +352,9 @@ impl ModelBbr {
         let elapsed = now.saturating_duration_since(self.phase_start);
         match self.phase {
             ProbeRtt => {
-                if let Some((exit, round)) = self.rtt_exit {
-                    if now >= exit && self.rounds > round {
+                if let Some((exit, _)) = self.rtt_exit {
+                    // A post-drain RTT sample proves a new flight was acknowledged.
+                    if now >= exit && stamp >= self.phase_start {
                         self.min_rtt = Some((rtt, now));
                         self.cwnd = self.cwnd.max(self.saved_window);
                         if self.filled {
@@ -362,7 +364,7 @@ impl ModelBbr {
                         }
                     }
                 } else if inflight <= self.probe_window().saturating_add(self.mtu) {
-                    self.rtt_exit = Some((now + Duration::from_millis(200), self.rounds));
+                    self.rtt_exit = Some((now + Duration::from_millis(200), self.delivery.last_id));
                 }
             }
             Drain if inflight <= self.bdp().max(self.floor()) => self.start_probe_bw(now),
@@ -516,7 +518,12 @@ impl Controller for ModelBbr {
         let Some(s) = self.delivery.finish(now, self.min_rtt.map(|r| r.0)) else {
             return;
         };
-        if !s.rtt.is_zero()
+        // A reordered ACK can arrive well into ProbeRTT but still measure
+        // the old queue. Only rebase on packets sent after reaching the
+        // probe window. Delivery IDs also distinguish equal send times.
+        let eligible = self.phase != ProbeRtt || self.rtt_exit.is_some_and(|(_, last)| s.id > last);
+        if eligible
+            && !s.rtt.is_zero()
             && self.min_rtt.is_none_or(|(min, stamp)| {
                 s.rtt < min || (self.phase == ProbeRtt && stamp < self.phase_start)
             })
