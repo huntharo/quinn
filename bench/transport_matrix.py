@@ -74,6 +74,7 @@ class Process:
 
 def trial(args, run, directory):
     name, binary, workers, ack, scenario, mtu = run
+    controller = args.controller.get(name) if scenario != "tcp" else None
     bulk = scenario != "loss"
     mib = args.mib if bulk else args.loss_mib
     command = [binary]
@@ -99,6 +100,8 @@ def trial(args, run, directory):
     else:
         if args.bbr:
             options += ["--bbr"]
+        if controller:
+            options += ["--controller", controller]
         if args.no_gso:
             options += ["--no-gso"]
     processes = []
@@ -128,7 +131,8 @@ def trial(args, run, directory):
             "scenario": scenario, "mtu": mtu,
             "udp_buffer_mib": int(buffer_mib) if buffer_mib else None,
             "stream_window_kib": int(window_kib) if window_kib else None,
-            "quic_bbr": args.bbr and scenario != "tcp",
+            "controller": controller,
+            "quic_bbr": (args.bbr or controller in ("legacy", "v1", "v2", "v3")) and scenario != "tcp",
             "quic_no_gso": args.no_gso and scenario != "tcp",
             "client": client.metrics(deadline), "server": server.metrics(deadline),
             **client.values("transfer", "bytes wall_ns"),
@@ -138,7 +142,7 @@ def trial(args, run, directory):
         if scenario != "tcp":
             for peer, proc in (("client", client), ("server", server)):
                 stats = proc.values("quic", "actual_mtu tx rx tx_ios acks lost congestion")
-                if args.bbr:
+                if args.bbr or controller:
                     stats.update(proc.values("path", "rtt_us cwnd rx_ios"))
                 if discovery:
                     stats.update(proc.values("mtu_probes", "mtu_probes_sent mtu_probes_lost"))
@@ -162,6 +166,8 @@ def main():
                         help="Request UDP send and receive buffers for both peers of a variant")
     parser.add_argument("--stream-window-kib", nargs=2, action="append", default=[], metavar=("NAME", "KIB"),
                         help="Override per-stream receive credit for a QUIC variant")
+    parser.add_argument("--controller", nargs=2, action="append", default=[], metavar=("NAME", "CC"),
+                        help="Use cubic, legacy, v1, v2 or v3 with a common initial window")
     parser.add_argument("--bbr", action="store_true",
                         help="Use Quinn BBR for all QUIC arms. TCP retains the kernel setting.")
     parser.add_argument("--no-gso", action="store_true",
@@ -184,6 +190,10 @@ def main():
         parser.error("at least one --variant or --tcp is required")
     args.discovery = dict(args.discovery)
     names = {name for name, *_ in args.variant or []}
+    args.controller = dict(args.controller)
+    if args.controller and (args.bbr or args.controller.keys() - names or
+                            set(args.controller.values()) - {"cubic", "legacy", "v1", "v2", "v3"}):
+        parser.error("--controller requires declared variants, known controllers and no --bbr")
     args.stream_window_kib = dict(args.stream_window_kib)
     if args.stream_window_kib.keys() - names or any(
         not v.isdecimal() or not 1 <= int(v) <= 65535 for v in args.stream_window_kib.values()

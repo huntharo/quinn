@@ -20,6 +20,15 @@ enum Role {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum Controller {
+    Cubic,
+    Legacy,
+    V1,
+    V2,
+    V3,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum MtuSearch {
     Binary,
     UpperBoundFirst,
@@ -63,6 +72,9 @@ struct Args {
     /// Use Quinn's BBR controller for both QUIC peers.
     #[arg(long, conflicts_with = "tcp")]
     bbr: bool,
+    /// Compare congestion controllers with a common initial window.
+    #[arg(long, value_enum, conflicts_with_all = ["tcp", "bbr"])]
+    controller: Option<Controller>,
     /// Observe a cold BBR transfer for a later Careful Resume run.
     #[arg(long, requires = "bbr", conflicts_with = "resume_rtt_us")]
     observe_bbr: bool,
@@ -153,6 +165,34 @@ async fn quic(args: &Args) -> Result<()> {
     transport.enable_segmentation_offload(!args.no_gso);
     if let Some(kib) = args.stream_window_kib {
         transport.stream_receive_window((u32::from(kib) * 1024).into());
+    }
+    if let Some(controller) = args.controller {
+        use quinn::congestion::{BbrConfig, BbrVersion, CubicConfig, ModelBbrConfig};
+        let mtu = u64::from(args.mtu);
+        let iw = (10 * mtu).min(14720u64.max(2 * mtu)).max(4 * mtu);
+        match controller {
+            Controller::Cubic => {
+                let mut config = CubicConfig::default();
+                config.initial_window(iw);
+                transport.congestion_controller_factory(Arc::new(config));
+            }
+            Controller::Legacy => {
+                let mut config = BbrConfig::default();
+                config.initial_window(iw);
+                transport.congestion_controller_factory(Arc::new(config));
+            }
+            other => {
+                let version = match other {
+                    Controller::V1 => BbrVersion::V1,
+                    Controller::V2 => BbrVersion::V2,
+                    Controller::V3 => BbrVersion::V3,
+                    _ => unreachable!(),
+                };
+                let mut config = ModelBbrConfig::new(version);
+                config.initial_window(iw);
+                transport.congestion_controller_factory(Arc::new(config));
+            }
+        }
     }
     if args.bbr {
         let mut bbr = quinn::congestion::BbrConfig::default();
