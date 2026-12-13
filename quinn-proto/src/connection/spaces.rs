@@ -320,22 +320,6 @@ pub(super) struct LostPacket {
     pub(super) time_sent: Instant,
 }
 
-/// Remove expired loss records from one packet number space.
-pub(super) fn drain_expired(
-    history: &mut BTreeMap<u64, LostPacket>,
-    mut expired: impl FnMut(Instant) -> bool,
-) {
-    // Connection time is monotonic and packet numbers increase on send.
-    // The map is ordered by packet number, not when loss was detected, so
-    // the first unexpired send bounds every remaining record.
-    while let Some(first) = history.first_entry() {
-        if !expired(first.get().time_sent) {
-            break;
-        }
-        first.remove();
-    }
-}
-
 /// Retransmittable data queue
 #[allow(unreachable_pub)] // fuzzing only
 #[derive(Debug, Default, Clone)]
@@ -1153,69 +1137,5 @@ mod test {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
         assert!(size_of::<SentPacket>() <= 128);
-    }
-}
-
-#[cfg(test)]
-mod loss_history_tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn expiry_work_is_bounded_by_removals_and_checks() {
-        let start = Instant::now();
-        let mut counts = Vec::new();
-        for n in [256_u64, 512, 1024] {
-            let mut history = BTreeMap::new();
-            let mut visits = 0;
-            for pn in 0..n {
-                let time_sent = start + Duration::from_millis(pn);
-                history.insert(pn, LostPacket { time_sent });
-                drain_expired(&mut history, |sent| {
-                    visits += 1;
-                    time_sent.saturating_duration_since(sent) > Duration::from_millis(n / 2)
-                });
-            }
-            let removed = n - history.len() as u64;
-            assert_eq!(removed, n / 2 - 1);
-            eprintln!("history size {n}, inspected {visits}");
-            counts.push((n, removed, visits));
-        }
-        for (n, removed, visits) in counts {
-            assert!(visits <= n + removed, "size {n}, inspected {visits}");
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn loss_history_matches_full_scan(
-            ops in prop::collection::vec((0u8..4, any::<u8>(), 0u8..80), 1..160)
-        ) {
-            let start = Instant::now();
-            let mut history = BTreeMap::new();
-            let mut oracle = BTreeMap::new();
-            for (op, pn, cutoff) in ops {
-                // Send times increase with packet number, even when losses are
-                // discovered in another order. Four packets share each tick.
-                let pn = u64::from(pn);
-                match op {
-                    0 | 1 => {
-                        let time_sent = start + Duration::from_millis(pn / 4);
-                        history.insert(pn, LostPacket { time_sent });
-                        oracle.insert(pn, time_sent);
-                    }
-                    2 => {
-                        history.remove(&pn);
-                        oracle.remove(&pn);
-                    }
-                    _ => {
-                        let deadline = start + Duration::from_millis(u64::from(cutoff));
-                        oracle.retain(|_, sent| *sent >= deadline);
-                        drain_expired(&mut history, |sent| sent < deadline);
-                    }
-                }
-                prop_assert!(history.iter().map(|(n, p)| (n, &p.time_sent)).eq(oracle.iter()));
-            }
-        }
     }
 }
