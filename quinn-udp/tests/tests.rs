@@ -941,13 +941,17 @@ fn draining_error_queue_before_send_prevents_absorption() {
 #[test]
 fn apple_segment_boundaries_and_ecn_survive_fallback() {
     // A batch can be queued before fast-path symbol resolution disables batching.
-    for fast in [false, true] {
+    for (fast, connected) in [(false, false), (true, false), (true, true)] {
         for ip in [
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ] {
             let send = UdpSocket::bind((ip, 0)).unwrap();
             let recv = UdpSocket::bind((ip, 0)).unwrap();
+            if connected {
+                send.connect(recv.local_addr().unwrap()).unwrap();
+                recv.connect(send.local_addr().unwrap()).unwrap();
+            }
             let tx = UdpSocketState::new((&send).into()).unwrap();
             let rx = UdpSocketState::new((&recv).into()).unwrap();
             if fast {
@@ -1014,4 +1018,32 @@ fn apple_empty_datagram_and_invalid_batches() {
         recv.recv_from(&mut [0; 1]).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+#[cfg(apple_fast)]
+#[test]
+fn apple_connected_socket_rejects_a_different_destination() {
+    let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    send.connect(peer.local_addr().unwrap()).unwrap();
+    let state = UdpSocketState::new((&send).into()).unwrap();
+    // SAFETY: same macOS test host requirement as apple_fast_datapath.
+    unsafe { state.set_apple_fast_path() };
+    let packet = Transmit {
+        destination: other.local_addr().unwrap(),
+        ecn: None,
+        contents: b"wrong address",
+        segment_size: Some(5),
+        src_ip: None,
+    };
+    let result = state.try_send((&send).into(), &packet);
+    for socket in [&peer, &other] {
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.recv_from(&mut [0; 32]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }
