@@ -102,3 +102,24 @@ impl Display for BandwidthEstimation {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sustained_slowdown_expires_old_peak() {
+        let mut estimator = BandwidthEstimation::default();
+        let mut sent = Instant::now();
+        for round in 0..=31 {
+            sent += Duration::from_micros(if round < 2 { 100 } else { 1000 });
+            estimator.on_sent(sent, 1200);
+            estimator.on_ack(sent + Duration::from_micros(50), sent, 1200, round, false);
+            estimator.end_acks(round, false);
+            if round == 1 {
+                assert_eq!(estimator.get_estimate(), 12_000_000);
+            }
+        }
+        assert_eq!(estimator.get_estimate(), 1_200_000);
+    }
+}
