@@ -208,3 +208,24 @@ fn matrix() {
         }
     }
 }
+
+#[test]
+fn partial_ecn_bleaching_in_one_ack_range() {
+    for bleach in [false, true] {
+        let mut p = Pair::default_with_deterministic_pns();
+        let (_, s) = p.connect_with(client_config_with_deterministic_pns());
+        assert!(p.server_conn_mut(s).using_ecn());
+        let id = p.server_streams(s).open(Dir::Uni).unwrap();
+        p.server_send(s, id).write(&[7; 2000]).unwrap();
+        p.drive_server();
+        assert_eq!(p.client.inbound.len(), 2);
+        for (_, mark, _) in &p.client.inbound {
+            assert_eq!(*mark, Some(EcnCodepoint::Ect0));
+        }
+        if bleach {
+            p.client.inbound[1].1 = None;
+        }
+        p.drive();
+        assert_eq!(p.server_conn_mut(s).using_ecn(), !bleach);
+    }
+}
