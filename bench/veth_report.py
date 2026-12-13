@@ -39,9 +39,11 @@ def metrics(row):
     return data
 
 
-def groups(rows, rounds):
+def groups(rows, rounds, min_probes):
     if rounds < 7:
         raise ValueError("need at least seven rounds")
+    if min_probes < 1:
+        raise ValueError("need a positive probe minimum")
     expected = set(range(1, rounds + 1))
     slots = defaultdict(set)
     samples = defaultdict(dict)
@@ -81,6 +83,10 @@ def groups(rows, rounds):
         else:
             if row["variant"] != row["controller"] or row["scenario"] not in ("bulk", "mixed"):
                 raise ValueError("wrong controller or scenario")
+            if row["scenario"] == "mixed" and row["probes"] < min_probes:
+                raise ValueError(
+                    f"round {n} {build} has only {row['probes']} probes, need {min_probes}"
+                )
             if any(row[p]["actual_mtu"] != row["mtu"] for p in ("client", "server")):
                 raise ValueError("payload size changed")
             key = tuple(row[k] for k in ("variant", "scenario", "mtu", "stream_window_kib"))
@@ -101,10 +107,10 @@ def groups(rows, rounds):
     return samples
 
 
-def compare(rows, rounds=7, tolerance=0):
+def compare(rows, rounds=7, tolerance=0, min_probes=1):
     if not 0 <= tolerance < 100:
         raise ValueError("invalid tolerance")
-    for key, samples in sorted(groups(rows, rounds).items()):
+    for key, samples in sorted(groups(rows, rounds, min_probes).items()):
         for metric in samples[1, "baseline"]:
             old, new = ([samples[n, b][metric] for n in range(1, rounds + 1)] for b in BUILDS)
             # A positive value always means worse. Count changes from zero in
@@ -132,10 +138,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=argparse.FileType("r"))
     parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument(
+        "--min-probes",
+        type=int,
+        default=1,
+        help="Require at least this many completed echo round trips in each mixed trial",
+    )
     parser.add_argument("--tolerance-percent", type=float, default=0)
     args = parser.parse_args()
     try:
-        report = list(compare(map(json.loads, args.input), args.rounds, args.tolerance_percent))
+        report = list(
+            compare(
+                map(json.loads, args.input), args.rounds, args.tolerance_percent, args.min_probes
+            )
+        )
     except (KeyError, TypeError, ValueError, ArithmeticError) as e:
         parser.error(f"invalid comparison: {e}")
     for result in report:

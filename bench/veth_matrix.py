@@ -354,7 +354,11 @@ def main():
         help="Override both TCP autotuning ceilings in the temporary namespaces",
     )
     parser.add_argument("--gro", action="store_true", help="Enable generic receive offload on veth")
-    parser.add_argument(
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument(
+        "--mixed-only", action="store_true", help="Run only QUIC bulk with interactive probes"
+    )
+    scenarios.add_argument(
         "--mixed", action="store_true", help="Also measure QUIC interactive latency"
     )
     parser.add_argument(
@@ -390,6 +394,8 @@ def main():
         binaries["candidate"] = args.candidate.resolve(strict=True)
     digests = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in binaries.items()}
     rng = random.Random(args.seed)
+    if args.mixed_only and "tcp" in args.arms:
+        parser.error("--mixed-only requires --arms without tcp")
     cases = [("tcp", False, None, None)] if "tcp" in args.arms else []
     quic = [
         (arm, mtu, win)
@@ -398,8 +404,9 @@ def main():
         for mtu in args.mtu
         for win in args.stream_window_kib
     ]
-    cases.extend((arm, False, mtu, win) for arm, mtu, win in quic)
-    if args.mixed:
+    if not args.mixed_only:
+        cases.extend((arm, False, mtu, win) for arm, mtu, win in quic)
+    if args.mixed or args.mixed_only:
         cases.extend((arm, True, mtu, win) for arm, mtu, win in quic)
     cases = [
         (*case, build)

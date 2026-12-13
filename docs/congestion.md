@@ -162,3 +162,5 @@ python3 -B bench/loss_report.py trace.jsonl
 ```
 
 For server-to-client traffic, the report matches each server loss declaration with later acknowledgments at the sender and possible-duplicate rejections at the receiver. It joins packet numbers within one packet number space and transfer. `late` includes numbers with both kinds of evidence. `rejected_only` excludes those. `unmatched` means neither was observed. A packet can be delivered after the sender has already queued a retransmission. The report cannot distinguish where reordering occurred or infer a physical drop from missing trace evidence.
+
+For tail-latency confirmation use `--mixed-only --arms v1` on the matrix and `--min-probes 100` on the report. Choose a transfer large enough for the RTT. Below 100 completed probes the benchmark's nearest-rank p99 equals the maximum. Even 100 samples give only a coarse tail estimate. Check sample counts and skipped slots, and repeat suspicious changes.

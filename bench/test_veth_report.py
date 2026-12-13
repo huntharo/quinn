@@ -134,6 +134,15 @@ class ComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct"):
             self.report()
 
+    def test_reject_under_sampled_tail(self):
+        for row in self.rows:
+            if row["scenario"] == "mixed":
+                row["probes"] = 100
+        self.assertTrue(list(compare(self.rows, min_probes=100)))
+        self.new[-1]["probes"] = 99
+        with self.assertRaisesRegex(ValueError, "only 99 probes"):
+            list(compare(self.rows, min_probes=100))
+
     def test_reject_insufficient_rounds(self):
         with self.assertRaisesRegex(ValueError, "seven"):
             list(compare(self.rows, rounds=6))
