@@ -65,11 +65,24 @@ impl Pacer {
         let rate = requested
             .min(self.max_bytes_per_second.unwrap_or(u64::MAX))
             .max(1);
-        let capacity = (rate / 1000)
+        let quantum = (rate / 1000)
             .clamp(u64::from(mtu), MAX_BURST_SIZE * u64::from(mtu))
             .max(bytes);
         let elapsed = now.saturating_duration_since(self.prev);
         let refill = (elapsed.as_secs_f64() * rate as f64) as u64;
+        // A 1 ms timer can fire a tick late. Capping credit at the requested
+        // quantum would turn that delay into a lower delivery-rate sample,
+        // which then lowers the requested rate again on every filter rotation.
+        // Allow bounded catch-up while active. Bootstrap and long idle periods
+        // still start with one quantum. Invalidate the window-based cache.
+        let capacity = if self.last_window != 0 || refill > 5 * quantum {
+            quantum
+        } else {
+            (4 * quantum)
+                .min(MAX_BURST_SIZE * u64::from(mtu))
+                .max(bytes)
+        };
+        self.last_window = 0;
         self.tokens = self.tokens.saturating_add(refill).min(capacity);
         if refill > 0 {
             self.prev = now;
@@ -77,7 +90,7 @@ impl Pacer {
         if self.tokens >= bytes {
             return None;
         }
-        let ns = (u128::from(capacity - self.tokens) * 1_000_000_000).div_ceil(u128::from(rate));
+        let ns = (u128::from(quantum - self.tokens) * 1_000_000_000).div_ceil(u128::from(rate));
         Some(now + Duration::from_nanos(ns as u64))
     }
 
