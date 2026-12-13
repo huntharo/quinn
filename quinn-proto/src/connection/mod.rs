@@ -1724,7 +1724,9 @@ impl Connection {
         let two_pto = 2 * self.path.rtt.pto_base();
 
         let lost_packets = &mut self.spaces[space].lost_packets;
-        lost_packets.retain(|_pn, info| now.saturating_duration_since(info.time_sent) <= two_pto);
+        spaces::drain_expired(lost_packets, |sent| {
+            now.saturating_duration_since(sent) > two_pto
+        });
     }
 
     /// Process a new ECN block from an in-order ACK
