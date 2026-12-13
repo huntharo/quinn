@@ -45,7 +45,7 @@ struct Args {
     #[arg(long, default_value_t = 256)]
     mib: u32,
     /// UDP payload size, excluding the IP and UDP headers.
-    #[arg(long, default_value_t = 1452, value_parser = clap::value_parser!(u16).range(1200..=8192))]
+    #[arg(long, default_value_t = 1452, value_parser = clap::value_parser!(u16).range(1200..=16356))]
     mtu: u16,
     /// Discover the path MTU from 1200 bytes, up to the limit given by --mtu.
     #[arg(long)]
