@@ -185,4 +185,27 @@ mod tests {
         assert_eq!(d.finish(t + rtt, None).unwrap().id, newest - 1);
         assert_eq!(d.delivered, newest * 1200);
     }
+
+    #[test]
+    fn lost_app_limited_tail_does_not_mark_the_next_busy_flight() {
+        let t = Instant::now();
+        for prior in [0, 1200, 1 << 20] {
+            let mut d = Delivery::default();
+            let first = d.send(t, 0, false);
+            d.select(first, t);
+            d.batch = 1200;
+            let now = t + Duration::from_millis(25);
+            d.finish(now, None).unwrap();
+
+            // All outstanding data, including the application-limited tail,
+            // was declared lost. The next send starts a new busy period.
+            d.send(now, prior, true);
+            let restart = now + Duration::from_secs(2);
+            let id = d.send(restart, 0, false);
+            d.select(id, restart);
+            d.batch = 1200;
+            let sample = d.finish(restart + Duration::from_millis(25), None).unwrap();
+            assert!(!sample.limited, "prior={prior}");
+        }
+    }
 }
