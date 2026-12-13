@@ -751,3 +751,198 @@ python3 -B bench/resume_matrix.py target/release/transport --rounds 3 --rate-mbi
 - Locked workspace tests passed on macOS (453 passed, 5 ignored) and LinuxKit arm64 (459 passed, 4 ignored). Both ran 14 new tests covering 11 deterministic controller cases, two proptest properties and one simulated connection test with both a clean path and CE marking.
 - Strict Clippy passed with `--locked --workspace --exclude fuzz --all-targets -- -D warnings` on macOS, Linux and the `x86_64-pc-windows-gnu` cross target. Native builds also linted fuzz separately from its own directory to pick up its Cargo flags. The Windows check used Apple Clang with MinGW-w64 10.0.0 headers and did not run Windows binaries.
 - All verification and timing grants used four CPU slots and were released after each run. No native Riser or cross-host tests were run for this change.
+
+## BBR startup and ProbeRTT audit, December 12
+
+**Confirmed early ProbeRTT.** On `main` at `b209d0c6`, the first mode assertion in the new test failed with `left: ProbeRtt` and `right: Startup`. The test supplied a non-application-limited ACK 80 ms after transmission. An absent probe timestamp was treated as expired. ProbeRTT suspended growth until the flight drained, then required at least 200 ms and a round boundary. BBR uses 0.75 of estimated BDP for this probe, with a four-MTU floor and a fallback to the initial window for a zero estimate. It does not invariably limit the sender to four packets. Application-limited ACKs, quiescence and Careful Resume can also affect entry. The result does not establish a 200 ms penalty on every path.
+
+Quinn calls the congestion controller before updating the shared RTT estimator for that ACK. The controller now takes the shortest positive RTT from newly acknowledged packets with the common ACK timestamp. It initializes the clock on the first measurement, refreshes it on a lower sample, and replaces an expired sample even if the path has slowed. It remembers a round completed during the 200 ms interval and starts a new clock at probe exit. See the [QUICHE timestamp logic](https://github.com/google/quiche/blob/84070f934db387a393273113263f6528d81cd72a/quiche/quic/core/congestion_control/bbr_sender.cc#L535-L552) and [probe exit](https://github.com/google/quiche/blob/84070f934db387a393273113263f6528d81cd72a/quiche/quic/core/congestion_control/bbr_sender.cc#L682-L708).
+
+**Decision.** Keep the clock and arithmetic fixes. In the exclusive Ubuntu block, BBR improved from 503.84 to 1,888.19 MiB/s and from 1.938 to 1.070 ms/MiB. Mixed 1 ms echo p99 rose from 1.811 to 2.110 ms in a separate 21-round repeat. The rate sampler and driver experiments remain out of the fork. Cubic remains the default.
+
+### Arms and methods
+
+- `cubic` uses the default controller from the first binary in each matrix. `audit` uses BBR at `5d5f63b94cea4b905b9d30c5a28c09d55b2744f9`, the Riser audit revision. `old` uses BBR at `65d13c2ab65bc9f55680db021f0e04b408f7631e`, the pre-change fork with optional Careful Resume.
+- `timer` is the isolated clock change at `3a755235ffc7f70f5df62aab79b9736b91b9ac5d`. [Fork draft #5](https://github.com/huntharo/quinn/pull/5) ports only that fix and its deterministic tests to main at `21febc2b0e08f3df7b74b7a87ca99d1b2cead06d`. The timings use the fork harness, not the PR branch.
+- `precise` adds `f9415d2ae3d037df0db45c8d63b669142b1aa650`. Converting RTT directly to fractional seconds avoids the overflowing integer microseconds-times-rate intermediate and preserves sub-microsecond samples. A deterministic 500 ns at 12 GB/s and gain two gives 12,000 bytes. This is a correctness fix, with no consistent speed advantage over the timer alone.
+- The old sampler uses just the first packet in an ACK batch for rate and ignores subsequent packets with the same timestamp. It also passes only new highs to a ten-round maximum filter, preventing old peaks from expiring. `group` accumulates bytes per distinct timestamp and admits lower rates but still samples on each packet. `end` defers rate calculation until the end of the ACK batch. Both use the most recent transmit interval rather than per-packet delivery snapshots. Neither implements the full QUICHE bandwidth sampler.
+- `34a34f7acd05ca599e9be5c38d1dcabba97f120d` adds the matrix and switch accounting. Every row uses separate IPv4 loopback peers with current-thread Tokio, 1,452-byte UDP payloads and full payload verification. All measurements use the client request-to-completion interval. Independent medians include client + server process CPU (user + system), voluntary switches from both peers via wait4, client ACK frames per transfer, wall time and sender-reported losses. Overruns are summed namespace UDP receive errors across rounds and are not additive to the sender loss count. Seed 42 shuffles whole blocks, not netem loss events.
+
+### Ubuntu loopback, 128 MiB
+
+Linux 7.0.0-48-generic arm64 on four vCPUs sharing the M5 Max, loopback link MTU 65,536, GSO enabled, 1 MiB UDP buffer requests and default flow control. All binaries were built in release mode with the same Linux arm64 toolchain and run in the assigned Ubuntu workspace. One warm-up block discarded. The primary comparison reserved the entire host CPU pool for timing.
+
+| Arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | Overruns |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| audit | 7 | 505.00 | 1.981 | 69.77 | 5,809 | 253.47 | 0 | 0 |
+| cubic | 7 | 1,935.60 | 1.042 | 1.03 | 1,600 | 66.13 | 0 | 0 |
+| end | 7 | 1,888.98 | 1.068 | 0.70 | 1,684 | 67.76 | 0 | 0 |
+| old | 7 | 503.84 | 1.938 | 68.79 | 6,011 | 254.05 | 0 | 0 |
+| precise | 7 | 1,888.19 | 1.070 | 1.08 | 1,736 | 67.79 | 0 | 0 |
+| timer | 7 | 1,804.61 | 1.085 | 1.09 | 1,757 | 70.93 | 0 | 0 |
+
+The timer fix alone reduced median wall time by 183.12 ms from the pre-change fork. That isolates the dominant startup cost. In the same block, `precise` reduced combined CPU by 45.41%, voluntary switches by 98.47% and ACKs by 70.55% using within-round median changes. Against Cubic the paired residual for `precise` was 0.64% lower throughput and 2.97% higher CPU. Medians of paired ratios differ from ratios of medians.
+
+<details>
+<summary>Preliminary loopback blocks</summary>
+
+Two preliminary four-slot blocks also reproduced the cliff under different host loads. Each discarded its own warm-up. Compare only within each block.
+
+| Arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | Overruns |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| audit | 7 | 504.25 | 1.911 | 68.94 | 5,801 | 253.84 | 0 | 0 |
+| cubic | 7 | 1,899.54 | 1.032 | 1.12 | 1,625 | 67.38 | 0 | 0 |
+| old | 7 | 503.61 | 1.925 | 69.12 | 6,141 | 254.16 | 0 | 0 |
+| precise | 7 | 1,793.89 | 1.065 | 0.95 | 1,711 | 71.35 | 0 | 0 |
+| timer | 7 | 1,856.61 | 1.045 | 0.88 | 1,697 | 68.94 | 0 | 0 |
+| audit | 11 | 467.30 | 2.193 | 48.27 | 4,120 | 273.92 | 0 | 0 |
+| cubic | 11 | 1,617.83 | 1.204 | 0.99 | 1,353 | 79.12 | 0 | 0 |
+| group | 11 | 1,469.14 | 1.353 | 1.03 | 1,591 | 87.13 | 0 | 0 |
+| old | 11 | 487.16 | 2.077 | 56.20 | 4,891 | 262.75 | 0 | 0 |
+| precise | 11 | 1,614.74 | 1.217 | 1.02 | 1,634 | 79.27 | 0 | 0 |
+| timer | 11 | 1,569.67 | 1.268 | 0.95 | 1,454 | 81.55 | 0 | 0 |
+
+</details>
+
+### Mixed Ubuntu guardrail
+
+Same guest and socket settings, 512 MiB bulk with a higher-priority one-byte echo scheduled every millisecond. The probe includes scheduler delay. Each cell is a median across runs, including the per-run latency percentiles. The initial seven rounds used seed 42, the independent 21-round repeat used 570. Each block had a discarded warm-up and exclusive host reservation.
+
+| Arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | p50 ms | p99 ms | Probes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cubic | 7 | 1,729.49 | 1.107 | 0.78 | 5,464 | 296.04 | 0 | 0.834 | 1.917 | 251 |
+| end | 7 | 1,628.99 | 1.119 | 0.71 | 5,318 | 314.30 | 0 | 0.878 | 2.043 | 272 |
+| old | 7 | 1,085.21 | 1.315 | 18.47 | 11,044 | 471.80 | 0 | 0.716 | 1.316 | 434 |
+| precise | 7 | 1,830.91 | 1.058 | 0.79 | 5,875 | 279.64 | 0 | 0.860 | 1.784 | 250 |
+| timer | 7 | 1,839.40 | 1.087 | 0.73 | 5,284 | 278.35 | 0 | 0.684 | 1.367 | 255 |
+| cubic | 21 | 1,797.62 | 1.051 | 0.67 | 6,268 | 284.82 | 0 | 0.906 | 2.011 | 215 |
+| end | 21 | 1,753.98 | 1.060 | 0.74 | 6,555 | 291.91 | 0 | 0.865 | 2.166 | 239 |
+| old | 21 | 1,068.86 | 1.307 | 18.47 | 12,930 | 479.02 | 0 | 0.686 | 1.811 | 426 |
+| precise | 21 | 1,742.16 | 1.055 | 1.01 | 7,195 | 293.89 | 0 | 0.893 | 2.110 | 233 |
+| timer | 21 | 1,814.91 | 1.049 | 0.85 | 7,097 | 282.11 | 0 | 0.856 | 1.904 | 234 |
+
+### LinuxKit WAN, 64 MiB
+
+The same M5 Max hosted a separate LinuxKit arm64 guest. Each matrix ran in a private Docker network namespace with four CPU slots, a 1,500-byte loopback link, GSO disabled, 4 MiB requested UDP buffers and 8 MiB stream credit. Netem imposed 40 ms each way with no configured loss (`clean`) or independent 1% random loss on both data and ACKs (`loss`). These are emulations, not cross-host or kernel TCP results. Independent random packet drops mean matching round and order do not match dropped packet numbers.
+
+Bare names are cold. Warm arms replay a fixed measurement from the preceding Careful Resume ledger as test input to make the jump identical across revisions. The initial live calibration finished with an empty snapshot following congestion and was excluded before starting any paired block. Unshaped inputs were 80,016 µs and 7,423,388 bytes. Shaped inputs were 80,075 µs and 2,924,343 bytes. V/R/T/U counts are validated, rejected before jumping, retreated and underused. All completed warm transfers ended in Normal. A warm trial can reject or retreat early and then proceed with ordinary BBR.
+
+#### Timer and fractional RTT comparison
+
+| Case and arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | Overruns | V/R/T/U |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| clean cubic | 3 | 39.04 | 5.414 | 29.34 | 2,212 | 1,639.30 | 0 | 0 | — |
+| clean old | 3 | 45.04 | 5.145 | 28.61 | 2,039 | 1,421.04 | 1 | 0 | — |
+| clean old warm | 3 | 49.89 | 4.954 | 23.86 | 2,148 | 1,282.78 | 1 | 245 | 3 / 0 / 0 / 0 |
+| clean precise | 3 | 51.85 | 5.157 | 29.81 | 2,368 | 1,234.39 | 0 | 0 | — |
+| clean precise warm | 3 | 53.08 | 4.957 | 28.91 | 2,039 | 1,205.83 | 1 | 0 | 3 / 0 / 0 / 0 |
+| clean timer | 3 | 51.10 | 4.975 | 26.05 | 2,116 | 1,252.54 | 0 | 0 | — |
+| clean timer warm | 3 | 50.06 | 5.517 | 25.84 | 2,138 | 1,278.58 | 28 | 0 | 3 / 0 / 0 / 0 |
+| loss old | 3 | 24.43 | 8.263 | 37.58 | 2,691 | 2,620.21 | 487 | 0 | — |
+| loss old warm | 3 | 26.53 | 7.173 | 32.50 | 2,212 | 2,411.96 | 495 | 0 | 0 / 2 / 1 / 0 |
+| loss precise | 3 | 32.10 | 7.632 | 32.45 | 2,467 | 1,994.01 | 494 | 0 | — |
+| loss precise warm | 3 | 28.86 | 7.226 | 33.42 | 2,277 | 2,217.55 | 497 | 0 | 0 / 1 / 2 / 0 |
+| loss timer | 3 | 31.70 | 7.550 | 31.72 | 2,639 | 2,019.04 | 521 | 0 | — |
+| loss timer warm | 3 | 30.31 | 6.364 | 31.69 | 2,200 | 2,111.69 | 489 | 0 | 0 / 3 / 0 / 0 |
+
+<details>
+<summary>Rejected bandwidth estimator trials</summary>
+
+#### Per-packet grouping screen
+
+| Case and arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | Overruns | V/R/T/U |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| clean cubic | 3 | 38.56 | 5.649 | 28.84 | 2,137 | 1,659.69 | 4 | 0 | — |
+| clean group | 3 | 53.17 | 5.205 | 25.14 | 2,030 | 1,203.58 | 1 | 0 | — |
+| clean group warm | 3 | 53.49 | 4.891 | 24.20 | 1,967 | 1,196.41 | 134 | 1443 | 3 / 0 / 0 / 0 |
+| clean old | 3 | 36.38 | 5.604 | 30.14 | 2,237 | 1,759.16 | 13 | 0 | — |
+| clean old warm | 3 | 50.30 | 5.656 | 29.30 | 2,293 | 1,272.36 | 59 | 0 | 3 / 0 / 0 / 0 |
+| clean precise | 3 | 50.53 | 5.342 | 24.89 | 2,006 | 1,266.49 | 0 | 0 | — |
+| clean precise warm | 3 | 52.87 | 5.355 | 30.70 | 2,149 | 1,210.43 | 0 | 0 | 3 / 0 / 0 / 0 |
+| loss group | 3 | 31.11 | 6.594 | 29.55 | 2,072 | 2,057.14 | 505 | 0 | — |
+| loss group warm | 3 | 26.88 | 5.766 | 29.89 | 2,039 | 2,380.61 | 455 | 0 | 0 / 1 / 2 / 0 |
+| loss old | 3 | 24.61 | 7.613 | 36.55 | 2,562 | 2,600.06 | 472 | 0 | — |
+| loss old warm | 3 | 29.75 | 6.912 | 33.94 | 2,363 | 2,150.97 | 469 | 0 | 0 / 3 / 0 / 0 |
+| loss precise | 3 | 29.55 | 6.966 | 31.95 | 2,315 | 2,165.58 | 507 | 0 | — |
+| loss precise warm | 3 | 29.79 | 7.266 | 33.98 | 2,441 | 2,148.10 | 501 | 0 | 0 / 3 / 0 / 0 |
+
+#### End-of-batch sampling screen
+
+| Case and arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | Overruns | V/R/T/U |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| clean cubic | 3 | 38.20 | 5.693 | 29.75 | 2,203 | 1,675.60 | 27 | 0 | — |
+| clean end | 3 | 50.40 | 5.025 | 23.75 | 1,782 | 1,269.75 | 1 | 213 | — |
+| clean end warm | 3 | 53.42 | 4.415 | 25.38 | 1,773 | 1,198.02 | 6 | 0 | 3 / 0 / 0 / 0 |
+| clean old | 3 | 38.45 | 5.560 | 28.61 | 2,161 | 1,664.50 | 0 | 0 | — |
+| clean old warm | 3 | 49.78 | 4.688 | 25.55 | 1,943 | 1,285.61 | 1 | 0 | 3 / 0 / 0 / 0 |
+| clean precise | 3 | 50.65 | 5.131 | 26.02 | 2,154 | 1,263.48 | 1 | 0 | — |
+| clean precise warm | 3 | 52.36 | 5.330 | 27.39 | 2,116 | 1,222.26 | 1 | 0 | 3 / 0 / 0 / 0 |
+| loss end | 3 | 31.99 | 6.491 | 29.88 | 2,270 | 2,000.74 | 493 | 0 | — |
+| loss end warm | 3 | 30.96 | 5.128 | 26.98 | 1,866 | 2,067.04 | 498 | 0 | 0 / 2 / 1 / 0 |
+| loss old | 3 | 25.82 | 7.001 | 33.30 | 2,364 | 2,478.44 | 500 | 0 | — |
+| loss old warm | 3 | 26.57 | 5.646 | 34.30 | 2,146 | 2,408.86 | 451 | 0 | 0 / 1 / 2 / 0 |
+| loss precise | 3 | 31.46 | 5.417 | 27.95 | 2,129 | 2,034.37 | 463 | 0 | — |
+| loss precise warm | 3 | 31.35 | 6.957 | 29.95 | 2,420 | 2,041.38 | 507 | 0 | 0 / 3 / 0 / 0 |
+
+</details>
+
+#### Shared 400 Mbit/s netem control
+
+| Case and arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | Overruns | V/R/T/U |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| clean cubic | 3 | 28.27 | 10.642 | 506.67 | 19,535 | 2,263.98 | 0 | 0 | — |
+| clean end | 3 | 34.32 | 9.806 | 539.50 | 20,191 | 1,865.04 | 0 | 0 | — |
+| clean end warm | 3 | 34.53 | 10.142 | 529.86 | 20,012 | 1,853.57 | 0 | 0 | 2 / 0 / 0 / 1 |
+| clean old | 3 | 28.30 | 9.077 | 556.16 | 20,103 | 2,261.82 | 0 | 0 | — |
+| clean old warm | 3 | 34.58 | 9.943 | 523.81 | 19,856 | 1,850.83 | 0 | 0 | 2 / 0 / 0 / 1 |
+| clean precise | 3 | 34.44 | 8.879 | 606.39 | 21,217 | 1,858.57 | 0 | 0 | — |
+| clean precise warm | 3 | 34.77 | 9.473 | 607.25 | 21,115 | 1,840.79 | 0 | 0 | 3 / 0 / 0 / 0 |
+| loss end | 3 | 23.50 | 10.926 | 612.86 | 20,523 | 2,722.96 | 477 | 0 | — |
+| loss end warm | 3 | 23.73 | 11.928 | 551.08 | 19,679 | 2,697.07 | 481 | 0 | 0 / 2 / 1 / 0 |
+| loss old | 3 | 19.97 | 11.056 | 603.86 | 20,458 | 3,205.45 | 496 | 0 | — |
+| loss old warm | 3 | 25.19 | 11.110 | 604.83 | 20,875 | 2,540.21 | 505 | 0 | 0 / 2 / 1 / 0 |
+| loss precise | 3 | 23.11 | 10.461 | 626.53 | 20,507 | 2,769.55 | 478 | 0 | — |
+| loss precise warm | 3 | 23.82 | 10.805 | 635.11 | 20,942 | 2,687.34 | 496 | 0 | 0 / 3 / 0 / 0 |
+
+A separate single Cubic loss control on `65d13c2a` completed in 317,516.01 ms at 0.20 MiB/s and 114.631 ms/MiB with 1,390.88 voluntary switches/MiB, 22,442 client ACKs, 470 sender losses and zero overruns. It ran separately because of its duration. Do not treat that result as a matched estimate of the relative speed of the controllers.
+
+In the timer comparison, cold `precise` gained 17.03% paired throughput at zero configured loss and 30.15% at 1% loss. Warm gains were 5.89% and 8.77%, respectively, with 0.07% and 0.74% higher paired CPU. Results varied across blocks. Under the 400 Mbit/s ceiling the warm loss median fell from 25.19 to 23.82 MiB/s. This evidence supports a cold-start improvement. It does not establish a universal WAN win. No kernel TCP comparison was rerun.
+
+
+### What shipped and what did not
+
+The fork retains `precise`. The clock change accounts for most of the speedup. The BDP change fixes two deterministic arithmetic errors. The mixed echo cost is material. In the 21-round repeat, pre-change BBR versus `precise` delivered 1,068.86 versus 1,742.16 MiB/s, with p99 rising from 1.811 to 2.110 ms. Within pairs the median p99 increase was 18.75%, and 16 of 21 rounds were worse. The median fraction of scheduled probes missed rose from 6.6% to 27.7%. This workload measures scheduling under saturation. Finishing bulk sooner shortens the sampling period. Do not infer latency parity or use these numbers to justify a default switch from Cubic.
+
+Neither rate-sampling rewrite shipped. The synthetic case of ten 1,200-byte packets delivered together every 10 ms should yield 1,200,000 B/s. The current sampler computes a single-packet 120,000 B/s then ignores zero deltas. Its maximum filter also cannot age out a peak when only new highs are submitted. Both experimental fixes passed that test, including the transition to a lower delivery rate. The per-packet version raised loopback CPU from 1.217 to 1.353 ms/MiB in the 11-round block and recorded 1,443 warm receive overruns in its WAN screen. The end-of-batch version was close in bulk but raised median mixed p99 from 2.110 to 2.166 ms in the 21-round comparison and raised rate-limited cold CPU from 8.879 to 9.806 ms/MiB. It also recorded 213 receive overruns in the unshaped cold comparison. The open problem is a delivery model that relates the bytes acknowledged to their actual send interval, including application-limited periods.
+
+### Reader scheduling control
+
+A separate 11-round mixed block under exclusive reservation tested yielding after ten instead of twenty datagrams if a stream reader was waiting. `fair`, `fairend` and `faircubic` apply that change to `precise`, `end` and Cubic respectively. Throughput was lower throughout this block, so compare its arms only with one another. On `precise`, the smaller budget reduced throughput and increased latency. It was discarded.
+
+| Arm | n | MiB/s | ms/MiB | Vol/MiB | ACKs | Wall ms | Lost | p50 ms | p99 ms | Probes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cubic | 11 | 1,188.68 | 1.549 | 0.83 | 4,348 | 430.73 | 0 | 1.387 | 3.086 | 204 |
+| end | 11 | 1,167.51 | 1.536 | 0.94 | 4,309 | 438.54 | 0 | 1.203 | 3.136 | 243 |
+| fair | 11 | 1,086.78 | 1.666 | 0.91 | 4,475 | 471.12 | 0 | 1.417 | 3.383 | 237 |
+| faircubic | 11 | 1,140.41 | 1.645 | 0.92 | 4,552 | 448.96 | 0 | 1.211 | 3.072 | 249 |
+| fairend | 11 | 1,084.64 | 1.670 | 1.14 | 4,846 | 472.05 | 0 | 1.199 | 2.838 | 283 |
+| old | 11 | 799.06 | 1.832 | 7.63 | 6,151 | 640.75 | 0 | 1.022 | 2.927 | 397 |
+| precise | 11 | 1,196.94 | 1.566 | 0.85 | 4,332 | 427.76 | 0 | 1.273 | 2.995 | 231 |
+
+### Reproduction and checks
+
+Build each revision with `cargo build --release --locked -p bench --bin transport` and copy the executables to the paths below. Use the harness from `34a34f7a`. The names below identify the revision, and each command starts an independent matrix. Use a disposable Linux network namespace containing only loopback for WAN runs. Those commands change offload and qdisc settings on that interface. The VM loopback runs do not change the link or use netem.
+
+```sh
+export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 RUSTC_WRAPPER="$(command -v sccache || true)"
+python3 -B bench/bbr_matrix.py loop 7 ./bins/audit ./bins/old ./bins/timer ./bins/precise
+# In a private netns only
+ip link set dev lo mtu 1500 up
+python3 -B bench/bbr_matrix.py wan 3 ./bins/old ./bins/timer ./bins/precise --saved 80016 7423388
+python3 -B bench/bbr_matrix.py shaped 3 ./bins/old ./bins/precise --saved 80075 2924343
+python3 -B bench/bbr_matrix.py cubic-loss 1 ./bins/old
+```
+
+To rerun the mixed control use the same loopback binaries and `bench/transport_matrix.py` with scenario mixed, 512 MiB, probe interval 1 ms, payload 1452, zero worker threads and `--udp-buffer-mib 1`. Run both peers with `--bbr` only in the BBR arms. The research runs included additional rejected arms, so the retained-arm reproduction above changes the shuffle. Rejected patch fingerprints (Git blob hashes of the local diffs against `34a34f7a`, not published commits) are `bcc3232eac23e18c618d92438fe2c6a6a5c65a0e` for group, `cf3c3dd6de49b789d41df8286aaacaeb0bd37744` for end and `8bee12503d4f066588f38626764ab3d19eff7c35` for fair.
+
+**Verification.** Five new regression tests include one proptest over RTT sequences. All 23 focused BBR tests passed on each native platform, including the 14 existing Careful Resume tests. Locked workspace results were 458 passed and 5 ignored on macOS, 464 passed and 4 ignored on LinuxKit. Strict Clippy passed for all non-fuzz workspace targets on macOS, Linux and Windows GNU, with separate native fuzz checks. Windows was cross-checked only. The isolated draft passed 437 workspace tests with 5 ignored on macOS. Its lint check allowed the inherited `clippy::nonminimal_bool` on unchanged main. No such allowance was needed on the fork. All CPU reservations were released after the corresponding run.
