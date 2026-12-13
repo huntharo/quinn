@@ -872,9 +872,18 @@ fn stage_batch(
     datagrams: &mut BytesMut,
     metas: &mut [RecvMeta],
     bufs: &[IoSliceMut<'_>],
-    _max_payload: usize,
+    max_payload: usize,
 ) {
-    let batch_len = metas.iter().map(|meta| meta.len).sum();
+    let mut batch_len = 0;
+    for (meta, buf) in metas.iter_mut().zip(bufs) {
+        // Coalescing increases buffer capacity, not the negotiated size of
+        // an individual datagram. Without a usable stride we cannot infer
+        // packet boundaries from the aggregate length (see #2041).
+        if meta.len > buf.len() || meta.stride == 0 || meta.stride.min(meta.len) > max_payload {
+            meta.len = 0;
+        }
+        batch_len += meta.len;
+    }
     datagrams.reserve(batch_len);
     for (meta, buf) in metas.iter().zip(bufs) {
         datagrams.extend_from_slice(&buf[..meta.len]);
