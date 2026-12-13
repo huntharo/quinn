@@ -1608,3 +1608,116 @@ In command order the matrices are plain, gro, jumbo, router, win, long and loss.
 ### Verification for the receive guard
 
 Locked workspace tests passed on macOS (490 passed, seven ignored) and LinuxKit (496 passed, six ignored). Strict Clippy passed for macOS, Linux and Windows GNU workspace targets with fuzz checked separately on the native platforms. The Apple fast UDP suite passed 21 with one ignored and its Clippy checks passed, including the transport benchmark. The protocol library suite with 4,096 proptest cases passed 421 with two ignored. All five Python congestion-report tests passed. Native Windows hardware was not exercised for this guard.
+
+## 2026-12-13 — Packet-level loss attribution and a paired regression check
+
+**The receiver discarded authenticated arrivals on the routed path.** In seven instrumented LinuxKit trials with 64 MiB, 80 ms added RTT, 1,452 B payloads and no injected loss, two trials declared 270 and 290 server packet numbers lost. The remaining five declared none. All 560 were accounted for by joining packet numbers within each transfer, direction and packet number space. The sender later acknowledged 168 as spurious losses. The receiver had classified the remaining 392 as possible duplicates. The forwarding qdisc reported zero drops including warmup. The largest observed reorder distance was 309. This explains these trials, not every loss on a WAN. No claim about the source of the reordering.
+
+- `74a2700b` counts previously lost in-flight packets acknowledged before their records expire and losses meeting the packet count threshold before the time threshold. Existing loss and congestion counters keep their meanings. `c66901cb` exports the counts. The simulated late data and ACK-only tests check the distinction.
+- `67ce8d8b` and `ebb2fe50` trace packet IDs on demand. The trace used the earlier expiry candidate but the original 129-number duplicate window. The first transfer declared 270 losses, with 89 later ACKs and 181 receiver rejections. The second had 79 later ACKs and 211 rejections. No overlap or unmatched numbers. Tracing affects timing and is excluded from all performance comparisons.
+- `b96bb098` replays 11,524 → 11,834 → 11,525. The original implementation rejected 11,525 even though it had never seen it. `f3c2398d` uses eight 64-bit words indexed by packet number modulo 512. It leaves the sender's loss thresholds unchanged. An in-order receive sets one bit. Gaps clear only skipped slots, or the entire fixed array on a large jump. The bit storage costs 48 additional bytes per number space. Tests cover wrap, the 62-bit limit, late duplicates, and the earliest missing number against a set oracle.
+
+### Which changes survived measurement
+
+The `pa` trials paired `c66901cb` (baseline) with `f287fd11` (candidate). The candidate stopped scanning loss history after the first live send. In the deliberately failing work test at `c79ee6a1`, the old implementation inspected 24,895 / 98,943 / 394,495 records for 256 / 512 / 1,024 steps. The shortcut inspected 383 / 767 / 1,535, matching the full scan in 4,096 generated sequences. **Withdrawn in `b0eb2cd8`.** Despite the work reduction, paired mixed loss p99 rose 24.31% and client RSS rose 15.08%. A second run (re1) again flagged p99 (+69.03%) and RSS (+10.73%). The random loss sequences differ and these runs do not establish causality. The full-scan oracle and reproduction are available at the cited commits.
+
+The `st` trials held the expiry shortcut constant and skipped requesting Linux SO_TIMESTAMPNS in the Tokio adapter only, as the endpoint reads its own monotonic clock. Isolated experiment from `b50712ed`, candidate SHA-256 `5cc95a0cc9185624ea665a709ba5450280ae2af64616a273415d15ec62e28818`. Direct bulk CPU −0.67% and 80 ms bulk −4.89%, but 1% loss bulk throughput −5.12% and CPU +7.87%. Kept out of production. The direct-link CPU gap remains.
+
+### Matched trials
+
+`d4de7302` interleaves two executables on the same network. `b50712ed` checks complete blocks, stable identities and workload settings, pairs by round and flags regressions per metric. The reporter defaults to zero tolerance. A 5% screen here is a review aid, not a statistical test. CI runs deterministic report tests. Real timings run on the reserved host.
+
+All rows are model BBR v1 in the LinuxKit veth topology above. Seven measured shuffled rounds after one discarded block, one file per test. The suffix 0 means direct 256 MiB with GRO, 80 means routed 64 MiB with 40 ms delay each way and GRO, and 1 means routed 32 MiB with 10 ms delay each way, 1% random loss each way and segmentation offloads disabled. Kernel loss draws are independent of the trial seed. The `pa` seed was 7713. The `re1` and `st` seed was 9019. The `rx` seed was 13131. `rx` compares the original receiver (`b96bb098`) with the ring (`f3c2398d`, built before removing an unused import). The expiry shortcut is absent on both sides of `rx`.
+
+Single-column metrics are medians. Loss counts are **sums** over all seven trials of server declared losses / subsequently acknowledged / packet-threshold-only. Late ACKs give a lower bound on spurious loss, and more late ACKs can indicate better acceptance of reordering. Mixed latency is p50 / p99 with skipped probe slots in parentheses. Changes are median paired percentages for throughput / CPU / mixed p99. They can differ in sign from ratios of separate medians.
+
+| Run | Cell | MiB/s | ms/MiB | Client user / system | Server user / system | Latency ms (skips) | RSS MiB C / S | Lost / late / threshold | Paired changes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| pa0 | bulk baseline | 1168.60 | 1.680 | 0.621 / 0.204 | 0.516 / 0.334 | — | 15.81 / 15.81 | 0 / 0 / 0 | — |
+| pa0 | bulk candidate | 1173.57 | 1.656 | 0.604 / 0.212 | 0.534 / 0.315 | — | 15.82 / 15.82 | 0 / 0 / 0 | -0.52% / -0.28% |
+| pa0 | mixed baseline | 1202.12 | 1.646 | 0.616 / 0.207 | 0.516 / 0.341 | 1.440 / 2.330 (7) | 15.81 / 15.82 | 0 / 0 / 0 | — |
+| pa0 | mixed candidate | 1165.41 | 1.672 | 0.605 / 0.229 | 0.526 / 0.329 | 1.169 / 2.182 (3) | 15.82 / 15.80 | 0 / 0 / 0 | +0.36% / +0.83% / +5.62% |
+| pa80 | bulk baseline | 41.61 | 4.118 | 1.207 / 0.761 | 1.163 / 0.937 | — | 15.82 / 15.80 | 245 / 154 / 245 | — |
+| pa80 | bulk candidate | 42.32 | 4.008 | 1.114 / 0.743 | 1.277 / 0.918 | — | 15.81 / 15.82 | 880 / 287 / 880 | -1.26% / +0.40% |
+| pa80 | mixed baseline | 42.68 | 4.006 | 1.255 / 0.699 | 1.223 / 0.915 | 82.526 / 89.120 (745) | 15.81 / 15.81 | 1250 / 335 / 1250 | — |
+| pa80 | mixed candidate | 42.71 | 3.878 | 1.153 / 0.725 | 1.121 / 0.974 | 82.692 / 90.781 (746) | 15.82 / 15.82 | 470 / 358 / 470 | +0.09% / -4.69% / +2.66% |
+| pa1 | bulk baseline | 69.36 | 8.306 | 1.331 / 2.123 | 1.285 / 3.567 | — | 20.11 / 15.81 | 2904 / 1058 / 2898 | — |
+| pa1 | bulk candidate | 70.91 | 8.486 | 1.254 / 2.179 | 1.357 / 3.547 | — | 19.73 / 15.82 | 2478 / 730 / 2466 | +3.49% / -0.50% |
+| pa1 | mixed baseline | 68.81 | 8.124 | 1.378 / 2.111 | 1.316 / 3.476 | 22.770 / 28.043 (219) | 17.20 / 15.80 | 2249 / 580 / 2237 | — |
+| pa1 | mixed candidate | 71.15 | 8.577 | 1.374 / 2.148 | 1.359 / 3.746 | 22.547 / 42.307 (209) | 20.00 / 15.81 | 2972 / 989 / 2961 | +3.40% / +2.54% / +24.31% |
+| re1 | bulk baseline | 70.77 | 7.522 | 1.180 / 1.994 | 1.123 / 3.073 | — | 21.86 / 15.82 | 2445 / 642 / 2438 | — |
+| re1 | bulk candidate | 70.90 | 7.832 | 1.300 / 2.021 | 1.196 / 3.194 | — | 19.82 / 15.82 | 3835 / 1234 / 3828 | -0.23% / +5.88% |
+| re1 | mixed baseline | 70.00 | 8.297 | 1.315 / 2.117 | 1.139 / 3.572 | 23.246 / 27.522 (213) | 19.26 / 15.82 | 3708 / 1206 / 3696 | — |
+| re1 | mixed candidate | 69.53 | 7.296 | 1.222 / 1.774 | 1.278 / 3.056 | 22.876 / 46.825 (213) | 21.88 / 15.82 | 4034 / 986 / 4027 | +0.24% / -5.48% / +69.03% |
+| st0 | bulk baseline | 1573.89 | 1.271 | 0.481 / 0.128 | 0.422 / 0.204 | — | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| st0 | bulk candidate | 1633.56 | 1.241 | 0.485 / 0.112 | 0.419 / 0.202 | — | 15.81 / 15.82 | 0 / 0 / 0 | +2.41% / -0.67% |
+| st0 | mixed baseline | 1649.31 | 1.212 | 0.490 / 0.106 | 0.410 / 0.207 | 0.790 / 1.596 (0) | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| st0 | mixed candidate | 1636.02 | 1.231 | 0.505 / 0.121 | 0.410 / 0.220 | 0.757 / 1.371 (0) | 15.82 / 15.82 | 0 / 0 / 0 | -0.24% / -0.48% / -2.43% |
+| st80 | bulk baseline | 42.23 | 4.257 | 1.175 / 0.797 | 1.278 / 0.946 | — | 15.82 / 15.82 | 446 / 232 / 446 | — |
+| st80 | bulk candidate | 41.73 | 4.011 | 1.163 / 0.707 | 1.186 / 0.953 | — | 15.82 / 15.82 | 681 / 327 / 681 | -1.48% / -4.89% |
+| st80 | mixed baseline | 40.62 | 4.199 | 1.143 / 0.808 | 1.359 / 0.946 | 82.917 / 92.363 (779) | 15.82 / 15.82 | 972 / 428 / 972 | — |
+| st80 | mixed candidate | 41.09 | 4.191 | 1.184 / 0.684 | 1.349 / 0.872 | 83.202 / 89.901 (787) | 15.82 / 15.82 | 723 / 310 / 723 | +0.77% / -0.56% / -2.24% |
+| st1 | bulk baseline | 69.25 | 6.931 | 1.042 / 1.911 | 0.987 / 3.102 | — | 19.50 / 15.82 | 4088 / 1354 / 4079 | — |
+| st1 | bulk candidate | 68.10 | 7.329 | 1.212 / 1.862 | 1.248 / 3.118 | — | 17.39 / 15.82 | 4019 / 1207 / 4012 | -5.12% / +7.87% |
+| st1 | mixed baseline | 69.00 | 7.843 | 1.224 / 2.090 | 1.291 / 3.244 | 22.338 / 28.366 (214) | 20.29 / 15.82 | 3504 / 671 / 3497 | — |
+| st1 | mixed candidate | 67.30 | 7.468 | 1.142 / 2.056 | 1.297 / 3.212 | 22.685 / 46.467 (217) | 20.25 / 15.82 | 3065 / 1196 / 3045 | -2.06% / -4.72% / -2.95% |
+| rx0 | bulk baseline | 1541.19 | 1.292 | 0.495 / 0.150 | 0.419 / 0.231 | — | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| rx0 | bulk candidate | 1606.85 | 1.247 | 0.491 / 0.123 | 0.400 / 0.237 | — | 15.82 / 15.82 | 0 / 0 / 0 | +4.80% / -3.31% |
+| rx0 | mixed baseline | 1539.88 | 1.293 | 0.491 / 0.154 | 0.418 / 0.217 | 1.070 / 2.139 (1) | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| rx0 | mixed candidate | 1638.00 | 1.231 | 0.496 / 0.125 | 0.408 / 0.204 | 0.740 / 1.379 (0) | 15.82 / 15.82 | 0 / 0 / 0 | +8.11% / -7.86% / -41.75% |
+| rx80 | bulk baseline | 41.55 | 4.250 | 1.234 / 0.733 | 1.280 / 0.959 | — | 15.82 / 15.90 | 404 / 242 / 404 | — |
+| rx80 | bulk candidate | 41.90 | 4.204 | 1.221 / 0.744 | 1.346 / 0.920 | — | 15.82 / 15.82 | 500 / 500 / 500 | +1.02% / -1.64% |
+| rx80 | mixed baseline | 41.28 | 4.239 | 1.136 / 0.904 | 1.283 / 0.956 | 82.236 / 89.874 (777) | 15.82 / 15.82 | 1120 / 410 / 1120 | — |
+| rx80 | mixed candidate | 41.75 | 4.263 | 1.282 / 0.737 | 1.310 / 0.949 | 82.701 / 110.086 (775) | 15.82 / 15.82 | 814 / 814 / 814 | +0.27% / +2.06% / +20.82% |
+| rx1 | bulk baseline | 72.16 | 6.990 | 1.249 / 1.847 | 1.164 / 2.971 | — | 22.30 / 15.82 | 2317 / 557 / 2306 | — |
+| rx1 | bulk candidate | 72.92 | 7.058 | 0.994 / 2.020 | 1.007 / 2.894 | — | 21.81 / 15.82 | 2368 / 669 / 2354 | +0.75% / -2.58% |
+| rx1 | mixed baseline | 74.57 | 7.009 | 1.133 / 1.914 | 1.104 / 2.945 | 22.326 / 25.891 (202) | 22.93 / 15.84 | 2151 / 450 / 2142 | — |
+| rx1 | mixed candidate | 73.86 | 7.480 | 1.206 / 1.960 | 1.204 / 3.062 | 22.392 / 26.570 (203) | 22.34 / 15.82 | 2356 / 727 / 2349 | -1.71% / +1.49% / -0.88% |
+| mx80 | mixed baseline | 79.88 | 3.432 | 1.074 / 0.560 | 1.058 / 0.706 | 82.099 / 91.505 (3919) | 17.01 / 15.82 | 4501 / 1832 / 4501 | — |
+| mx80 | mixed candidate | 80.58 | 3.398 | 1.070 / 0.543 | 1.021 / 0.690 | 82.225 / 105.012 (3908) | 15.82 / 15.82 | 2847 / 2829 / 2847 | +0.58% / -2.40% / -3.12% |
+| mx1 | mixed baseline | 120.04 | 9.454 | 1.514 / 2.263 | 1.336 / 4.299 | 23.333 / 45.932 (745) | 27.50 / 15.82 | 11336 / 1045 / 11315 | — |
+| mx1 | mixed candidate | 121.17 | 9.627 | 1.623 / 2.247 | 1.325 / 4.501 | 23.166 / 49.153 (737) | 25.58 / 15.82 | 12788 / 2626 / 12754 | -1.26% / +3.64% / +6.91% |
+| tail80 | mixed baseline | 83.15 | 3.061 | 1.001 / 0.441 | 0.980 / 0.651 | 82.025 / 93.323 (6036) | 16.70 / 15.82 | 5532 / 2617 / 5532 | — |
+| tail80 | mixed candidate | 83.19 | 3.159 | 1.028 / 0.516 | 0.997 / 0.641 | 81.821 / 113.490 (6036) | 15.82 / 15.91 | 3696 / 3696 / 3696 | +0.76% / +4.18% / +2.64% |
+| tail1 | mixed baseline | 130.21 | 9.508 | 1.539 / 2.218 | 1.346 / 4.322 | 23.349 / 48.409 (1819) | 28.25 / 15.82 | 30230 / 2437 / 30158 | — |
+| tail1 | mixed candidate | 130.37 | 9.621 | 1.586 / 2.254 | 1.365 / 4.395 | 23.653 / 51.126 (1815) | 30.27 / 15.82 | 32511 / 5247 / 32447 | +0.49% / +3.82% / +2.18% |
+
+### Reproduction and interpretation
+
+Build the indicated pair with `cargo build --locked --release -p bench --bin transport` for the guest. Preserve each executable. Use the current script for both. The executable hashes and build order are included in each JSONL record. Replace `$base`, `$candidate` and `$seed` for each pair.
+
+```sh
+paired() {
+  python3 -B bench/veth_matrix.py riser-e2e:local "$base" --candidate "$candidate" \
+    --arms v1 --rounds 7 --seed "$seed" "$@"
+}
+paired --mixed --gro --mib 256 > direct.jsonl
+paired --mixed --gro --delay 40 --tcp-max-mib 32 --mib 64 > routed.jsonl
+paired --mixed --delay 10 --loss 1 --tcp-max-mib 32 --mib 32 > lossy.jsonl
+python3 -B bench/veth_report.py routed.jsonl --tolerance-percent 5
+seed=15159
+paired --mixed-only --delay 40 --gro --tcp-max-mib 32 --mib 640 > sustained.jsonl
+paired --mixed-only --delay 10 --loss 1 --tcp-max-mib 32 --mib 192 > sustained-loss.jsonl
+seed=19171
+paired --mixed-only --delay 40 --gro --tcp-max-mib 32 --mib 1024 > tail80.jsonl
+paired --mixed-only --delay 10 --loss 1 --tcp-max-mib 32 --mib 512 > tail1.jsonl
+python3 -B bench/veth_report.py tail80.jsonl --min-probes 100 --tolerance-percent 5
+python3 -B bench/veth_report.py tail1.jsonl --min-probes 100 --tolerance-percent 5
+python3 -B bench/veth_matrix.py riser-e2e:local "$candidate" --trace-loss --arms v1 \
+  --delay 40 --gro --tcp-max-mib 32 --mib 64 > trace.jsonl
+python3 -B bench/loss_report.py trace.jsonl
+```
+
+The candidate diagnostic run had 402 declarations, all later acknowledged, with zero receiver rejections. The two diagnostic series used different traffic realizations. The matched `rx80` series is stronger evidence. All 1,314 declared losses in the ring arm were subsequently acknowledged, compared with 652 of 1,524 in the original arm. Both 80 ms qdiscs reported zero drops. This resolves the measured receiver discard pattern within 511 packets of the high-water mark. It does not prevent an early loss decision at the sender.
+
+The `rx0` bulk paired CPU change was −3.31% with an interquartile range of −4.18% to +0.79%. Mixed CPU changed −7.86% with an interquartile range of −9.83% to +4.31%. The short `rx80` mixed trial flagged a +20.82% paired p99 change, with only 18–19 echo samples per trial. The reported p99 is therefore the maximum in every one of those trials. The `mx` follow-up used 640 MiB at 80 ms and 192 MiB at 20 ms with 1% loss, mixed only. The longer 80 ms trials still yielded only 94–99 samples, so the sample-count check correctly rejected this series for tail analysis. The final tail confirmation used the larger transfers in the commands above.
+
+**Decision at `62b7a385` — keep the original receiver window.** Across seven 1 GiB pairs the 80 ms trials delivered 146–149 probes each. The ring used more CPU in six rounds (+4.18%, IQR +2.08 to +5.45%) and had worse p99 in five (+2.64%, IQR −4.60 to +15.51%). All 3,696 server losses in that arm received later acknowledgments, versus 2,617 of 5,532 on the baseline. Netem reported zero drops. The observed improvement in late delivery is real, yet does not offset the CPU and latency results for this deployment.
+
+At 20 ms RTT with 1% injected loss, 512 MiB pairs completed 150–167 probes each. The ring used more CPU in five rounds (+3.82%, IQR −0.77 to +4.64%) and had worse p99 in five (+2.18%, IQR −2.11 to +11.41%). Server loss declarations rose 5.61% paired. The qdisc dropped 74,979 packets across both directions and all arms including warmup. No peer reported UDP receive-buffer errors in any of the 336 timed trials. Both final reports completed with regression flags. The IQR is descriptive and does not establish causality.
+
+The production path still drops arrivals beyond the 129-number tracking window. The new counters, trace, replay and report checks remain. The failed reproducer and alternative implementation are independently available at `b96bb098` and `f3c2398d`. The measurements point to a sender-side question for future work. How much data was already scheduled for retransmission before the late ACKs arrived? Avoid raising the sender's packet loss threshold globally without a matched true-loss control.
+
+### Final checks at 62b7a385
+
+The final locked workspace suites passed 493 tests on macOS (seven ignored) and 499 on LinuxKit (six ignored). The protocol library passed 424 tests with two ignored at `PROPTEST_CASES=4096`. Apple fast UDP passed 21 with one ignored. All 19 Python report tests passed, including the new trace-matching and partial-block cases. Formatting and strict Clippy passed on macOS, Linux and Windows GNU, with native fuzz targets checked separately. Windows was cross-compiled only. The CI workflow runs the deterministic Python checks on its configured triggers. Timed network runs remain a separate reserved-host step.
