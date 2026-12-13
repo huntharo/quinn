@@ -1574,8 +1574,11 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        // ECN counters count packets, even when a single range covers many.
+        let mut acked_packets = 0;
         let mut delivered = 0u64;
         for packet in newly_acked.elts() {
+            acked_packets += 1;
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
@@ -1647,7 +1650,7 @@ impl Connection {
                 // reordering.
                 if new_largest {
                     let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    self.process_ecn(now, space, acked_packets, ecn, sent);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
