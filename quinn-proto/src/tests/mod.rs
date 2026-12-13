@@ -5635,6 +5635,7 @@ fn late_ack_only_packet_is_not_a_spurious_congestion_event() {
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
     assert_eq!(stats.path.congestion_events, 0, "no congestion event");
+    assert_eq!(stats.path.spurious_lost_packets, 0);
     assert_eq!(
         stats.path.spurious_congestion_events, 0,
         "no spurious congestion event"
@@ -5670,6 +5671,8 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
     assert_eq!(stats.path.spurious_congestion_events, 1);
+    assert_eq!(stats.path.spurious_lost_packets, 1);
+    assert_eq!(stats.path.packet_threshold_only_losses, 1);
 }
 
 #[test]

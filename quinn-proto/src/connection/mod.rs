@@ -1704,6 +1704,8 @@ impl Connection {
 
             for pn in spurious_losses {
                 lost_packets.remove(&pn);
+                self.stats.path.spurious_lost_packets += 1;
+                trace!(pn, ?space, "previously lost packet acknowledged");
             }
         }
 
@@ -1879,6 +1881,7 @@ impl Connection {
                     // trigger a congestion control response
                     lost_mtu_probe = in_flight_mtu_probe;
                 } else {
+                    self.stats.path.packet_threshold_only_losses += u64::from(!packet_too_old);
                     lost_packets.push(packet);
                     size_of_lost_packets += info.size as u64;
                     if info.ack_eliciting && due_to_ack {
