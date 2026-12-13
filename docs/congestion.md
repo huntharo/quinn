@@ -132,3 +132,21 @@ transport.mtu_discovery_config(Some(discovery));
 ```
 
 The benchmark fixes the MTU to isolate packet cost. This deployment example keeps the initial and minimum MTUs at their defaults, so using jumbo packets depends on successful discovery. Check the resulting path MTU. Larger endpoint limits allocate more receive space. On longer paths size stream credit for the bandwidth-delay product and account for the sender's own window. A short-link credit setting can throttle a WAN transfer.
+
+### Check a change against a matched build
+
+Build both Linux binaries with the same compiler, profile and features. Use versions that print `loss_detail`. Keep the executables unchanged for the run. Use one file per path configuration and reserve an uncontended host for timings.
+
+```sh
+python3 -B bench/veth_matrix.py "$image" "$baseline" --candidate "$candidate" \
+  --arms v1 --mixed --gro --delay 40 --mib 64 --tcp-max-mib 32 --seed 7713 > wan.jsonl
+python3 -B bench/veth_report.py wan.jsonl
+```
+
+Each randomized block interleaves builds for every requested QUIC workload. An optional TCP reference runs once per block and is excluded from the build comparison. The report verifies binary identities, path settings, sample presence, pairing and block completeness. It requires seven or more measured rounds. Supply the same `--rounds` to both commands if changing the count.
+
+- Exit 2 indicates invalid input, including incomplete trials. Rerun the full matrix after fixing the cause.
+- Exit 1 flags at least one regression. Positive paired cost means worse, including throughput decreases. The default tolerance is zero. Set `--tolerance-percent` in advance if the host has a measured noise floor. When a baseline sample is zero, the report uses absolute paired differences and no tolerance. Any first nonzero observation against an all-zero baseline is flagged.
+- Exit 0 means no flagged regression in the tested cells. Look for a repeatable gain before landing an optimization. Use the paired interquartile range and number of worse rounds to decide where to repeat. Preserve the raw JSONL including failures.
+
+The report compares declared losses and subsequently acknowledged losses separately. An ACK after the retained history expires cannot be matched. Neither counter establishes physical packet loss. The default CI job tests the reporting logic using fixed inputs. Run performance comparisons on reserved machines.
