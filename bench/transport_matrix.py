@@ -104,11 +104,16 @@ def trial(args, run, directory):
             options += ["--controller", controller]
         if args.no_gso:
             options += ["--no-gso"]
+    connect = args.connect_udp.get(name) if scenario != "tcp" else None
+
+    def peer_options(side):
+        return options + (["--connect-udp"] if connect in (side, "both") else [])
+
     processes = []
     profilers = []
     deadline = time.monotonic() + args.timeout
     try:
-        server = Process(command + ["server", "127.0.0.1:0"] + options, directory / "server")
+        server = Process(command + ["server", "127.0.0.1:0"] + peer_options("server"), directory / "server")
         processes.append(server)
         address = server.address(deadline)
         if not bulk:
@@ -118,7 +123,7 @@ def trial(args, run, directory):
             )
             processes.append(relay)
             address = relay.address(deadline)
-        client = Process(command + ["client", address] + options, directory / "client")
+        client = Process(command + ["client", address] + peer_options("client"), directory / "client")
         processes.append(client)
         if args.sample_dir:
             for role, process in (("client", client), ("server", server)):
@@ -129,6 +134,7 @@ def trial(args, run, directory):
         result = {
             "variant": name, "workers": workers, "ack_threshold": ack,
             "scenario": scenario, "mtu": mtu,
+            "connect_udp": connect,
             "udp_buffer_mib": int(buffer_mib) if buffer_mib else None,
             "stream_window_kib": int(window_kib) if window_kib else None,
             "controller": controller,
@@ -164,6 +170,8 @@ def main():
                         help="Run a named variant with binary or upper-bound-first MTU discovery")
     parser.add_argument("--udp-buffer-mib", nargs=2, action="append", default=[], metavar=("NAME", "MIB"),
                         help="Request UDP send and receive buffers for both peers of a variant")
+    parser.add_argument("--connect-udp", nargs=2, action="append", default=[], metavar=("NAME", "SIDE"),
+                        help="Connect the client, server or both UDP sockets (macOS fast feature only)")
     parser.add_argument("--stream-window-kib", nargs=2, action="append", default=[], metavar=("NAME", "KIB"),
                         help="Override per-stream receive credit for a QUIC variant")
     parser.add_argument("--controller", nargs=2, action="append", default=[], metavar=("NAME", "CC"),
@@ -190,6 +198,9 @@ def main():
         parser.error("at least one --variant or --tcp is required")
     args.discovery = dict(args.discovery)
     names = {name for name, *_ in args.variant or []}
+    args.connect_udp = dict(args.connect_udp)
+    if args.connect_udp.keys() - names or set(args.connect_udp.values()) - {"client", "server", "both"}:
+        parser.error("--connect-udp requires a declared variant and client, server or both")
     args.controller = dict(args.controller)
     if args.controller and (args.bbr or args.controller.keys() - names or
                             set(args.controller.values()) - {"cubic", "legacy", "v1", "v2", "v3"}):

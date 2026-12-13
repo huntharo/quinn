@@ -87,6 +87,10 @@ struct Args {
     /// Submit individual datagrams so netem can drop packets independently.
     #[arg(long, conflicts_with = "tcp")]
     no_gso: bool,
+    /// Connect this dedicated loopback UDP socket to its sole peer before registration.
+    #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
+    #[arg(long, conflicts_with = "tcp")]
+    connect_udp: bool,
     /// Send every Nth server-to-client UDP datagram to the loss counter instead.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(2..))]
     drop_every: u32,
@@ -159,6 +163,16 @@ fn ready(address: SocketAddr) -> Result<()> {
 
 async fn quic(args: &Args) -> Result<()> {
     let server = matches!(args.role, Role::Server);
+    #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
+    let connect_udp = args.connect_udp;
+    #[cfg(not(all(target_os = "macos", feature = "fast-apple-datapath")))]
+    let connect_udp = false;
+    if connect_udp {
+        ensure!(
+            args.address.ip().is_loopback(),
+            "connected UDP requires loopback"
+        );
+    }
     let mut config = EndpointConfig::default();
     config.max_udp_payload_size(args.mtu)?;
     let mut transport = TransportConfig::default();
@@ -236,6 +250,9 @@ async fn quic(args: &Args) -> Result<()> {
     let server_config = if server {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls(args)?)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        if connect_udp {
+            config.migration(false);
+        }
         config.transport = transport.clone();
         Some(config)
     } else {
@@ -249,6 +266,22 @@ async fn quic(args: &Args) -> Result<()> {
         "[::]:0".parse()?
     };
     let socket = UdpSocket::bind(bind)?;
+    // A connected server needs the peer address before socket registration.
+    // Only the single-peer loopback benchmark can use the first datagram
+    // for this purpose. Leave it in the queue for the QUIC handshake.
+    if connect_udp {
+        let remote = if server {
+            ready(socket.local_addr()?)?;
+            socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let (_, peer) = socket.peek_from(&mut [0; 1])?;
+            socket.set_read_timeout(None)?;
+            ensure!(peer.ip().is_loopback(), "unexpected UDP peer");
+            peer
+        } else {
+            args.address
+        };
+        socket.connect(remote)?;
+    }
     let runtime = Arc::new(TokioRuntime);
     #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
     {
@@ -287,7 +320,9 @@ async fn quic(args: &Args) -> Result<()> {
 
     let bytes = u64::from(args.mib) * 1024 * 1024;
     if server {
-        ready(endpoint.local_addr()?)?;
+        if !connect_udp {
+            ready(endpoint.local_addr()?)?;
+        }
         let connection = endpoint.accept().await.context("endpoint closed")?.await?;
         quic_server(&connection, args.probe_ms != 0, bytes).await?;
         print_stats(&connection);
