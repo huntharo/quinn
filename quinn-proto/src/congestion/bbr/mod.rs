@@ -15,6 +15,8 @@ use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 
 mod bw_estimation;
 mod min_max;
+mod model;
+pub use model::{BbrPhase, BbrVersion, ModelBbr, ModelBbrConfig};
 mod resume;
 pub use resume::{BbrResume, ResumeOutcome, ResumePhase};
 

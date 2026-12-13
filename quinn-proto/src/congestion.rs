@@ -9,7 +9,10 @@ mod bbr;
 mod cubic;
 mod new_reno;
 
-pub use bbr::{Bbr, BbrConfig, BbrResume, ResumeOutcome, ResumePhase};
+pub use bbr::{
+    Bbr, BbrConfig, BbrPhase, BbrResume, BbrVersion, ModelBbr, ModelBbrConfig, ResumeOutcome,
+    ResumePhase,
+};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
