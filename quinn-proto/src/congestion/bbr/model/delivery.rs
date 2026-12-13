@@ -155,4 +155,28 @@ mod tests {
         assert_eq!(d.history.len(), MAX_RECORDS);
         assert_eq!(d.delivered, 1200);
     }
+
+    #[test]
+    fn draining_a_large_flight_releases_history_and_preserves_reordering() {
+        let t = Instant::now();
+        let mut d = Delivery::default();
+        for i in 0..MAX_RECORDS as u64 {
+            d.send(t, i * 1200, false);
+        }
+        let newest = d.last_id;
+        d.select(NonZeroU64::new(newest).unwrap(), t);
+        d.batch = (newest - 1) * 1200;
+        let rtt = Duration::from_millis(50);
+        assert_eq!(d.finish(t + rtt, None).unwrap().id, newest);
+        assert_eq!(d.history.len(), REORDER);
+        assert!(
+            d.history.capacity() <= 4 * REORDER,
+            "capacity {}",
+            d.history.capacity()
+        );
+        d.select(NonZeroU64::new(newest - 1).unwrap(), t);
+        d.batch = 1200;
+        assert_eq!(d.finish(t + rtt, None).unwrap().id, newest - 1);
+        assert_eq!(d.delivered, newest * 1200);
+    }
 }
