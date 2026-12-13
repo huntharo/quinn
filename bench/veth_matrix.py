@@ -27,11 +27,22 @@ def counters():
 def worker(command):
     # Measure only the transport process. Exclude docker exec, setup and the other peer.
     before = counters()
-    with sp.Popen(command, stdout=sp.PIPE, text=True) as proc:
-        for line in proc.stdout:
-            print(line.rstrip(), flush=True)
-        if proc.wait() != 0:
-            raise SystemExit(1)
+    if "--trace-loss" in command:
+        # Drain the trace separately. The server's stdout is read after the client exits.
+        with tempfile.TemporaryFile(mode="w+") as log:
+            proc = sp.run(command, stderr=log)
+            log.seek(0)
+            events = log.read().splitlines()
+            if proc.returncode:
+                raise RuntimeError(events[-10:])
+            if command[1] == "server":
+                Path("/trial/trace.json").write_text(json.dumps(events))
+            else:
+                print("events", json.dumps(events))
+    else:
+        proc = sp.run(command)
+        if proc.returncode:
+            raise SystemExit(proc.returncode)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     changes = {key: val - before[key] for key, val in counters().items()}
     print(
@@ -213,7 +224,9 @@ def result(proc):
     }
     for line in out.splitlines():
         key, _, data = line.partition(" ")
-        if key == "usage":
+        if key == "events":
+            values["events"] = json.loads(data)
+        elif key == "usage":
             values.update(json.loads(data))
         elif key in fields:
             values.update(zip(fields[key].split(), map(int, data.split()), strict=True))
@@ -242,6 +255,9 @@ def trial(nodes, args, variant, mixed, mtu, window, build):
             options += ["--no-gso"]
         if mixed:
             options += ["--probe-ms", "2"]
+
+        if args.trace_loss:
+            options.append("--trace-loss")
 
     def start(role, addr):
         cmd = [
@@ -277,6 +293,8 @@ def trial(nodes, args, variant, mixed, mtu, window, build):
             raise RuntimeError(f"bad server address: {msg}")
         client = launch("client", msg.split()[1])
         c, s = result(client), result(server)
+        if args.trace_loss and not tcp:
+            s["events"] = json.loads(docker("exec", nodes["server"][0], "cat", "/trial/trace.json"))
     if c["bytes"] != args.mib << 20 or (
         not tcp and (s["actual_mtu"] != mtu or c["actual_mtu"] != mtu)
     ):
@@ -310,6 +328,11 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument(
         "--candidate", type=Path, help="Interleave a second QUIC executable with the baseline"
+    )
+    parser.add_argument(
+        "--trace-loss",
+        action="store_true",
+        help="Diagnostic only. Record loss events in each peer's JSON.",
     )
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--mib", type=int, default=256)
@@ -350,6 +373,8 @@ def main():
     args = parser.parse_args()
     if any(not 0 <= size <= 65535 for size in args.stream_window_kib):
         parser.error("invalid stream window")
+    if args.trace_loss and args.candidate:
+        parser.error("packet traces are excluded from performance comparisons")
     if args.loss and args.gro:
         parser.error("loss mode disables GRO for per-packet drops")
     if not 1228 <= args.link_mtu <= 16384 or any(

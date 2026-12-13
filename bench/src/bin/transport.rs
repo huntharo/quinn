@@ -97,10 +97,21 @@ struct Args {
     /// Compare bulk transfer over TCP with TLS 1.3 and AES-128-GCM.
     #[arg(long)]
     tcp: bool,
+    /// Emit packet numbers for loss diagnosis on stderr. Exclude from timing.
+    #[arg(long, conflicts_with = "tcp")]
+    trace_loss: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.trace_loss {
+        tracing_subscriber::fmt()
+            .with_env_filter("quinn_proto::loss=trace")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .init();
+    }
     ensure!(args.mib != 0, "transfer size must be positive");
     if matches!(args.role, Role::Relay) {
         return relay(&args);
