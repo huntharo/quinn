@@ -48,10 +48,10 @@ pub(super) struct State {
 /// not packets.
 /// Unit of t (duration) and RTT are based on seconds (f64).
 impl State {
-    // K = cbrt(w_max * (1 - beta_cubic) / C) (Eq. 2)
+    // RFC 9438 §4.2. Fast convergence can lower W_max independently
+    // of the loss reduction. Anchor the new curve at the actual window.
     fn cubic_k(&self, max_datagram_size: u64) -> f64 {
-        let w_max = self.w_max / max_datagram_size as f64;
-        (w_max * (1.0 - BETA_CUBIC) / C).cbrt()
+        ((self.w_max - self.window as f64).max(0.0) / (max_datagram_size as f64 * C)).cbrt()
     }
 
     // W_cubic(t) = C * (t - K)^3 + w_max (Eq. 1)
@@ -122,7 +122,7 @@ impl Controller for Cubic {
 
         if self.state.window < self.state.ssthresh {
             // Slow start
-            self.state.window += bytes;
+            self.state.window = self.state.window.saturating_add(bytes);
         } else {
             // Congestion avoidance.
             let ca_start_time;
@@ -176,7 +176,7 @@ impl Controller for Cubic {
             // Keep the excess credit for later ACKs instead of discarding it.
             // https://www.rfc-editor.org/rfc/rfc9002.html#section-7.3.3
             if self.state.cwnd_inc >= self.current_mtu {
-                self.state.window += self.current_mtu;
+                self.state.window = self.state.window.saturating_add(self.current_mtu);
                 self.state.cwnd_inc -= self.current_mtu;
             }
         }
@@ -200,9 +200,8 @@ impl Controller for Cubic {
         }
 
         // Save state in case this event ends up being spurious
-        if !is_ecn {
-            self.pre_congestion_state = Some(self.state.clone());
-        }
+        // An ECN response must survive a later spurious loss notification.
+        self.pre_congestion_state = (!is_ecn).then(|| self.state.clone());
 
         self.state.recovery_start_time = Some(now);
         let window = self.state.window as f64;
@@ -241,6 +240,7 @@ impl Controller for Cubic {
             && self.state.window < prior_state.window
         {
             self.state = prior_state;
+            self.state.window = self.state.window.max(self.minimum_window());
         }
     }
 
