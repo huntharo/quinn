@@ -460,4 +460,21 @@ mod controller_rate_tests {
         p.on_transmit(1200);
         assert!(p.delay_at_rate(9_000_000, 1200, 1200, idle).is_some());
     }
+
+    #[test]
+    fn model_pacer_keeps_credit_when_timer_wakes_late() {
+        let t = Instant::now();
+        let mut p = Pacer::new(Duration::from_millis(80), 24000, 1200, None, t);
+        // A 1 ms refill serviced every 2 ms must still deliver two packets.
+        let mut sent = 0;
+        for tick in 0..=50 {
+            let now = t + Duration::from_millis(2 * tick);
+            while p.delay_at_rate(1_200_000, 1200, 1200, now).is_none() {
+                p.on_transmit(1200);
+                sent += 1;
+                assert!(sent <= 101);
+            }
+        }
+        assert_eq!(sent, 101);
+    }
 }
