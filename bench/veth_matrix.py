@@ -206,6 +206,7 @@ def result(proc):
         "probe": "probes missed p50_ns p99_ns",
         "quic": "actual_mtu tx rx tx_ios acks lost congestion",
         "path": "rtt_us cwnd rx_ios",
+        "loss_detail": "late_acks packet_threshold_only spurious_events",
     }
     for line in out.splitlines():
         key, _, data = line.partition(" ")

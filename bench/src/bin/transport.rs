@@ -487,6 +487,12 @@ fn print_stats(connection: &Connection) {
         stats.path.congestion_events,
     );
     println!(
+        "loss_detail {} {} {}",
+        stats.path.spurious_lost_packets,
+        stats.path.packet_threshold_only_losses,
+        stats.path.spurious_congestion_events,
+    );
+    println!(
         "mtu_probes {} {}",
         stats.path.sent_plpmtud_probes, stats.path.lost_plpmtud_probes,
     );
