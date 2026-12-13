@@ -263,9 +263,9 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
-        let bdpf = bdp as f64;
-        let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
+        // Preserve sub-microsecond samples and avoid overflowing an integer
+        // duration * rate intermediate before applying the gain.
+        let cwnd = (self.min_rtt.as_secs_f64() * bw as f64 * f64::from(gain)) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
             return self.init_cwnd;
