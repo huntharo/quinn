@@ -1705,7 +1705,7 @@ impl Connection {
             for pn in spurious_losses {
                 lost_packets.remove(&pn);
                 self.stats.path.spurious_lost_packets += 1;
-                trace!(pn, ?space, "previously lost packet acknowledged");
+                trace!(target: "quinn_proto::loss", ?space, pn, "late_ack");
             }
         }
 
@@ -1936,6 +1936,8 @@ impl Connection {
                 lost_packets, size_of_lost_packets
             );
 
+            trace!(target: "quinn_proto::loss", space = ?pn_space, largest_acked_packet,
+                   packets = ?lost_packets, "declared");
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
                 self.config.qlog_sink.emit_packet_lost(
@@ -2537,8 +2539,12 @@ impl Connection {
                 };
                 let _guard = span.enter();
 
-                let is_duplicate = |n| self.spaces[packet.header.space()].dedup.insert(n);
-                if number.is_some_and(is_duplicate) {
+                if let Some(pn) = number
+                    && self.spaces[packet.header.space()].dedup.insert(pn)
+                {
+                    trace!(target: "quinn_proto::loss", space = ?packet.header.space(), pn,
+                        behind = self.spaces[packet.header.space()].dedup.highest() - pn,
+                        "possible_duplicate");
                     debug!("discarding possible duplicate packet");
                     return;
                 } else if self.state.is_handshake() && packet.header.is_short() {

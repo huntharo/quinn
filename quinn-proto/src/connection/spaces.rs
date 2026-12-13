@@ -516,7 +516,7 @@ impl Dedup {
     }
 
     /// Highest packet number authenticated.
-    fn highest(&self) -> u64 {
+    pub(super) fn highest(&self) -> u64 {
         self.next - 1
     }
 
