@@ -71,6 +71,13 @@ impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
         let initial_window = config.initial_window;
+        #[cfg(test)]
+        let random_number_generator = config
+            .test_seed
+            .map(Pcg32::seed_from_u64)
+            .unwrap_or_else(|| Pcg32::from_rng(&mut rand::rng()));
+        #[cfg(not(test))]
+        let random_number_generator = Pcg32::from_rng(&mut rand::rng());
         Self {
             config,
             resume: None,
@@ -108,7 +115,7 @@ impl Bbr {
             bw_at_last_round: 0,
             round_wo_bw_gain: 0,
             ack_aggregation: AckAggregationState::default(),
-            random_number_generator: Pcg32::from_rng(&mut rand::rng()),
+            random_number_generator,
         }
     }
 
@@ -563,6 +570,8 @@ impl Controller for Bbr {
 /// Configuration for the [`Bbr`] congestion controller
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
+    #[cfg(test)]
+    pub(crate) test_seed: Option<u64>,
     initial_window: u64,
     saved: Option<BbrResume>,
     observe: bool,
@@ -601,6 +610,8 @@ impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            #[cfg(test)]
+            test_seed: None,
             observe: false,
             saved: None,
             max_jump: 4 * 1024 * 1024,

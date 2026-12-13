@@ -125,3 +125,59 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn short_term_limits_clear_on_refill() {
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, Duration::from_millis(50), 10);
+        let bw = b.bandwidth();
+        b.enter(t, Cruise);
+        b.on_congestion_event(t, t, false, false, 1200);
+        b.finish_round(t, false, 4800);
+        assert!(b.inflight_limit() < b.cwnd);
+        assert_eq!(b.bandwidth() < bw, v == BbrVersion::V2);
+        b.enter(t, Refill);
+        assert_eq!(b.bandwidth(), bw);
+        assert_eq!(b.inflight_limit(), u64::MAX);
+    }
+}
+
+#[test]
+fn probe_loss_caps_growth_and_exits_up() {
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, Duration::from_millis(50), 10);
+        b.enter(t, Up);
+        let before = b.window();
+        b.on_congestion_event(t, t, false, false, 1200);
+        assert_eq!(b.phase(), Down);
+        assert!(b.window() < before);
+        let cap = b.bounds.inflight_hi;
+        b.enter(t, Refill);
+        assert_eq!(b.inflight_limit(), cap);
+        b.enter(t, Up);
+        b.update_window(t, cap, cap, false);
+        assert!(b.bounds.inflight_hi > cap);
+    }
+}
+
+#[test]
+fn application_pause_does_not_replace_rate_or_force_a_probe() {
+    for v in ALL {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        let rtt = Duration::from_millis(20);
+        flight(&mut b, t, rtt, 10);
+        let bw = b.bandwidth();
+        let next = t + Duration::from_secs(30);
+        let id = b.on_packet_sent(next, 1200, 11, 0, true).unwrap();
+        b.on_delivery(id, next);
+        b.on_ack(next + rtt, next, 1200, true, &RttEstimator::new(rtt));
+        b.on_end_acks(next + rtt, 0, true, None);
+        assert_eq!(b.bandwidth(), bw);
+        assert_eq!(b.phase(), Startup);
+    }
+}

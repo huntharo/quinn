@@ -32,6 +32,7 @@ impl Sender {
             }
             Self::Legacy => {
                 let mut c = BbrConfig::default();
+                c.test_seed = Some(SEED);
                 c.initial_window(IW);
                 Arc::new(c)
             }
