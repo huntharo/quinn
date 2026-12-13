@@ -948,6 +948,62 @@ mod test {
     use super::*;
 
     #[test]
+    fn reorder_309_packets() {
+        // A routed transfer delivered 11,525 after 11,834. A second copy
+        // of either packet must still be rejected.
+        let mut dedup = Dedup::new();
+        assert!(!dedup.insert(11_524));
+        assert!(!dedup.insert(11_834));
+        assert!(!dedup.insert(11_525));
+        assert!(dedup.insert(11_525));
+        assert!(dedup.insert(11_834));
+        assert_eq!(
+            dedup.smallest_missing_in_interval(11_524, 11_834),
+            Some(11_526)
+        );
+    }
+
+    #[test]
+    fn never_reaccept_old_packets_when_a_gap_wraps() {
+        let mut dedup = Dedup::new();
+        let last = (1u64 << 62) - 1;
+        for pn in [0, 1, 63, 64, 511, 512, 513, 1023, 1025, last] {
+            assert!(!dedup.insert(pn));
+            assert!(dedup.insert(pn));
+        }
+        assert!(dedup.insert(last - 512));
+        assert!(!dedup.insert(last - 511));
+        assert!(dedup.insert(last - 511));
+        assert_eq!(
+            dedup.smallest_missing_in_interval(0, last),
+            Some(last - 510)
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn dedup_matches_received_set(
+            ops in proptest::collection::vec((-600i32..700, 0u64..700, 0u64..700), 1..96)
+        ) {
+            let mut dedup=Dedup::new();
+            let mut seen=std::collections::BTreeSet::new();
+            let mut high=0u64;
+            for (step,a,b) in ops {
+                let pn=high.saturating_add_signed(i64::from(step));
+                high=high.max(pn);
+                let floor=high.saturating_sub(511);
+                let duplicate=pn<floor || !seen.insert(pn);
+                proptest::prop_assert_eq!(dedup.insert(pn),duplicate);
+                proptest::prop_assert_eq!(dedup.highest(),high);
+                let lo=high.saturating_sub(a.max(b));
+                let hi=high.saturating_sub(a.min(b));
+                let first=((lo+1).max(floor)..hi).find(|n| !seen.contains(n));
+                proptest::prop_assert_eq!(dedup.smallest_missing_in_interval(lo,hi),first);
+            }
+        }
+    }
+
+    #[test]
     fn sanity() {
         let mut dedup = Dedup::new();
         assert!(!dedup.insert(0));
