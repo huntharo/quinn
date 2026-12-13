@@ -29,7 +29,8 @@ def metrics(row):
     return result
 
 
-def summarize(rows, rounds, controllers):
+def summarize(rows, rounds, controllers, *, variants=False):
+    identities = {}
     groups = defaultdict(lambda: defaultdict(dict))
     for row in rows:
         if "error" in row:
@@ -42,6 +43,14 @@ def summarize(rows, rounds, controllers):
             name, case, mtu = row["arm"], row["case"], row["server"]["mtu"]
         else:
             name, case, mtu = row["controller"], row["scenario"], row["mtu"]
+        if variants:
+            if "variant" not in row:
+                raise ValueError("--variants requires transport_matrix.py results")
+            name = row["variant"]
+            identity = (row.get("binary_sha256"), row["controller"], row.get("connect_udp"),
+                        row.get("workers"), row.get("ack_threshold"), row.get("udp_buffer_mib"))
+            if identities.setdefault(name, identity) != identity:
+                raise ValueError(f"{name} executable or settings changed between trials")
         group = groups[case, mtu, row["bytes"]][name]
         if row["round"] in group:
             raise ValueError(f"duplicate {case} {name} round {row['round']}")
@@ -55,23 +64,40 @@ def summarize(rows, rounds, controllers):
             samples = by_name[name]
             if set(samples) != set(range(1, rounds + 1)):
                 raise ValueError(f"{case} {name} incomplete rounds {list(samples)}")
-            yield case, mtu, size, name, {
+            values = {
                 key: median(sample[key] for sample in samples.values()) for key in samples[1]
             }
+            if variants:
+                base = by_name[controllers[0]]
+                for key, label in [("MiB/s", "speed"), ("ms/MiB", "CPU"), ("p99 ms", "p99")]:
+                    if key not in values:
+                        continue
+                    if any(row[key] == 0 for row in base.values()):
+                        raise ValueError(f"{case} zero reference for {key}")
+                    values[f"{label} change %"] = median(
+                        (sample[key] / base[n][key] - 1) * 100 for n, sample in samples.items()
+                    )
+                values["CPU wins"] = sum(sample["ms/MiB"] < base[n]["ms/MiB"]
+                                         for n, sample in samples.items())
+            yield case, mtu, size, name, values
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=argparse.FileType("r"))
     parser.add_argument("--rounds", type=int, required=True)
-    parser.add_argument("--controllers", nargs="+", default=["cubic", "legacy", "v1", "v2", "v3"])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--variants", nargs="+", help="Transport variant names, paired against the first")
+    group.add_argument("--controllers", nargs="+", default=["cubic", "legacy", "v1", "v2", "v3"])
     args = parser.parse_args()
-    results = list(summarize(map(json.loads, args.input), args.rounds, args.controllers))
+    arms = args.variants or args.controllers
+    results = list(summarize(map(json.loads, args.input), args.rounds, arms,
+                             variants=bool(args.variants)))
     previous = None
     for case, mtu, size, name, values in results:
         if (case, mtu, size) != previous:
             print(f"\n### {case}, {mtu} B, {size / MIB:g} MiB\n")
-            print("| Controller |", " | ".join(values), "|")
+            print("| Variant |" if args.variants else "| Controller |", " | ".join(values), "|")
             print("| --- |" + " ---: |" * len(values))
             previous = case, mtu, size
         print("|", name, "|", " | ".join(f"{v:.3f}" for v in values.values()), "|")

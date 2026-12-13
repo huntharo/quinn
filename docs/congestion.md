@@ -91,3 +91,11 @@ python3 -B bench/transport_matrix.py "$@" --mtu 1280 1452 8192 \
 ```
 
 Group the results by variant, scenario, MTU and round. The `connect_udp` field records the selected side. All four arms use v1.
+
+To compare variants using the same controller, group by variant and pair within each randomized block. Give the reference variant first.
+
+```sh
+python3 -B bench/congestion_report.py mac-sides.jsonl --rounds 7 --variants base client server both
+```
+
+Change columns show median percentage changes within matched rounds. A negative CPU or p99 change is an improvement. CPU wins count rounds with strictly lower combined CPU. The runner records the SHA-256 of each executable before warm-up. Keep the binaries unchanged during the run and compare the recorded hashes with your saved builds. Identical hashes are expected when only flags differ.

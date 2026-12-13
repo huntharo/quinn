@@ -2,6 +2,7 @@
 """Run a randomized, paired matrix of separate-process transport benchmarks on Unix."""
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -227,6 +228,14 @@ def main():
     ]
     if args.tcp:
         matrix.append(("tcp-tls", args.tcp.resolve(), 0, "default", "tcp", 8192))
+    # Hash once before warm-up so saved rows can identify stale or duplicate builds.
+    hashes = {}
+    for binary in {run[1] for run in matrix}:
+        digest = hashlib.sha256()
+        with binary.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        hashes[binary] = digest.hexdigest()
     rng = random.Random(args.seed)
     for number in range(1 - args.warmup_rounds, args.rounds + 1):
         rng.shuffle(matrix)
@@ -251,6 +260,7 @@ def main():
                         "scenario": scenario, "mtu": mtu,
                         "error": str(error), "logs": logs,
                     }
+            result["binary_sha256"] = hashes[run[1]]
             if number > 0 or "error" in result:
                 print(json.dumps({"round": number, "order": order, "seed": args.seed, **result}), flush=True)
 
