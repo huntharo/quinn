@@ -25,7 +25,7 @@ def netem(delay, loss, rate, operation="replace"):
                    check=True)
 
 
-def trial(binary, directory, case, size, arm, saved, rate):
+def trial(binary, directory, case, size, arm, saved, rate, *, equal_window=False):
     delay = 70 if case == "high" else 40
     if case != "loop":
         netem(delay, 1 if case in ("loss", "high") else 0, rate)
@@ -34,7 +34,9 @@ def trial(binary, directory, case, size, arm, saved, rate):
                "--workers", "0", "--udp-buffer-mib", "1" if case == "loop" else "4"]
     if case != "loop":
         options.extend(["--stream-window-kib", "8192", "--no-gso"])
-    if arm != "cubic":
+    if equal_window:
+        options.extend(["--controller", arm])
+    elif arm != "cubic":
         options.append("--bbr")
     extra = []
     if arm == "observe":
