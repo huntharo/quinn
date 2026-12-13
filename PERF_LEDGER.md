@@ -1212,3 +1212,38 @@ All entries are min–max ms/MiB across measured rounds. The tables above give m
 #### Verification
 
 Locked workspace tests passed on macOS (486 passed, 7 ignored) and Linux (492 passed, 6 ignored). The extended virtual path matrix and cache workload ran separately. Strict workspace Clippy passed on macOS and Linux with separate fuzz checks. Windows GNU cross-Clippy passed excluding fuzz. No new unsafe blocks. The branch retains the default controller selection.
+
+## December 13 follow-up on ACK locality and stale observations
+
+### Cache experiment
+
+Each Linux arm64 release test inserts 65,536 packets and processes ACKs in groups of 16. The test now calls the production ACK intersection and removes the resulting packet numbers. This changes the trace from the earlier range-only profile. Compare columns within this experiment. The three columns in each cell are the original ACK walk, the bounds shortcut, then the shortcut with 96-byte records.
+
+| Flight | Instructions | Data references | L1 data misses | Last-level data misses |
+|---:|---:|---:|---:|---:|
+| 256 | 20,807,005 → 17,350,102 → 17,613,862 | 13,513,858 → 12,543,546 → 12,216,484 | 24,034 → 24,066 → 16,339 | 12,585 → 12,619 → 12,594 |
+| 512 | 20,807,403 → 17,350,389 → 17,613,877 | 13,513,466 → 12,542,907 → 12,215,708 | 222,186 → 230,759 → 214,272 | 12,969 → 13,034 → 12,977 |
+| 1,024 | 21,569,929 → 17,962,015 → 18,182,379 | 14,144,661 → 13,123,633 → 12,753,248 | 339,842 → 347,007 → 314,581 | 17,287 → 17,446 → 17,055 |
+
+* The baseline uses production code from `07aa3853` plus the new test trace in `1ac82068`. The subsequent builds include the BBR fixes below, which the fixed-work test does not invoke. Counts include test harness startup.
+* `5e7a5a3e` clips the ACK interval against the contiguous suffix. It falls back to exact iteration if any holes exist or the range could touch a sparse prefix. The exhaustive six-slot oracle covers all 8,192 presence/ACK mask and storage combinations. No probabilistic membership test is needed.
+* `c87005b0` stores the exclusive end of the highest ACK range as an optional nonzero integer. This preserves packet zero, fits the full 62-bit packet number space and reduces each sent record from 104 to 96 bytes. Tests include arrivals above the acknowledged range.
+* The shortcut alone lowered instructions but increased simulated L1 misses at 512 and 1,024 packets. Packing adds some instructions back. Together the changes lowered data references by 9.6–9.8% and simulated L1 misses by 32.0%, 3.6% and 7.4% respectively. Last-level misses increased by nine and eight in the two smaller traces and fell by 232 in the largest. These simulated counts cannot establish a hardware cache miss rate or a transfer time improvement.
+
+Reproduce in the Linux guest with Cachegrind 3.19. Set `test_bin` to the executable printed by Cargo.
+
+```sh
+cargo test --release --locked -p quinn-proto --lib --no-run
+for n in 256 512 1024; do
+  FLIGHT=$n RUST_TEST_THREADS=1 valgrind --tool=cachegrind \
+    --I1=32768,8,64 --D1=32768,8,64 --LL=4194304,16,64 \
+    "$test_bin" flight_workload --ignored --nocapture
+done
+```
+
+### Regressions reproduced before fixes
+
+* `ec4e70d5` failed after loss of an app-limited tail with zero prior bytes in flight. The next busy flight inherited the old delivery watermark. `a4e7b970` clears it at zero inflight and still marks a new app-limited send. Tests also cover 1,200 B and 1 MiB prior flights.
+* `bf4d357e` let a reordered ACK from before ProbeRTT inflate a 30 ms minimum to 140 ms. `d99e8531` records the last delivery ID when the pipe reaches the probe window. Only an RTT from a later send can rebase the estimate. The timer and a fresh sample are both required for exit. All three model versions also accept a genuine change to 110 ms.
+* `9ccd968f` exposed two Apple failures. An empty datagram panicked and a queued batch sent through the fallback merged 5, 5 and 3 bytes into one 13-byte datagram. `60025625` preserves boundaries and ECN over IPv4 and IPv6, rejects zero segment sizes and oversized batches, and encodes the shared control data once per fast send. This reduces control storage from 32 × 128 B to 128 B per batch. It leaves receive buffer initialization intact.
+* [XNU sendmsg_x](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c#L1896-L1965) can report a successful prefix. A deterministic short-send test exercises suffix retries and backpressure. A blocked first send returns WouldBlock. After partial progress, a blocked suffix returns WriteZero so the caller will not replay the prefix. Quinn logs the send error and relies on normal loss recovery for any unsent packets. No rate of partial sends was measured.
