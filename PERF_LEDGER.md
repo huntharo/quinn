@@ -946,3 +946,97 @@ python3 -B bench/bbr_matrix.py cubic-loss 1 ./bins/old
 To rerun the mixed control use the same loopback binaries and `bench/transport_matrix.py` with scenario mixed, 512 MiB, probe interval 1 ms, payload 1452, zero worker threads and `--udp-buffer-mib 1`. Run both peers with `--bbr` only in the BBR arms. The research runs included additional rejected arms, so the retained-arm reproduction above changes the shuffle. Rejected patch fingerprints (Git blob hashes of the local diffs against `34a34f7a`, not published commits) are `bcc3232eac23e18c618d92438fe2c6a6a5c65a0e` for group, `cf3c3dd6de49b789d41df8286aaacaeb0bd37744` for end and `8bee12503d4f066588f38626764ab3d19eff7c35` for fair.
 
 **Verification.** Five new regression tests include one proptest over RTT sequences. All 23 focused BBR tests passed on each native platform, including the 14 existing Careful Resume tests. Locked workspace results were 458 passed and 5 ignored on macOS, 464 passed and 4 ignored on LinuxKit. Strict Clippy passed for all non-fuzz workspace targets on macOS, Linux and Windows GNU, with separate native fuzz checks. Windows was cross-checked only. The isolated draft passed 437 workspace tests with 5 ignored on macOS. Its lint check allowed the inherited `clippy::nonminimal_bool` on unchanged main. No such allowance was needed on the fork. All CPU reservations were released after the corresponding run.
+
+## December 13 model-based congestion experiments
+
+Source `1caf744d` on `perf/model-based-congestion`, based on `24bcb67c`. [Reproduction instructions and controller scope](docs/congestion.md). These measurements compare the controllers on the same transport revision. They do not isolate changes to default CUBIC from the previous release. All new model senders remain opt-in.
+
+### Regression evidence
+
+* `cf2138c9` reproduced a stale 12,000,000 B/s estimate after 30 rounds delivering 1,200,000 B/s. `583f7524` feeds eligible lower samples to the aging filter.
+* `ed0cd2e1` exposed a CUBIC fast-convergence origin of 7,140 B after reduction to 8,400 B and the ability to undo a later ECN reduction. `9ceafddf` fixes both. `79f68bcd` pauses the curve while the pipe is empty.
+* `6fcfe539` adds per-packet send history hooks and direct pacing. `dafc5da9` implements the experimental models. `fa5c3dd5` reproduced v1 drain-index advancement and a recovery floor below four packets after an MTU increase. `ed012858` fixes both.
+* In the first Linux clean run at `41d52e95`, two transfers finished and the third, v3, sent only about 15 MB of traffic after 50 seconds without qdisc drops. I stopped that private container. In a separate instrumented reproduction the sender requested 1,290,167 B/s while sampling about 650,000 B/s. `024f70bb` reproduced 51 sends against a budget of 101 when a 1 ms refill woke every 2 ms. `1caf744d` separates wakeup quantum from bounded catch-up capacity. The test now sends 101 packets. The stopped trial is excluded from the completed matrix below.
+
+### Linux netem
+
+LinuxKit arm64, four-vCPU container, private IPv4 loopback, 1,500 B interface MTU and 1,452 B QUIC payload limit. Tokio current-thread processes with 4 MiB requested socket buffers, 8 MiB stream credit, GSO disabled. Each arm starts with 14,520 B. Each cell is the median of three 64 MiB transfers in shuffled blocks with 40 ms delay each way, unshaped rate, 50,000-packet netem queue, and either no injected loss or 1% random bidirectional loss. The 24 timed transfers completed with zero UDP receive overruns. These are emulated paths on one host. The physical cross-region results elsewhere in this ledger concern different code.
+
+Combined CPU includes both processes. User and system columns are ms/MiB, RSS is peak MiB per process, and lost is the sender's declared packet loss. Metrics are independent medians and can differ from the sum of displayed components.
+
+#### clean, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS | overruns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| legacy | 39.543 | 4.926 | 2.518 | 2.409 | 1.000 | 12.473 | 12.473 | 0.000 |
+| v1 | 42.820 | 5.596 | 2.948 | 2.560 | 0.000 | 12.473 | 12.473 | 0.000 |
+| v2 | 43.088 | 5.357 | 2.763 | 2.515 | 0.000 | 12.473 | 12.473 | 0.000 |
+| v3 | 42.905 | 5.584 | 3.175 | 2.392 | 0.000 | 12.473 | 12.473 | 0.000 |
+
+#### loss, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS | overruns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| legacy | 25.344 | 7.061 | 3.916 | 3.145 | 508.000 | 20.574 | 12.473 | 0.000 |
+| v1 | 25.519 | 7.562 | 4.114 | 3.553 | 485.000 | 21.973 | 12.473 | 0.000 |
+| v2 | 25.317 | 7.159 | 3.932 | 3.401 | 465.000 | 20.695 | 12.473 | 0.000 |
+| v3 | 25.458 | 7.724 | 4.208 | 3.494 | 469.000 | 23.129 | 12.473 | 0.000 |
+
+All three models improved clean median throughput by 8–9% with 9–14% more CPU per MiB. With loss, the v2 trials were 10.42, 25.68 and 25.32 MiB/s. The median hides a substantial slow run. No general loss advantage is established. CUBIC is in the simulation and macOS comparisons only.
+
+### macOS IPv4 loopback
+
+Seven shuffled blocks after one warm-up block, seed 569, current-thread Tokio on both peers, fast Apple path, default ACK policy, 105 completed trials. The mixed case schedules a round trip every 2 ms and records skipped intervals. p50 and p99 are medians of per-transfer percentiles. The loss relay discards every hundredth datagram in the server-to-client direction. CPU covers both peers and excludes the relay. The earlier pre-fix screen at `775fa437` gave mixed p99 of 5.144 ms for legacy and 1.636 ms for the new v1. The following numbers supersede that screen.
+
+#### bulk, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cubic | 317.612 | 6.221 | 1.173 | 5.047 | 0.000 | 10.250 | 9.875 |
+| legacy | 316.334 | 6.233 | 1.173 | 5.061 | 0.000 | 10.562 | 9.891 |
+| v1 | 321.534 | 6.297 | 1.194 | 5.114 | 0.000 | 9.781 | 9.703 |
+| v2 | 316.627 | 6.365 | 1.224 | 5.148 | 0.000 | 9.938 | 9.766 |
+| v3 | 312.942 | 6.422 | 1.231 | 5.193 | 0.000 | 10.016 | 9.797 |
+
+#### loss, 1452 B, 8 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cubic | 118.898 | 14.234 | 3.292 | 10.941 | 59.000 | 8.891 | 9.688 |
+| legacy | 123.601 | 14.407 | 3.283 | 11.113 | 59.000 | 9.469 | 9.703 |
+| v1 | 125.939 | 14.679 | 3.419 | 11.269 | 59.000 | 8.953 | 9.672 |
+| v2 | 99.127 | 14.200 | 3.554 | 10.645 | 59.000 | 8.859 | 9.688 |
+| v3 | 115.728 | 13.991 | 3.346 | 10.610 | 59.000 | 8.953 | 9.703 |
+
+#### mixed, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS | p50 ms | p99 ms | missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cubic | 312.523 | 6.317 | 1.208 | 5.110 | 0.000 | 10.547 | 9.938 | 2.632 | 3.837 | 45.000 |
+| legacy | 316.117 | 6.284 | 1.204 | 5.079 | 0.000 | 10.359 | 9.938 | 2.322 | 3.749 | 39.000 |
+| v1 | 304.762 | 6.562 | 1.258 | 5.305 | 0.000 | 9.859 | 9.750 | 0.932 | 1.349 | 0.000 |
+| v2 | 317.085 | 6.365 | 1.222 | 5.137 | 0.000 | 9.875 | 9.766 | 1.067 | 1.866 | 0.000 |
+| v3 | 307.062 | 6.510 | 1.252 | 5.268 | 0.000 | 10.047 | 9.734 | 0.875 | 1.608 | 0.000 |
+
+V1 cut mixed p99 by 64% relative to legacy BBR with 3.6% less mixed throughput and 4.4% higher mixed CPU. V2 kept mixed throughput but lost 19.8% of relay throughput. V3 also lost relay throughput. No default switch is justified by this matrix.
+
+### Virtual link matrix
+
+Four MiB per transfer. Each direction serializes at 100 Mb/s with 100 ms of FIFO backlog. Short uses 12 ms propagation RTT. Other paths use 80 ms. Loss independently drops 1% per direction after serialization. Step cuts the link to 10 Mb/s after 1 MiB of wire bytes per direction. The final two replays matched all displayed throughputs and drop counts. CUBIC step completion times differed by 28 µs. The matrix is a seeded experiment with a virtual clock, so throughput reflects the simulated path.
+
+| Sender | Short MiB/s | Clean MiB/s | Loss MiB/s | Step MiB/s | Step queue drops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CUBIC | 10.512 | 4.798 | 0.193 | 1.265 | 1550 |
+| Legacy BBR | 10.514 | 4.879 | 4.418 | 1.269 | 3509 |
+| Model v1 | 10.317 | 4.688 | 3.693 | 1.256 | 3516 |
+| Model v2 | 10.250 | 4.685 | 3.689 | 1.257 | 817 |
+| Model v3 | 10.216 | 4.640 | 3.682 | 1.253 | 869 |
+
+The short CUBIC run overflowed the queue 518 times. Other short runs and all clean runs had zero drops. Each lossy run dropped 51 packets across the two directions and declared 36 server packets lost. The modern models gave up throughput on this short lossy transfer but substantially limited drops during the capacity step.
+
+### Validation
+
+* Locked workspace tests passed on macOS (481 passed, 6 ignored) and Linux (487 passed, 5 ignored). Strict workspace Clippy passed on both, including separate fuzz checks. The Windows GNU cross-check passed with fuzz excluded. The extended matrix also ran explicitly.
+* After separating ECN-only feedback in the property generator and matching the native-only proptest dependency, the macOS protocol suite passed again with 4,096 cases per property (413 tests passed, one extended matrix ignored), as did strict protocol Clippy and formatting. No Windows or Wasm runtime tests were performed.
+* LLVM line coverage with the regular protocol library tests, excluding test modules and test-only seeding, was 436/444 (98.20%) for legacy BBR's main module, 57/62 for its sampler, 60/60 for the shared max filter, 428/439 (97.49%) for the three models together, 62/63 for the new delivery sampler and 175/190 (92.11%) for CUBIC. The earlier local source audit measured 64/402 for upstream BBR at `b209d0c6` and 424/444 for the fork at `24bcb67c`. Shared line coverage does not show which version exercised a line.
+* The controller suite still needs competing flows, migration with pending delivery records, wider bandwidth and RTT sweeps, loss-seed distributions and physical WAN testing. No comparison here establishes full BBR draft conformance or a CPU advantage over TCP.
