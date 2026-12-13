@@ -1393,3 +1393,109 @@ The [seeded loss runner](docs/congestion.md#replaying-a-loss-distribution-across
 | 1452 | 1% | correct | 25.35 | 6.301 | 1.604 / 1.604 | 1.631 / 1.529 | -2.29% / +2.03% | 3/7 | 487 | 20.32 / 12.73 | — | — | — |
 | 1452 | 1% | denseonly | 25.47 | 6.240 | 1.606 / 1.621 | 1.559 / 1.523 | -0.48% / +1.71% | 2/7 | 485 | 19.67 / 12.73 | — | — | — |
 | 1452 | 1% | packed | 25.46 | 6.299 | 1.634 / 1.587 | 1.630 / 1.547 | -0.96% / +2.64% | 2/7 | 491 | 22.29 / 12.73 | — | — | — |
+
+### macOS connected UDP on a fixed peer
+
+**The two-ended configuration halved ordinary-MTU bulk CPU.** At 1,452 B, median throughput went from 314.80 to 613.72 MiB/s, CPU from 6.241 to 3.076 ms/MiB and mixed p99 from 2.699 to 1.433 ms. Client system CPU fell from 2.426 to 0.791 and server system CPU from 2.725 to 1.212 ms/MiB. User CPU barely changed. The connected pair used less CPU in all 63 matched comparisons across all sizes and workloads. At 8,192 B, bulk reached 2,094.64 MiB/s at 0.919 ms/MiB. This was below the 1.19 ms/MiB reference on jumbo loopback only. No simultaneous TCP comparison or physical WAN transfer was run.
+
+* The fast Apple feature uses private OS APIs. [XNU has a separate packet-list send path for connected datagram sockets](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c#L1896-L1965). The measured intervention was connecting sockets. These trials do not isolate individual kernel functions.
+* The benchmark at `349d0d8f` connects the selected socket **before** Quinn registration. This option only applies to a dedicated endpoint with one fixed peer. Do not connect a shared listener or a socket that must support rebinding or peer migration. Quinn does not connect sockets automatically. `88076c0e` reproduced a successful transmit result for a different destination on an already connected Apple socket. `e352debe` rejects that mismatch using the address captured at initialization. Do not reconnect a socket behind its UDP state.
+* Connecting only the sending server regressed paired mixed p99 by 37.40% at 1,280 B and 17.64% at 1,452 B. Client-only reduced 1,452 B bulk CPU by 16.16% paired, but relay throughput dropped 22.05% and mixed throughput dropped 7.50%. These results do not justify enabling either one-sided configuration by default.
+* Both-connected median client peak RSS rose by 0.57 MiB for 8,192 B bulk and 0.24 MiB for jumbo mixed. Process peak RSS does not establish persistent memory retention. The jumbo mixed transfers also had fewer than 100 probes per median run, so individual p99 estimates are noisy.
+
+[Reproduction command](docs/congestion.md#dedicated-macos-udp-sockets) with seed 3269, 192 MiB bulk and mixed, 24 MiB relay. All 252 timed rows used the same locked release executable, SHA-256 `f5c77ed72048160db33c6a73176dca31b69d580b0254567b377e422339d2b781`. The receiving client and sending server were separate processes on the same Mac. The base arm leaves both sockets unconnected. Paired percentages and units follow the conventions above.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | base | 278.45 | 7.012 | 0.696 / 2.741 | 0.481 / 3.101 | — | — | 0 | 10.53 / 9.92 | — | — | — |
+| 1280 | bulk | client | 296.43 | 5.898 | 1.040 / 1.503 | 0.518 / 2.838 | +6.46% / -15.88% | 7/7 | 0 | 9.55 / 9.81 | — | — | — |
+| 1280 | bulk | server | 494.78 | 3.848 | 0.544 / 1.405 | 0.459 / 1.440 | +91.65% / -47.46% | 7/7 | 0 | 12.72 / 10.39 | — | — | — |
+| 1280 | bulk | both | 554.15 | 3.393 | 0.703 / 0.884 | 0.457 / 1.349 | +90.03% / -49.97% | 7/7 | 0 | 10.33 / 10.11 | — | — | — |
+| 1280 | loss | base | 105.37 | 15.362 | 1.594 / 6.705 | 1.275 / 5.808 | — | — | 203 | 9.12 / 9.67 | — | — | — |
+| 1280 | loss | client | 98.05 | 13.899 | 2.410 / 3.670 | 1.448 / 6.374 | +0.36% / -16.60% | 6/7 | 203 | 8.95 / 9.69 | — | — | — |
+| 1280 | loss | server | 132.62 | 10.188 | 1.316 / 5.438 | 1.136 / 2.322 | +23.15% / -32.58% | 7/7 | 203 | 9.28 / 9.72 | — | — | — |
+| 1280 | loss | both | 140.79 | 8.604 | 1.970 / 2.770 | 1.387 / 2.608 | +28.55% / -42.60% | 7/7 | 203 | 9.00 / 9.69 | — | — | — |
+| 1280 | mixed | base | 284.03 | 6.909 | 0.700 / 2.691 | 0.491 / 3.027 | — | — | 0 | 10.50 / 10.03 | 1.061 / 2.886 | — | 322 / 46 |
+| 1280 | mixed | client | 306.72 | 5.776 | 1.028 / 1.476 | 0.524 / 2.753 | +7.99% / -16.40% | 7/7 | 0 | 9.58 / 9.84 | 0.636 / 1.614 | -46.03% | 312 / 0 |
+| 1280 | mixed | server | 554.38 | 3.492 | 0.518 / 1.255 | 0.441 / 1.281 | +106.81% / -51.69% | 7/7 | 0 | 12.08 / 10.27 | 1.828 / 3.955 | +37.40% | 127 / 52 |
+| 1280 | mixed | both | 505.22 | 3.612 | 0.727 / 0.948 | 0.473 / 1.464 | +87.92% / -49.70% | 7/7 | 0 | 10.56 / 10.14 | 0.988 / 1.947 | -27.15% | 184 / 2 |
+| 1452 | bulk | base | 314.80 | 6.241 | 0.632 / 2.426 | 0.444 / 2.725 | — | — | 0 | 10.55 / 9.89 | — | — | — |
+| 1452 | bulk | client | 344.56 | 5.123 | 0.921 / 1.296 | 0.471 / 2.422 | +7.04% / -16.16% | 7/7 | 0 | 9.52 / 9.77 | — | — | — |
+| 1452 | bulk | server | 628.16 | 3.034 | 0.464 / 1.083 | 0.410 / 1.082 | +91.58% / -49.10% | 7/7 | 0 | 11.95 / 10.27 | — | — | — |
+| 1452 | bulk | both | 613.72 | 3.076 | 0.641 / 0.791 | 0.432 / 1.212 | +90.79% / -49.94% | 7/7 | 0 | 10.50 / 9.94 | — | — | — |
+| 1452 | loss | base | 129.19 | 13.207 | 1.369 / 5.771 | 1.158 / 4.877 | — | — | 179 | 9.17 / 9.67 | — | — | — |
+| 1452 | loss | client | 100.57 | 13.314 | 2.324 / 3.515 | 1.357 / 6.117 | -22.05% / +0.81% | 3/7 | 179 | 9.03 / 9.69 | — | — | — |
+| 1452 | loss | server | 118.85 | 10.466 | 1.392 / 5.382 | 1.157 / 2.520 | -5.63% / -20.83% | 6/7 | 179 | 9.58 / 9.75 | — | — | — |
+| 1452 | loss | both | 150.83 | 8.131 | 1.820 / 2.610 | 1.278 / 2.495 | +14.48% / -37.39% | 7/7 | 179 | 9.03 / 9.69 | — | — | — |
+| 1452 | mixed | base | 332.63 | 5.910 | 0.612 / 2.285 | 0.440 / 2.571 | — | — | 0 | 10.23 / 9.97 | 0.963 / 2.699 | — | 276 / 29 |
+| 1452 | mixed | client | 307.70 | 5.690 | 0.995 / 1.457 | 0.513 / 2.726 | -7.50% / -3.92% | 6/7 | 0 | 9.62 / 9.88 | 0.793 / 1.711 | -36.43% | 311 / 1 |
+| 1452 | mixed | server | 594.78 | 3.196 | 0.478 / 1.161 | 0.418 / 1.139 | +79.97% / -45.49% | 7/7 | 0 | 11.95 / 10.23 | 1.381 / 2.637 | +17.64% | 139 / 25 |
+| 1452 | mixed | both | 608.81 | 3.061 | 0.640 / 0.781 | 0.433 / 1.207 | +93.70% / -50.68% | 7/7 | 0 | 10.30 / 10.00 | 0.643 / 1.433 | -43.80% | 157 / 0 |
+| 8192 | bulk | base | 1404.39 | 1.438 | 0.247 / 0.464 | 0.225 / 0.504 | — | — | 0 | 12.05 / 9.98 | — | — | — |
+| 8192 | bulk | client | 1443.79 | 1.272 | 0.295 / 0.269 | 0.230 / 0.478 | +5.14% / -12.18% | 7/7 | 0 | 11.06 / 10.00 | — | — | — |
+| 8192 | bulk | server | 2064.10 | 0.905 | 0.229 / 0.234 | 0.226 / 0.222 | +54.47% / -39.91% | 7/7 | 0 | 11.52 / 9.88 | — | — | — |
+| 8192 | bulk | both | 2094.64 | 0.919 | 0.252 / 0.182 | 0.221 / 0.254 | +59.28% / -38.68% | 7/7 | 0 | 12.62 / 9.98 | — | — | — |
+| 8192 | loss | base | 536.71 | 3.497 | 0.523 / 1.301 | 0.482 / 1.191 | — | — | 31 | 10.95 / 9.81 | — | — | — |
+| 8192 | loss | client | 733.88 | 2.560 | 0.565 / 0.608 | 0.467 / 0.940 | +14.91% / -14.74% | 7/7 | 31 | 9.98 / 9.78 | — | — | — |
+| 8192 | loss | server | 768.79 | 2.513 | 0.465 / 1.017 | 0.467 / 0.518 | +21.89% / -21.35% | 7/7 | 31 | 10.97 / 9.83 | — | — | — |
+| 8192 | loss | both | 748.75 | 2.346 | 0.574 / 0.659 | 0.489 / 0.592 | +32.97% / -33.77% | 7/7 | 31 | 10.41 / 9.80 | — | — | — |
+| 8192 | mixed | base | 1249.86 | 1.567 | 0.261 / 0.508 | 0.233 / 0.559 | — | — | 0 | 12.31 / 10.03 | 1.025 / 1.961 | — | 74 / 0 |
+| 8192 | mixed | client | 1400.27 | 1.317 | 0.305 / 0.282 | 0.236 / 0.494 | +7.84% / -13.77% | 5/7 | 0 | 11.42 / 10.00 | 0.707 / 1.301 | -39.22% | 68 / 0 |
+| 8192 | mixed | server | 2005.13 | 0.909 | 0.223 / 0.249 | 0.217 / 0.224 | +44.38% / -36.31% | 7/7 | 0 | 11.39 / 9.91 | 0.897 / 1.287 | -28.17% | 47 / 0 |
+| 8192 | mixed | both | 1968.93 | 0.965 | 0.261 / 0.196 | 0.224 / 0.284 | +48.09% / -34.69% | 7/7 | 0 | 12.55 / 10.03 | 0.787 / 1.102 | -43.80% | 48 / 0 |
+
+#### Checking jumbo outliers
+
+There were no sender-declared losses in the unrelayed 1,280 and 1,452 B trials. At 8,192 B in round six, both-connected bulk declared 164 lost packets and client-only mixed declared three. Those losses are absent from the medians above. A separate 1 GiB jumbo run compared the default UDP buffers with a 4 MiB request at each peer. Use the dedicated command above with arms `base`, `both`, `base4`, `both4`, request `--udp-buffer-mib NAME 4` on both suffixed arms and `--connect-udp NAME both` on both connected arms. Set `--mtu 8192 --scenario bulk mixed --mib 1024 --seed 4269`.
+
+At default sizes the unconnected arm declared 38 lost packets in one mixed trial. Both-connected declared 158 and 13 in two bulk trials. All 28 trials requesting 4 MiB had zero sender-declared losses. This sample is consistent with buffering sensitivity but does not identify the drop location. The 4 MiB request changes both send and receive sizes. It is a benchmark parameter, with no change to library defaults.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8192 | bulk | base | 1505.81 | 1.294 | 0.224 / 0.415 | 0.196 / 0.460 | — | — | 0 | 12.39 / 9.98 | — | — | — |
+| 8192 | bulk | both | 2341.55 | 0.780 | 0.226 / 0.146 | 0.195 / 0.213 | +66.62% / -41.62% | 7/7 | 0 | 13.08 / 9.98 | — | — | — |
+| 8192 | bulk | base4 | 1372.09 | 1.393 | 0.235 / 0.451 | 0.204 / 0.504 | -2.15% / +1.20% | 2/7 | 0 | 13.91 / 10.00 | — | — | — |
+| 8192 | bulk | both4 | 2554.02 | 0.743 | 0.221 / 0.135 | 0.193 / 0.193 | +71.64% / -43.02% | 7/7 | 0 | 11.97 / 9.98 | — | — | — |
+| 8192 | mixed | base | 1454.43 | 1.338 | 0.228 / 0.431 | 0.201 / 0.477 | — | — | 0 | 13.41 / 10.08 | 1.101 / 2.023 | — | 347 / 4 |
+| 8192 | mixed | both | 2463.28 | 0.761 | 0.224 / 0.140 | 0.193 / 0.205 | +73.62% / -42.89% | 7/7 | 0 | 12.91 / 10.00 | 0.817 / 1.265 | -29.02% | 206 / 0 |
+| 8192 | mixed | base4 | 1516.47 | 1.296 | 0.225 / 0.415 | 0.197 / 0.459 | +2.42% / -2.04% | 6/7 | 0 | 12.39 / 10.02 | 1.187 / 1.596 | -12.17% | 337 / 0 |
+| 8192 | mixed | both4 | 2471.92 | 0.756 | 0.222 / 0.139 | 0.195 / 0.199 | +71.73% / -43.56% | 7/7 | 0 | 13.14 / 10.03 | 0.788 / 1.133 | -37.00% | 206 / 0 |
+
+#### Checking the same buffer request at ordinary sizes
+
+Use the same four arms, seed 5269, 192 MiB bulk and mixed, 24 MiB relay, and 1,280 and 1,452 B payload limits. All paired columns use the unconnected default-buffer reference. To isolate a buffer change, compare `both4` against `both` within a block.
+
+Connecting both ends with default buffers again cut paired bulk CPU at 1,452 B, by 53.94% in this run. Absolute speeds were lower in this block across the baseline and connected arms. Compare within each run. Changing only the connected sockets to 4 MiB raised paired bulk CPU by 5.36% and reduced throughput by 5.86% at 1,452 B. At 1,280 B, it reduced bulk CPU by 2.03% but increased mixed CPU by 3.86% and relay CPU by 6.82%. All 112 ordinary-MTU bulk and mixed trials in this buffer comparison had zero sender-declared losses. At jumbo, the same buffer change reduced paired bulk CPU by 3.16% and mixed p99 by 10.39%. Leave buffer defaults unchanged and evaluate larger buffers on known jumbo paths.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | base | 205.76 | 9.200 | 0.844 / 3.588 | 0.546 / 4.222 | — | — | 0 | 10.88 / 9.95 | — | — | — |
+| 1280 | bulk | both | 391.95 | 4.651 | 0.838 / 1.236 | 0.519 / 2.017 | +110.33% / -53.86% | 7/7 | 0 | 11.17 / 10.03 | — | — | — |
+| 1280 | bulk | base4 | 180.22 | 10.336 | 0.907 / 4.012 | 0.570 / 4.851 | -4.24% / +3.34% | 2/7 | 0 | 11.31 / 9.92 | — | — | — |
+| 1280 | bulk | both4 | 429.83 | 4.246 | 0.783 / 1.168 | 0.494 / 1.802 | +116.78% / -54.80% | 7/7 | 0 | 11.05 / 10.25 | — | — | — |
+| 1280 | loss | base | 73.64 | 20.184 | 2.061 / 8.637 | 1.540 / 7.849 | — | — | 203 | 9.38 / 9.75 | — | — | — |
+| 1280 | loss | both | 87.98 | 10.937 | 2.315 / 3.662 | 1.465 / 3.610 | +29.87% / -46.69% | 7/7 | 203 | 9.14 / 9.73 | — | — | — |
+| 1280 | loss | base4 | 73.65 | 20.134 | 2.000 / 8.702 | 1.511 / 7.988 | +0.32% / +1.87% | 3/7 | 203 | 9.36 / 9.73 | — | — | — |
+| 1280 | loss | both4 | 85.00 | 11.647 | 2.540 / 3.945 | 1.560 / 3.696 | +18.64% / -42.31% | 7/7 | 203 | 9.22 / 9.73 | — | — | — |
+| 1280 | mixed | base | 191.46 | 9.901 | 0.908 / 3.863 | 0.596 / 4.534 | — | — | 0 | 11.14 / 10.06 | 1.281 / 3.651 | — | 398 / 102 |
+| 1280 | mixed | both | 434.60 | 4.241 | 0.795 / 1.153 | 0.497 / 1.788 | +137.37% / -59.02% | 7/7 | 0 | 10.94 / 10.34 | 1.075 / 2.435 | -35.55% | 213 / 11 |
+| 1280 | mixed | base4 | 208.18 | 9.005 | 0.852 / 3.503 | 0.547 / 4.122 | +4.32% / -4.39% | 5/7 | 0 | 11.09 / 10.08 | 1.465 / 3.594 | +2.20% | 359 / 105 |
+| 1280 | mixed | both4 | 409.51 | 4.339 | 0.797 / 1.150 | 0.517 / 1.876 | +107.17% / -54.40% | 7/7 | 0 | 11.44 / 10.06 | 0.692 / 2.195 | -37.42% | 226 / 8 |
+| 1452 | bulk | base | 228.94 | 8.260 | 0.763 / 3.208 | 0.517 / 3.749 | — | — | 0 | 11.08 / 9.91 | — | — | — |
+| 1452 | bulk | both | 468.74 | 3.858 | 0.714 / 1.034 | 0.458 / 1.652 | +112.24% / -53.94% | 7/7 | 0 | 11.03 / 9.95 | — | — | — |
+| 1452 | bulk | base4 | 199.34 | 9.395 | 0.867 / 3.637 | 0.592 / 4.281 | -11.19% / +10.75% | 2/7 | 0 | 11.50 / 9.89 | — | — | — |
+| 1452 | bulk | both4 | 441.29 | 4.168 | 0.732 / 1.122 | 0.463 / 1.786 | +105.38% / -52.55% | 7/7 | 0 | 11.19 / 9.98 | — | — | — |
+| 1452 | loss | base | 84.48 | 17.547 | 1.743 / 7.526 | 1.287 / 6.991 | — | — | 179 | 9.61 / 9.72 | — | — | — |
+| 1452 | loss | both | 98.80 | 10.511 | 2.240 / 3.447 | 1.398 / 3.403 | +20.38% / -42.35% | 7/7 | 179 | 9.27 / 9.75 | — | — | — |
+| 1452 | loss | base4 | 85.36 | 18.009 | 1.843 / 7.740 | 1.396 / 6.951 | +0.25% / +2.63% | 3/7 | 179 | 9.45 / 9.72 | — | — | — |
+| 1452 | loss | both4 | 107.79 | 10.088 | 2.175 / 3.293 | 1.373 / 3.219 | +24.88% / -43.16% | 7/7 | 179 | 9.17 / 9.73 | — | — | — |
+| 1452 | mixed | base | 220.94 | 8.530 | 0.806 / 3.326 | 0.540 / 3.846 | — | — | 0 | 11.41 / 9.97 | 1.302 / 3.969 | — | 332 / 81 |
+| 1452 | mixed | both | 446.06 | 4.005 | 0.746 / 1.063 | 0.476 / 1.720 | +102.74% / -53.91% | 7/7 | 0 | 11.22 / 10.05 | 1.135 / 2.366 | -31.99% | 194 / 10 |
+| 1452 | mixed | base4 | 212.36 | 8.842 | 0.825 / 3.409 | 0.549 / 4.057 | +2.25% / -1.75% | 4/7 | 0 | 10.94 / 10.00 | 1.322 / 3.285 | -9.93% | 376 / 70 |
+| 1452 | mixed | both4 | 463.63 | 3.860 | 0.727 / 1.025 | 0.484 / 1.623 | +123.74% / -56.35% | 7/7 | 0 | 11.02 / 10.00 | 1.264 / 2.295 | -39.60% | 201 / 7 |
+
+### Final verification
+
+After the cache reverts and connected-socket guard, locked workspace tests passed 489 on macOS (seven ignored) and 495 on LinuxKit (six ignored). The packed-layout-only test was removed with the optimization. Apple fast UDP passed 21 with one ignored. The protocol library passed 421 with two ignored under `PROPTEST_CASES=4096`. Formatting and strict all-target Clippy passed on both hosts, including separate fuzz checks, plus macOS Apple-feature bench and UDP, and Windows GNU excluding fuzz. There was no new Windows runtime test.
+
+Five Python report tests passed. The variant report validated all six loopback matrices, including the one-sided socket configurations. A separate functional smoke test verified the recorded digest against the binary. Digest recording was added after the performance runs. The comparison above used separate hash checks and the same executable for all socket arms. For new runs the matrix runner hashes binaries once before warm-up.
