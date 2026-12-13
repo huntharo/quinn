@@ -224,6 +224,7 @@ mod tests {
     /// A `SentPacket` identified by its `size`.
     fn packet(size: u16) -> SentPacket {
         SentPacket {
+            delivery: None,
             path_generation: 0,
             time_sent: Instant::now(),
             size,

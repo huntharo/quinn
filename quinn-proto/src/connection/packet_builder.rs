@@ -222,7 +222,19 @@ impl PacketBuilder {
             false => 0,
         };
 
+        let delivery = if ack_eliciting {
+            conn.path.congestion.on_packet_sent(
+                now,
+                size.into(),
+                exact_number,
+                conn.path.in_flight.bytes,
+                conn.app_limited,
+            )
+        } else {
+            None
+        };
         let packet = SentPacket {
+            delivery,
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,
             time_sent: now,

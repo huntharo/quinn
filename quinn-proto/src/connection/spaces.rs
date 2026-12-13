@@ -289,6 +289,8 @@ impl IndexMut<SpaceId> for [PacketSpace; SpaceId::VALUES.len()] {
 /// Represents one or more packets subject to retransmission
 #[derive(Debug, Clone)]
 pub(super) struct SentPacket {
+    /// Congestion controller delivery history key, local to this path.
+    pub(super) delivery: Option<std::num::NonZeroU64>,
     /// [`PathData::generation`](super::PathData::generation) of the path on which this packet was sent
     pub(super) path_generation: u64,
     /// The time the packet was sent.
