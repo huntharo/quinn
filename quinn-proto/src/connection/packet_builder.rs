@@ -236,7 +236,7 @@ impl PacketBuilder {
         let packet = SentPacket {
             delivery,
             path_generation: conn.path.generation(),
-            ack_end: sent.ack_end,
+            largest_acked: sent.largest_acked,
             time_sent: now,
             size,
             ack_eliciting,
