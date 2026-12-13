@@ -1721,3 +1721,76 @@ The production path still drops arrivals beyond the 129-number tracking window. 
 ### Final checks at 62b7a385
 
 The final locked workspace suites passed 493 tests on macOS (seven ignored) and 499 on LinuxKit (six ignored). The protocol library passed 424 tests with two ignored at `PROPTEST_CASES=4096`. Apple fast UDP passed 21 with one ignored. All 19 Python report tests passed, including the new trace-matching and partial-block cases. Formatting and strict Clippy passed on macOS, Linux and Windows GNU, with native fuzz targets checked separately. Windows was cross-compiled only. The CI workflow runs the deterministic Python checks on its configured triggers. Timed network runs remain a separate reserved-host step.
+
+## 2026-12-13 — Retest loss-history early exit on Boat
+
+The earlier laptop runs are separate experiments. No laptop or local VM was used for this round of compilation, tests or timing. The default Boat VM had four AMD EPYC vCPUs, 8 GB RAM, x86_64 Ubuntu 24.04.4, Linux 7.0.0-44-generic, Rust 1.97.1 and Docker 29.7.0. Both endpoints and the forwarding hop shared this VM. There is no physical WAN or cross-architecture claim.
+
+- Full uses the tree at `5dd958dd`. Prefix (`7ed121c3`) uses exactly the same tree with the original two-file loss-history diff from `c66901cb` to `f287fd11`. Both use the original 129-number receiver window. The prefix walk removes expired packets in packet-number order until the first live send. Send time is nondecreasing by packet number within one space, even when the loss discovery order differs. Entries exactly two probe timeouts old remain. The bound applies to expiration checks. Tree removal still has a cost.
+- Locked release builds on the same VM, four jobs, no sccache installed. Binary SHA-256 full `8a2d3c4062ae62a1648577352cce0fd41293be771a344210881230b5c4dc02dc` and prefix `d7de1aac79b62bf2509cc08625b97bfe9182290878ba4b44f83e05e3bf7ed9e6`.
+- Same 1,500 B isolated veth harness, 1,452 B UDP payloads, model BBR v1, one warmup block and seven measured blocks per matrix (14 for pinned). Each endpoint has a two-vCPU quota and an 8 MiB stream window. Each mixed trial has a high-priority 2 ms echo schedule. The report requires at least 100 echo samples per mixed trial. Its 5% review threshold was fixed before timing. The shuffle seed does not seed kernel loss. The image was made from the VM's Ubuntu Python 3.12, iproute2, ethtool, sleep, cat and their runtime libraries.
+- Direct, control and pinned use 512 MiB and GRO. Control repeats direct with a second seed. Pinned also fixes server and client affinity at vCPUs 1 and 2 respectively. WAN uses 1 GiB with GRO and 40 ms added per direction. Loss and repeat use 512 MiB with 10 ms added each way, 1% random loss and segmentation offloads disabled. As above, CPU is the sum for both peer processes. Triples are paired median changes in throughput / CPU / p99. A negative CPU or p99 change is favorable. Absolute columns are independent medians. Loss counts are sender declarations / later acknowledged packets per trial.
+
+| Path | Expiry | MiB/s | ms/MiB | Client user / sys | Server user / sys | p50 / p99 ms | Probes | RSS MiB C / S | Lost / late | Paired changes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| loss mixed | Full | 80.63 | 17.332 | 2.284 / 3.204 | 2.270 / 9.590 | 27.984 / 52.515 | 210–227 | 22.02 / 21.88 | 4827 / 973 | — |
+| loss mixed | Prefix | 83.16 | 16.737 | 2.217 / 3.058 | 2.243 / 9.361 | 27.404 / 54.136 | 203–224 | 21.98 / 21.99 | 4981 / 1133 | +2.50% / -5.90% / -1.81% |
+| repeat mixed | Full | 85.61 | 16.396 | 2.225 / 3.017 | 2.163 / 8.955 | 27.083 / 48.792 | 207–219 | 22.03 / 21.93 | 4977 / 1178 | — |
+| repeat mixed | Prefix | 84.12 | 16.519 | 2.128 / 2.979 | 2.083 / 9.261 | 27.791 / 48.280 | 204–220 | 21.86 / 21.96 | 5026 / 1263 | -1.26% / +0.75% / -3.73% |
+| wan mixed | Full | 84.32 | 5.846 | 1.812 / 1.252 | 1.687 / 1.157 | 82.075 / 92.141 | 143–148 | 22.02 / 22.02 | 84 / 84 | — |
+| wan mixed | Prefix | 84.62 | 5.956 | 1.825 / 1.257 | 1.680 / 1.102 | 81.824 / 116.840 | 143–148 | 21.98 / 21.82 | 155 / 144 | +0.56% / -0.83% / -0.11% |
+| direct bulk | Full | 506.46 | 3.794 | 1.294 / 0.422 | 1.116 / 0.772 | — | — | 22.19 / 21.98 | 0 / 0 | — |
+| direct bulk | Prefix | 535.53 | 3.514 | 1.245 / 0.438 | 1.023 / 0.732 | — | — | 22.20 / 22.08 | 0 / 0 | +12.55% / -11.83% |
+| direct mixed | Full | 578.81 | 3.318 | 1.191 / 0.411 | 0.927 / 0.687 | 1.123 / 4.588 | 302–578 | 22.05 / 21.96 | 0 / 0 | — |
+| direct mixed | Prefix | 539.30 | 3.432 | 1.253 / 0.438 | 1.045 / 0.682 | 1.030 / 4.726 | 330–456 | 22.08 / 21.83 | 0 / 0 | +4.22% / -3.43% / +8.61% |
+| control bulk | Full | 666.37 | 2.863 | 1.087 / 0.356 | 0.836 / 0.621 | — | — | 22.09 / 21.96 | 0 / 0 | — |
+| control bulk | Prefix | 524.10 | 3.536 | 1.135 / 0.542 | 0.839 / 0.956 | — | — | 22.10 / 22.02 | 0 / 0 | -8.32% / +7.94% |
+| control mixed | Full | 678.67 | 2.843 | 1.064 / 0.329 | 0.805 / 0.614 | 0.878 / 4.590 | 326–540 | 21.91 / 22.02 | 0 / 0 | — |
+| control mixed | Prefix | 657.07 | 2.940 | 1.061 / 0.360 | 0.876 / 0.631 | 0.885 / 2.924 | 278–498 | 22.08 / 21.93 | 0 / 0 | +0.24% / +0.21% / -38.14% |
+| pinned bulk | Full | 578.52 | 3.328 | 1.042 / 0.507 | 0.898 / 0.887 | — | — | 21.99 / 21.96 | 0 / 0 | — |
+| pinned bulk | Prefix | 656.72 | 2.903 | 1.016 / 0.375 | 0.887 / 0.643 | — | — | 21.96 / 21.85 | 0 / 0 | -0.77% / +0.43% |
+| pinned mixed | Full | 616.52 | 3.052 | 1.053 / 0.385 | 0.916 / 0.655 | 1.191 / 3.100 | 251–549 | 22.02 / 21.98 | 0 / 0 | — |
+| pinned mixed | Prefix | 660.15 | 2.873 | 1.030 / 0.366 | 0.863 / 0.642 | 0.971 / 2.550 | 349–579 | 21.84 / 21.89 | 0 / 0 | +1.59% / -1.27% / -4.21% |
+
+- The two loss runs had 14 matched pairs. Median paired changes were +1.77% throughput, −2.53% CPU (9 wins, IQR −5.96 to +1.06%) and −2.77% p99 (8 wins, IQR −9.86 to +6.48%). CPU changed sign in the repeat. The first run flagged late ACKs/MiB (+7.44%), the repeat did not. Across both runs, loss declarations changed −1.38%, late ACKs −1.61% and client/server RSS −0.36% / +0.31%. These longer transfers did not reproduce the earlier LinuxKit tail or RSS spikes. This doesn't rule them out on that platform.
+- The 80 ms run had no report flags. Independent p99 medians increased from 92.141 to 116.840 ms, while matched p99 moved −0.11% (IQR −1.17 to +17.85%). Those statistics answer different questions. The large upper tail limits what can be inferred from seven pairs.
+- Direct flagged mixed p99 (+8.61%). Control flagged bulk throughput (−8.32%), bulk CPU (+7.94%) and mixed p50 (+7.95%), while mixed p99 moved −38.14%. The 14 pinned pairs for each workload raised no flags. Pinned bulk CPU changed +0.43%, mixed CPU −1.27% and mixed p99 −4.21% (7 of 14 better, IQR −16.69 to +42.31%). Neither peer declared losses in any direct trial, so these controls cannot measure savings from skipping live records. All 154 timed trials had zero UDP receive-buffer errors.
+
+**Decision — restore the early exit at `7ed121c3` on the performance branch.** A drain now inspects at most one live record plus those it removes. This resolves the scaling failure at `c79ee6a1` and cuts measured loss-history checks by 93.94% on the diagnostic transfers below. The paired data do not establish a repeatable end-to-end speedup or guarantee p99 parity. The receiver window, ACK scheduling, loss thresholds and congestion control are unchanged.
+
+Linux verification on Boat passed the locked workspace suite (501 passed, six ignored), formatting and strict Clippy. The separate locked protocol library run with `PROPTEST_CASES=4096` passed 426 with two ignored, including the comparison against full retention after randomized insertions, late ACKs and expiration, plus the deterministic scaling test. All 19 Python report tests passed. No new macOS or Windows run. The VM was deleted after archiving results locally under ignored `target/boat-loss/`.
+
+### Boat reproduction
+
+Use a fresh default Ubuntu VM and the guest-local image requirements in [the benchmark guide](docs/congestion.md#compare-against-tcp-away-from-loopback). The Boat workspace copy was verified against Git tree `3e27c6268d8cfbfebb780c87b6e4885c9e48cd82`. Export the patch from the source repository before copying to the sandbox, as the workspace transfer excludes commit history. Start from that tree with the patch outside the checkout and `$image` set to the local Docker image.
+
+```sh
+export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 RUSTC_WRAPPER="$(command -v sccache || true)"
+cargo build --locked --release -p bench --bin transport
+cp target/release/transport ../base
+# Produced with git diff c66901cb f287fd11 -- quinn-proto/src/connection
+git apply ../expiry.patch
+cargo build --locked --release -p bench --bin transport
+cp target/release/transport ../prefix
+boat_pair() {
+  name=$1
+  shift
+  python3 -B bench/veth_matrix.py "$image" ../base --candidate ../prefix --arms v1 \
+    --rounds 7 --seed "$seed" "$@" > "$name.jsonl" || return
+  python3 -B bench/veth_report.py "$name.jsonl" --min-probes 100 --tolerance-percent 5
+}
+seed=19171
+boat_pair loss --delay 10 --loss 1 --tcp-max-mib 32 --mib 512 --mixed-only
+boat_pair direct --gro --mib 512 --mixed
+boat_pair wan --delay 40 --gro --tcp-max-mib 32 --mib 1024 --mixed-only
+seed=25819
+boat_pair repeat --delay 10 --loss 1 --tcp-max-mib 32 --mib 512 --mixed-only
+boat_pair control --gro --mib 512 --mixed
+# For the scheduling control only, use a disposable harness copy on Ubuntu.
+sed '/^def worker(command):/a\    import os\n    os.sched_setaffinity(0, {1 if command[1]=="server" else 2})' bench/veth_matrix.py >../pinned.py
+python3 -B ../pinned.py "$image" ../base --candidate ../prefix --arms v1 \
+  --rounds 14 --seed 32551 --gro --mib 512 --mixed > pinned.jsonl
+python3 -B bench/veth_report.py pinned.jsonl --rounds 14 --min-probes 100 --tolerance-percent 5
+```
+
+As documented in the guide, the report exits 1 on a metric flag. Check the flagged metrics before interpreting a run. A separate instrumented build counted the map size before each expiration check, counted actual predicate evaluations, and asserted after every drain that no expired record survived. With the same loss settings and three measured transfers (shuffle seed 569), full inspection would have visited 2,580,276 records across both peers. The prefix walk visited 156,349 (−93.94%, 16.50× fewer checks). The three server histories peaked at 61, 94 and 55 entries. The extra assertions and counters were excluded from timed builds.
