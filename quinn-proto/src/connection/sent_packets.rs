@@ -1,68 +1,142 @@
-use std::collections::BTreeMap;
-use std::ops::RangeBounds;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::{Bound, RangeBounds};
 
 use super::spaces::SentPacket;
 
-/// A sparse map from packet number to [`SentPacket`].
-///
-/// Storage must depend on the number of tracked packets, not the distance between
-/// packet numbers: an old unacknowledged packet can outlive many removed entries.
+/// A densely numbered suffix indexed by packet number and a sparse prefix.
+/// Large gaps never allocate slots. Limit interior holes as well, so range
+/// queries visit at most a fixed number of absent packets.
 #[derive(Default)]
 pub(super) struct SentPackets {
-    packets: BTreeMap<u64, SentPacket>,
-    /// Count of present entries with `size != 0`, for O(1) `has_in_flight`.
+    older: BTreeMap<u64, SentPacket>,
+    recent: VecDeque<Option<SentPacket>>,
+    base: u64,
+    holes: usize,
     in_flight: usize,
 }
 
+const MAX_HOLES: usize = 32;
+
 impl SentPackets {
-    /// Insert `value` at `pn`, which must exceed every previously inserted packet number.
+    /// Insert in strictly increasing packet-number order.
     pub(super) fn insert(&mut self, pn: u64, value: SentPacket) {
-        debug_assert!(
-            self.packets
-                .last_key_value()
-                .is_none_or(|(&last, _)| pn > last)
-        );
-        if value.size != 0 {
-            self.in_flight += 1;
+        if self.recent.is_empty() {
+            debug_assert!(self.older.last_key_value().is_none_or(|(&k, _)| k < pn));
+            self.base = pn;
+        } else {
+            let next = self.base + self.recent.len() as u64;
+            debug_assert!(pn >= next);
+            let gap = pn - next;
+            if gap > (MAX_HOLES - self.holes) as u64 {
+                self.spill(true);
+                self.base = pn;
+            } else if gap != 0 {
+                self.holes += gap as usize;
+                self.recent
+                    .resize_with(self.recent.len() + gap as usize, || None);
+            }
         }
-        self.packets.insert(pn, value);
+        self.in_flight += usize::from(value.size != 0);
+        self.recent.push_back(Some(value));
     }
 
-    /// Remove and return the entry for `pn`.
-    pub(super) fn remove(&mut self, pn: u64) -> Option<SentPacket> {
-        let value = self.packets.remove(&pn)?;
-        if value.size != 0 {
-            self.in_flight -= 1;
+    // A packet moves into the tree at most once, even with persistent loss.
+    #[cold]
+    fn spill(&mut self, all: bool) {
+        while !self.recent.is_empty()
+            && (all || self.holes > MAX_HOLES / 2 || matches!(self.recent.front(), Some(None)))
+        {
+            if let Some(packet) = self.recent.pop_front().unwrap() {
+                self.older.insert(self.base, packet);
+            } else {
+                self.holes -= 1;
+            }
+            self.base += 1;
         }
+        self.trim_capacity();
+    }
+
+    fn trim_capacity(&mut self) {
+        // Release unusually large flights with hysteresis on the way down.
+        if self.recent.capacity() > 512 && self.recent.len() < self.recent.capacity() / 8 {
+            self.recent.shrink_to((self.recent.len() * 2).max(128));
+        }
+    }
+
+    pub(super) fn remove(&mut self, pn: u64) -> Option<SentPacket> {
+        let value = if pn < self.base {
+            self.older.remove(&pn)?
+        } else if pn == self.base {
+            let first = self.recent.pop_front()?.unwrap();
+            self.base += 1;
+            while matches!(self.recent.front(), Some(None)) {
+                self.recent.pop_front();
+                self.base += 1;
+                self.holes -= 1;
+            }
+            self.trim_capacity();
+            first
+        } else {
+            let offset = usize::try_from(pn - self.base).ok()?;
+            let value = self.recent.get_mut(offset)?.take()?;
+            self.holes += 1;
+            if self.holes > MAX_HOLES {
+                self.spill(false);
+            }
+            value
+        };
+        self.in_flight -= usize::from(value.size != 0);
         Some(value)
     }
 
-    /// Return the entry for `pn`.
     pub(super) fn get(&self, pn: u64) -> Option<&SentPacket> {
-        self.packets.get(&pn)
+        if pn < self.base {
+            self.older.get(&pn)
+        } else {
+            self.recent
+                .get(usize::try_from(pn - self.base).ok()?)?
+                .as_ref()
+        }
     }
 
-    /// Whether any present entry has `size != 0`.
     pub(super) fn has_in_flight(&self) -> bool {
         self.in_flight != 0
     }
 
-    /// Iterate present entries in `range`, in increasing packet-number order.
     pub(super) fn range(
         &self,
         range: impl RangeBounds<u64>,
-    ) -> impl Iterator<Item = (u64, &SentPacket)> + '_ {
-        self.packets.range(range).map(|(&pn, packet)| (pn, packet))
+    ) -> impl DoubleEndedIterator<Item = (u64, &SentPacket)> + '_ {
+        let offset = |pn: u64| pn.saturating_sub(self.base).min(self.recent.len() as u64) as usize;
+        let start = match range.start_bound() {
+            Bound::Included(&n) => offset(n),
+            Bound::Excluded(&n) => offset(n.saturating_add(1)),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&n) => offset(n.saturating_add(1)),
+            Bound::Excluded(&n) => offset(n),
+            Bound::Unbounded => self.recent.len(),
+        };
+        let base = self.base + start as u64;
+        self.older.range(range).map(|(&pn, p)| (pn, p)).chain(
+            self.recent
+                .range(start..end)
+                .enumerate()
+                .filter_map(move |(i, slot)| Some((base + i as u64, slot.as_ref()?))),
+        )
     }
 
-    /// Mutably iterate present entries in increasing packet-number order.
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> + '_ {
-        self.packets.values_mut()
+        self.older
+            .values_mut()
+            .chain(self.recent.iter_mut().flatten())
     }
 
-    /// Consume the map, yielding present entries in increasing packet-number order.
     pub(super) fn into_values(self) -> impl Iterator<Item = SentPacket> {
-        self.packets.into_values()
+        self.older
+            .into_values()
+            .chain(self.recent.into_iter().flatten())
     }
 }
 
@@ -81,7 +155,7 @@ mod tests {
             packets.remove(pn);
         }
         assert_eq!(packets.range(..).count(), 1);
-        assert!(packets.packets.len() == 1);
+        assert!(packets.older.len() + packets.recent.len() <= 1 + MAX_HOLES);
         assert!(packets.has_in_flight());
         assert_eq!(packets.get(0).unwrap().size, 1200);
     }
@@ -247,8 +321,8 @@ mod tests {
             ops in proptest::collection::vec((0..10u8, 0..128u64, 0..5u16), 1..300)
         ) {
             let mut actual = SentPackets::default();
-            let mut expected = std::collections::BTreeMap::new();
-            let mut next = 0;
+            let mut expected = BTreeMap::new();
+            let mut next = 0u64;
             for (op, delta, size) in ops {
                 match op {
                     0..=5 => {
@@ -269,6 +343,7 @@ mod tests {
                         proptest::prop_assert_eq!(actual.remove(pn).map(|p| p.size), expected.remove(&pn));
                     }
                 }
+                proptest::prop_assert!(actual.older.len() + actual.recent.len() <= expected.len() + MAX_HOLES);
                 let start = next.saturating_sub(delta);
                 proptest::prop_assert_eq!(actual.get(start).map(|p| p.size), expected.get(&start).copied());
                 proptest::prop_assert_eq!(actual.has_in_flight(), expected.values().any(|&v| v != 0));
@@ -308,5 +383,26 @@ mod tests {
         }
         assert_eq!(sum, 65536 * 1200);
         println!("flight={n} record_bytes={}", size_of::<SentPacket>());
+    }
+
+    #[test]
+    fn a_single_hole_does_not_displace_the_whole_flight() {
+        let mut packets = SentPackets::default();
+        for pn in 0..4096 {
+            packets.insert(pn, packet(1200));
+        }
+        for pn in 1..2048 {
+            packets.remove(pn).unwrap();
+        }
+        assert_eq!(packets.older.len(), 1);
+        assert_eq!(packets.get(0).unwrap().size, 1200);
+        assert_eq!(packets.recent.len(), 2048);
+        assert_eq!(packets.range(0..=2048).count(), 2);
+        for pn in 2048..4096 {
+            packets.remove(pn).unwrap();
+        }
+        assert!(packets.recent.capacity() <= 512);
+        packets.insert(1 << 60, packet(100));
+        assert_eq!(packets.range(..).count(), 2);
     }
 }
