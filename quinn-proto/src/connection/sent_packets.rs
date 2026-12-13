@@ -239,4 +239,74 @@ mod tests {
     fn range_of<R: RangeBounds<u64>>(m: &SentPackets, r: R) -> Vec<(u64, u16)> {
         m.range(r).map(|(pn, v)| (pn, v.size)).collect()
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    proptest::proptest! {
+        #[test]
+        fn sparse_flights_match_ordered_map(
+            ops in proptest::collection::vec((0..10u8, 0..128u64, 0..5u16), 1..300)
+        ) {
+            let mut actual = SentPackets::default();
+            let mut expected = std::collections::BTreeMap::new();
+            let mut next = 0;
+            for (op, delta, size) in ops {
+                match op {
+                    0..=5 => {
+                        next += match op {
+                            0 => 1 << 38,
+                            1 => 2 + delta,
+                            _ => 1,
+                        };
+                        actual.insert(next, packet(size));
+                        expected.insert(next, size);
+                    }
+                    _ => {
+                        let pn = match op {
+                            6 => expected.first_key_value().map_or(0, |(&k, _)| k),
+                            7 => expected.last_key_value().map_or(0, |(&k, _)| k),
+                            _ => next.saturating_sub(delta),
+                        };
+                        proptest::prop_assert_eq!(actual.remove(pn).map(|p| p.size), expected.remove(&pn));
+                    }
+                }
+                let start = next.saturating_sub(delta);
+                proptest::prop_assert_eq!(actual.get(start).map(|p| p.size), expected.get(&start).copied());
+                proptest::prop_assert_eq!(actual.has_in_flight(), expected.values().any(|&v| v != 0));
+                proptest::prop_assert!(actual.range(start..=next).map(|(n,p)| (n,p.size))
+                    .eq(expected.range(start..=next).map(|(&n,&s)| (n,s))));
+                proptest::prop_assert!(actual.range(..).map(|(n,p)| (n,p.size))
+                    .eq(expected.iter().map(|(&n,&s)| (n,s))));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "fixed-work trace for cache and allocation profiling"]
+    fn flight_workload() {
+        use std::hint::black_box;
+        let n = std::env::var("FLIGHT")
+            .unwrap_or_else(|_| "512".into())
+            .parse::<u64>()
+            .unwrap();
+        assert!(n.is_power_of_two() && n <= 65536);
+        let mut map = SentPackets::default();
+        let mut sum = 0;
+        for start in (0..65536).step_by(n as usize) {
+            for pn in start..start + n {
+                map.insert(pn, packet(1200));
+            }
+            for offset in (0..n).step_by(16) {
+                let first = start + offset;
+                let last = (first + 16).min(start + n);
+                for (pn, _) in map.range(first..last) {
+                    black_box(pn);
+                }
+                for pn in first..last {
+                    sum += black_box(map.remove(pn).unwrap()).size as u64;
+                }
+            }
+        }
+        assert_eq!(sum, 65536 * 1200);
+        println!("flight={n} record_bytes={}", size_of::<SentPacket>());
+    }
 }
