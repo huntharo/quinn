@@ -907,4 +907,78 @@ mod tests {
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
     }
+
+    #[test]
+    fn gain_cycle_waits_for_drain_even_after_several_rtts() {
+        let t = Instant::now();
+        let mut b = Bbr::new(Default::default(), 1200);
+        b.min_rtt = Duration::from_millis(10);
+        b.enter_probe_bandwidth_mode(t);
+        b.current_cycle_offset = 0;
+        b.pacing_gain = K_PACING_GAIN[0];
+        let target = b.get_target_cwnd(1.0);
+        b.update_gain_cycle_phase(t + b.min_rtt * 2, 0);
+        assert_eq!(b.current_cycle_offset, 0);
+        b.loss_state.lost_bytes = 1200;
+        for i in 1..=10 {
+            b.update_gain_cycle_phase(t + b.min_rtt * (2 * i), target + 1200);
+            assert_eq!(b.current_cycle_offset, 1);
+            assert_eq!(b.pacing_gain, 0.75);
+        }
+        b.update_gain_cycle_phase(t + b.min_rtt * 21, target);
+        assert_eq!(b.current_cycle_offset, 2);
+        assert_eq!(b.pacing_gain, 1.0);
+    }
+
+    #[test]
+    fn limited_rounds_do_not_force_startup_exit() {
+        let mut b = Bbr::new(Default::default(), 1200);
+        b.max_bandwidth.seed(1, 2_000_000);
+        b.check_if_full_bw_reached(false);
+        for _ in 0..20 {
+            b.check_if_full_bw_reached(true);
+        }
+        assert_eq!(b.round_wo_bw_gain, 0);
+        for _ in 0..3 {
+            b.check_if_full_bw_reached(false);
+        }
+        let t = Instant::now();
+        b.maybe_exit_startup_or_drain(t, u64::MAX);
+        assert_eq!(b.mode, Mode::Drain);
+        assert!(b.pacing_gain < 1.0);
+        b.maybe_exit_startup_or_drain(t, 0);
+        assert_eq!(b.mode, Mode::ProbeBw);
+        assert_ne!(b.current_cycle_offset, 1);
+    }
+
+    #[test]
+    fn recovery_conserves_then_releases_acked_bytes() {
+        let mut b = Bbr::new(Default::default(), 1200);
+        b.mode = Mode::ProbeBw;
+        b.recovery_state = RecoveryState::Conservation;
+        b.calculate_recovery_window(1200, 1200, 8400);
+        assert_eq!(b.window(), 9600);
+        b.calculate_recovery_window(1200, 1200, 0);
+        assert_eq!(b.window(), 8400);
+        b.recovery_state = RecoveryState::Growth;
+        b.calculate_recovery_window(1200, 0, 0);
+        assert_eq!(b.window(), 9600);
+        b.calculate_recovery_window(1200, 24000, 0);
+        assert_eq!(b.window(), 4800);
+        b.on_mtu_update(1452);
+        assert!(b.window() >= 5808);
+    }
+
+    #[test]
+    fn ack_bursts_reset_after_silence() {
+        let mut a = AckAggregationState::default();
+        let t = Instant::now();
+        assert_eq!(a.update_ack_aggregation_bytes(1200, t, 0, 120_000), 0);
+        assert_eq!(a.update_ack_aggregation_bytes(2400, t, 0, 120_000), 3600);
+        assert_eq!(
+            a.update_ack_aggregation_bytes(1200, t + Duration::from_secs(1), 1, 120_000),
+            0
+        );
+        assert_eq!(a.aggregation_epoch_bytes, 1200);
+    }
 }

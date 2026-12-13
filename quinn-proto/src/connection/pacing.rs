@@ -444,4 +444,20 @@ mod controller_rate_tests {
             Some(later + Duration::from_millis(20))
         );
     }
+
+    #[test]
+    fn model_rate_obeys_path_cap_and_bounds_idle_burst() {
+        let t = Instant::now();
+        let mut p = Pacer::new(Duration::from_millis(80), 24000, 1200, Some(120000), t);
+        assert_eq!(p.delay_at_rate(9_000_000, 1200, 1200, t), None);
+        p.on_transmit(1200);
+        assert_eq!(
+            p.delay_at_rate(9_000_000, 1200, 1200, t),
+            Some(t + Duration::from_millis(10))
+        );
+        let idle = t + Duration::from_secs(90);
+        assert_eq!(p.delay_at_rate(9_000_000, 1200, 1200, idle), None);
+        p.on_transmit(1200);
+        assert!(p.delay_at_rate(9_000_000, 1200, 1200, idle).is_some());
+    }
 }
