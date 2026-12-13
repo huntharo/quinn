@@ -66,3 +66,28 @@ python3 bench/bbr_matrix.py wan-loss 8 target/cpu/base-linux target/cpu/candidat
 ```
 
 Use paths with a directory component such as `target/cpu/base-linux` when the binaries are outside PATH. All arms in block 1 share seed 569. Discard that warm-up and compare blocks 2 through 8 by binary and round. The runner verifies the seed reported by the kernel and logs the total qdisc drops. Both directions share one queue. Different ACK schedules and transfer lengths can change which packets are dropped, even for identical seeds.
+
+### Dedicated macOS UDP sockets
+
+A dedicated endpoint can connect its UDP socket to one fixed remote address. On supported macOS versions, [XNU can submit a packet list for connected datagram sockets](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c#L1896-L1965). A shared listener must remain unconnected. Connecting changes receive filtering and transmit routing for every handle to that socket. It prevents migration to a new peer address, including a changed port after NAT rebinding.
+
+For an application with a known, fixed peer, call `std::net::UdpSocket::connect` before passing the socket to `TokioRuntime::wrap_udp_socket_with`. Keep the peer unchanged. Enable the existing Apple fast path only after verifying the OS supports its private APIs. The fast-feature UDP state checks the peer captured at registration and rejects a different transmit destination. The check does not track external changes through duplicate handles. Keep an ordinary endpoint for any other peer.
+
+The benchmark can isolate the receiving client, sending server or both with one executable. The server experiment peeks at the first datagram on a fresh loopback port before registration. This is specific to the one-client test harness. Do not select a production peer by trusting an unauthenticated first packet.
+
+```sh
+cargo build --locked --release -p bench --bin transport --features fast-apple-datapath
+bin="${CARGO_TARGET_DIR:-target}/release/transport"
+set --
+for arm in base client server both
+do
+    set -- "$@" --variant "$arm" "$bin" 0 default --controller "$arm" v1
+    if [ "$arm" != base ]; then
+        set -- "$@" --connect-udp "$arm" "$arm"
+    fi
+done
+python3 -B bench/transport_matrix.py "$@" --mtu 1280 1452 8192 \
+    --mib 192 --loss-mib 24 --seed 3269 --rounds 7 --timeout 10 > mac-sides.jsonl
+```
+
+Group the results by variant, scenario, MTU and round. The `connect_udp` field records the selected side. All four arms use v1.
