@@ -1249,3 +1249,147 @@ done
 * [XNU sendmsg_x](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c#L1896-L1965) can report a successful prefix. A deterministic short-send test exercises suffix retries and backpressure. A blocked first send returns WouldBlock. After partial progress, a blocked suffix returns WriteZero so the caller will not replay the prefix. Quinn logs the send error and relies on normal loss recovery for any unsent packets. No rate of partial sends was measured.
 
 Validation of `c87005b0` used four CPU slots, locked dependencies, four build jobs and four test threads. macOS workspace tests passed 490 with seven ignored. LinuxKit passed 496 with six ignored. The Apple fast feature passed 20 UDP tests with one ignored. The protocol library passed 422 with two ignored under `PROPTEST_CASES=4096`. Strict all-target Clippy passed on macOS and Linux including separate fuzz checks, for the Apple UDP feature, and for Windows GNU excluding fuzz. Formatting passed.
+
+### Transfer checks and decision on sent history
+
+**Reverted both cache experiments.** The new test trace and the BBR and Apple correctness fixes remain. `854658e2` removes the packed record and `8fd722d4` removes the bounds shortcut. Sent records are back to 104 bytes on Linux arm64. An instruction or simulated cache advantage by itself was insufficient to justify the transport changes.
+
+* In the first 1,452 B LinuxKit run, packed bulk CPU rose 3.47% paired with just one CPU win in seven. Paired mixed p99 rose 46.78%. Each baseline mixed transfer returned only 68–108 probes. In the 1 GiB follow-up, the corresponding deltas were −0.47% CPU and −1.42% p99. This did not reproduce a large ordinary-MTU latency regression.
+* Jumbo mixed p99 with packing rose 26.46% paired in the short Linux run, 6.32% in the longer one and 26.89% on macOS. The bounds shortcut without packing also increased paired jumbo p99 on Linux by 19.52% and 11.10%. The longer Linux run found just four CPU wins in seven for packed 1,452 B bulk and three in seven at 1,280 B. The shared-socket macOS packed change was also inconclusive at 1,452 B, with paired bulk CPU up 0.58%.
+* The first macOS matrix was invalid. The script built to a custom Cargo target directory and copied a stale binary from the default path. The purported packed arm and the connected diagnostic had the same SHA-256. All 189 rows were excluded. A fresh comparison used four verified distinct executables. The final socket comparison uses a single executable with runtime flags.
+
+All loopback comparisons used an exclusive CPU reservation, current-thread Tokio, separate IPv4 server/client processes, ring AES-128-GCM, model v1, default ACK policy, one discarded warm-up block and seven shuffled measured blocks. The fixed QUIC payload limit is in bytes. The initial window follows the benchmark's MTU-dependent rule. Bulk and mixed are downloads with a 2 ms interactive probe period in mixed. Loss uses a separate relay which drops every hundredth downstream datagram and can itself overflow. The relay's CPU is excluded. Use the seeded netem run to assess controlled loss.
+
+Each cell is the median of seven values. CPU and client/server user/system splits are ms/MiB. Totals and splits have independent medians. Speed is MiB/s, RSS is peak MiB per client/server, lost counts server-declared packets and latency is milliseconds. Paired percentages are the median of within-block ratios against the first arm for each case. CPU wins count strict reductions. Paired percentages can differ in sign from a ratio of column medians.
+
+* `prewalk` (Linux) and `base` (macOS) use production code from `07aa3853`. The Linux baseline also contains test-only changes. `correct` uses `1ac82068`, including BBR fixes `a4e7b970` and `d99e8531` and Apple UDP fix `60025625`. `denseonly` adds `5e7a5a3e`. `packed` adds `c87005b0`. Comparisons against the original build include the correctness fixes. The isolated change from denseonly to packed is the record layout.
+* The macOS diagnostic `peer` used the original code and a cloned socket handle on each side. Each process connected the socket to the sole remote address immediately after the QUIC handshake. For 1,452 B bulk this changed combined CPU from 5.997 to 3.153, primarily in system CPU. The dedicated benchmark below tests connection before registration, with destination checks.
+* To repeat the revision comparisons, save each locked release binary under its arm name. Pass `--variant NAME ./NAME 0 default --controller NAME v1` for each arm to `python3 -B bench/transport_matrix.py` with `--rounds 7 --mtu 1280 1452 8192`. LinuxKit used four guest CPUs with `--udp-buffer-mib NAME 1` on each arm. macOS used `--features fast-apple-datapath` and default buffers. The exact additional runner flags are below.
+
+<details>
+<summary>LinuxKit screening</summary>
+
+`--mib 256 --loss-mib 32 --seed 1269`
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | prewalk | 1442.49 | 1.199 | 0.526 / 0.084 | 0.467 / 0.140 | — | — | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | denseonly | 1491.09 | 1.178 | 0.517 / 0.082 | 0.444 / 0.131 | +11.41% / -2.15% | 6/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | packed | 1532.17 | 1.220 | 0.529 / 0.094 | 0.461 / 0.135 | +6.43% / -1.19% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | loss | prewalk | 471.91 | 2.595 | 0.770 / 0.464 | 0.775 / 0.484 | — | — | 5203 | 12.13 / 12.13 | — | — | — |
+| 1280 | loss | denseonly | 509.79 | 2.633 | 0.794 / 0.521 | 0.861 / 0.409 | +4.82% / -1.99% | 4/7 | 4201 | 12.13 / 12.13 | — | — | — |
+| 1280 | loss | packed | 493.84 | 2.563 | 0.846 / 0.500 | 0.831 / 0.462 | +5.21% / -7.13% | 4/7 | 5001 | 12.13 / 12.13 | — | — | — |
+| 1280 | mixed | prewalk | 1445.72 | 1.182 | 0.503 / 0.108 | 0.453 / 0.147 | — | — | 0 | 12.13 / 12.13 | 0.782 / 2.267 | — | 85 / 1 |
+| 1280 | mixed | denseonly | 1326.66 | 1.224 | 0.534 / 0.104 | 0.477 / 0.133 | -8.24% / +0.23% | 3/7 | 0 | 12.13 / 12.13 | 0.738 / 1.928 | -14.96% | 96 / 0 |
+| 1280 | mixed | packed | 1295.56 | 1.207 | 0.507 / 0.099 | 0.485 / 0.116 | -12.78% / +2.13% | 2/7 | 0 | 12.13 / 12.13 | 0.943 / 2.777 | +38.81% | 88 / 4 |
+| 1452 | bulk | prewalk | 1558.37 | 1.107 | 0.475 / 0.090 | 0.426 / 0.123 | — | — | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | bulk | denseonly | 1424.77 | 1.118 | 0.483 / 0.093 | 0.428 / 0.115 | -2.37% / -1.26% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | bulk | packed | 1276.37 | 1.144 | 0.483 / 0.090 | 0.440 / 0.122 | -0.75% / +3.47% | 1/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | loss | prewalk | 543.41 | 2.365 | 0.786 / 0.453 | 0.769 / 0.399 | — | — | 4125 | 12.13 / 12.13 | — | — | — |
+| 1452 | loss | denseonly | 513.87 | 2.432 | 0.798 / 0.557 | 0.664 / 0.520 | -3.21% / +2.80% | 3/7 | 4381 | 12.13 / 12.13 | — | — | — |
+| 1452 | loss | packed | 574.66 | 2.506 | 0.733 / 0.574 | 0.749 / 0.393 | +7.03% / +4.62% | 2/7 | 3379 | 12.13 / 12.13 | — | — | — |
+| 1452 | mixed | prewalk | 1683.85 | 1.104 | 0.500 / 0.079 | 0.440 / 0.108 | — | — | 0 | 12.13 / 12.13 | 0.801 / 1.570 | — | 75 / 0 |
+| 1452 | mixed | denseonly | 1443.17 | 1.112 | 0.478 / 0.095 | 0.412 / 0.136 | -5.14% / -0.05% | 4/7 | 0 | 12.13 / 12.13 | 1.041 / 2.102 | +36.42% | 85 / 1 |
+| 1452 | mixed | packed | 1597.57 | 1.161 | 0.497 / 0.100 | 0.431 / 0.129 | -4.81% / +0.53% | 2/7 | 0 | 12.13 / 12.13 | 0.919 / 1.870 | +46.78% | 79 / 0 |
+| 8192 | bulk | prewalk | 1913.93 | 0.564 | 0.230 / 0.077 | 0.212 / 0.044 | — | — | 0 | 20.98 / 12.13 | — | — | — |
+| 8192 | bulk | denseonly | 1897.14 | 0.570 | 0.219 / 0.094 | 0.207 / 0.063 | -7.81% / +1.79% | 2/7 | 0 | 20.84 / 12.13 | — | — | — |
+| 8192 | bulk | packed | 1827.63 | 0.591 | 0.222 / 0.101 | 0.206 / 0.064 | -2.35% / +1.27% | 2/7 | 0 | 20.88 / 12.13 | — | — | — |
+| 8192 | loss | prewalk | 1290.55 | 1.215 | 0.403 / 0.227 | 0.419 / 0.174 | — | — | 894 | 19.10 / 12.13 | — | — | — |
+| 8192 | loss | denseonly | 1211.79 | 1.261 | 0.318 / 0.305 | 0.371 / 0.177 | -1.16% / -0.41% | 4/7 | 779 | 20.74 / 12.13 | — | — | — |
+| 8192 | loss | packed | 1139.86 | 1.255 | 0.317 / 0.356 | 0.378 / 0.245 | -10.28% / +5.24% | 3/7 | 802 | 20.70 / 12.13 | — | — | — |
+| 8192 | mixed | prewalk | 1873.58 | 0.589 | 0.222 / 0.085 | 0.215 / 0.051 | — | — | 0 | 20.99 / 12.13 | 1.088 / 2.184 | — | 65 / 1 |
+| 8192 | mixed | denseonly | 1919.19 | 0.572 | 0.222 / 0.081 | 0.218 / 0.063 | +2.43% / -1.14% | 5/7 | 0 | 20.75 / 12.13 | 1.346 / 2.138 | +19.52% | 64 / 2 |
+| 8192 | mixed | packed | 1822.14 | 0.594 | 0.233 / 0.089 | 0.211 / 0.066 | -0.84% / +0.81% | 3/7 | 0 | 21.07 / 12.13 | 1.337 / 2.089 | +26.46% | 68 / 1 |
+
+</details>
+
+<details>
+<summary>LinuxKit longer transfers</summary>
+
+`--mib 1024 --scenario mixed bulk --seed 2269`
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | prewalk | 1394.80 | 1.168 | 0.514 / 0.076 | 0.467 / 0.122 | — | — | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | correct | 1257.82 | 1.183 | 0.496 / 0.097 | 0.447 / 0.144 | +9.93% / -0.49% | 4/7 | 0 | 12.00 / 12.00 | — | — | — |
+| 1280 | bulk | denseonly | 1431.34 | 1.146 | 0.507 / 0.079 | 0.441 / 0.117 | +3.26% / -1.84% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | packed | 1423.50 | 1.155 | 0.503 / 0.077 | 0.463 / 0.117 | -1.34% / +1.07% | 3/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | mixed | prewalk | 1303.62 | 1.178 | 0.525 / 0.079 | 0.462 / 0.122 | — | — | 0 | 12.00 / 12.00 | 0.978 / 2.241 | — | 381 / 10 |
+| 1280 | mixed | correct | 1581.24 | 1.138 | 0.501 / 0.079 | 0.451 / 0.124 | +23.60% / -1.99% | 4/7 | 0 | 12.13 / 12.13 | 0.692 / 2.026 | -14.20% | 318 / 5 |
+| 1280 | mixed | denseonly | 1490.06 | 1.147 | 0.505 / 0.074 | 0.452 / 0.116 | +13.23% / -1.72% | 5/7 | 0 | 12.00 / 12.00 | 0.720 / 1.888 | -24.84% | 338 / 2 |
+| 1280 | mixed | packed | 1355.97 | 1.192 | 0.522 / 0.082 | 0.471 / 0.125 | -0.79% / +1.22% | 2/7 | 0 | 12.13 / 12.13 | 1.084 / 2.238 | -8.37% | 362 / 8 |
+| 1452 | bulk | prewalk | 1526.94 | 1.073 | 0.476 / 0.078 | 0.415 / 0.113 | — | — | 0 | 12.00 / 12.00 | — | — | — |
+| 1452 | bulk | correct | 1495.66 | 1.071 | 0.468 / 0.078 | 0.437 / 0.099 | -5.25% / +0.88% | 3/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | bulk | denseonly | 1451.03 | 1.084 | 0.465 / 0.084 | 0.426 / 0.115 | -8.18% / +2.30% | 2/7 | 0 | 12.00 / 12.00 | — | — | — |
+| 1452 | bulk | packed | 1479.80 | 1.077 | 0.477 / 0.081 | 0.418 / 0.106 | -1.16% / -0.47% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | mixed | prewalk | 1253.55 | 1.141 | 0.507 / 0.083 | 0.432 / 0.119 | — | — | 0 | 12.00 / 12.00 | 0.922 / 2.354 | — | 383 / 13 |
+| 1452 | mixed | correct | 1246.80 | 1.134 | 0.505 / 0.088 | 0.439 / 0.109 | -7.12% / +2.84% | 3/7 | 0 | 12.13 / 12.13 | 0.849 / 2.167 | +0.20% | 406 / 5 |
+| 1452 | mixed | denseonly | 1464.35 | 1.078 | 0.477 / 0.080 | 0.422 / 0.111 | -1.26% / -0.33% | 4/7 | 0 | 12.13 / 12.00 | 1.048 / 2.252 | +6.40% | 343 / 6 |
+| 1452 | mixed | packed | 1347.68 | 1.097 | 0.490 / 0.083 | 0.429 / 0.111 | +10.65% / -1.74% | 4/7 | 0 | 12.00 / 12.00 | 1.040 / 2.320 | -1.42% | 353 / 8 |
+| 8192 | bulk | prewalk | 1851.27 | 0.565 | 0.221 / 0.077 | 0.204 / 0.051 | — | — | 0 | 21.05 / 12.13 | — | — | — |
+| 8192 | bulk | correct | 1961.93 | 0.529 | 0.218 / 0.065 | 0.206 / 0.046 | +4.02% / -0.25% | 4/7 | 0 | 21.20 / 12.13 | — | — | — |
+| 8192 | bulk | denseonly | 1926.27 | 0.538 | 0.216 / 0.066 | 0.205 / 0.049 | +1.62% / -1.21% | 4/7 | 0 | 20.91 / 13.43 | — | — | — |
+| 8192 | bulk | packed | 1878.57 | 0.556 | 0.223 / 0.064 | 0.207 / 0.046 | +3.77% / -0.69% | 4/7 | 0 | 20.92 / 12.13 | — | — | — |
+| 8192 | mixed | prewalk | 1913.95 | 0.547 | 0.216 / 0.075 | 0.209 / 0.056 | — | — | 0 | 21.68 / 13.45 | 0.863 / 1.843 | — | 267 / 2 |
+| 8192 | mixed | correct | 1978.40 | 0.532 | 0.212 / 0.069 | 0.203 / 0.049 | +4.31% / -4.70% | 6/7 | 0 | 21.24 / 12.13 | 1.049 / 1.689 | -3.89% | 257 / 1 |
+| 8192 | mixed | denseonly | 2048.31 | 0.528 | 0.220 / 0.059 | 0.210 / 0.049 | +8.50% / -6.08% | 6/7 | 0 | 21.70 / 12.13 | 1.317 / 2.024 | +11.10% | 245 / 3 |
+| 8192 | mixed | packed | 1924.76 | 0.542 | 0.218 / 0.075 | 0.208 / 0.046 | +3.28% / -1.48% | 4/7 | 0 | 21.22 / 12.13 | 1.341 / 1.958 | +6.32% | 262 / 2 |
+
+</details>
+
+<details>
+<summary>macOS verified executables</summary>
+
+`--mib 192 --loss-mib 24 --seed 2269`
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | base | 285.20 | 6.858 | 0.686 / 2.683 | 0.480 / 3.008 | — | — | 0 | 10.31 / 9.89 | — | — | — |
+| 1280 | bulk | correct | 274.58 | 7.084 | 0.710 / 2.763 | 0.493 / 3.117 | -4.37% / +3.42% | 1/7 | 0 | 10.34 / 9.91 | — | — | — |
+| 1280 | bulk | packed | 287.52 | 6.826 | 0.687 / 2.663 | 0.467 / 3.009 | +1.72% / -1.33% | 4/7 | 0 | 10.30 / 9.89 | — | — | — |
+| 1280 | bulk | peer | 554.71 | 3.341 | 0.700 / 0.853 | 0.454 / 1.339 | +89.97% / -49.84% | 7/7 | 0 | 10.00 / 10.08 | — | — | — |
+| 1280 | loss | base | 110.26 | 15.297 | 1.583 / 6.700 | 1.329 / 5.584 | — | — | 203 | 8.97 / 9.62 | — | — | — |
+| 1280 | loss | correct | 89.71 | 17.272 | 1.800 / 7.444 | 1.420 / 6.519 | -16.05% / +12.66% | 2/7 | 203 | 9.09 / 9.69 | — | — | — |
+| 1280 | loss | packed | 106.90 | 15.316 | 1.583 / 6.737 | 1.310 / 5.793 | -1.78% / +1.96% | 3/7 | 203 | 9.03 / 9.64 | — | — | — |
+| 1280 | loss | peer | 137.83 | 8.873 | 1.968 / 2.825 | 1.355 / 2.725 | +27.94% / -42.25% | 7/7 | 203 | 8.86 / 9.61 | — | — | — |
+| 1280 | mixed | base | 288.49 | 6.788 | 0.689 / 2.646 | 0.483 / 2.970 | — | — | 0 | 10.25 / 9.97 | 1.366 / 2.940 | — | 286 / 57 |
+| 1280 | mixed | correct | 282.42 | 6.844 | 0.705 / 2.634 | 0.493 / 3.011 | -3.04% / +2.01% | 2/7 | 0 | 10.36 / 10.02 | 1.023 / 2.445 | +8.23% | 317 / 22 |
+| 1280 | mixed | packed | 272.39 | 7.137 | 0.707 / 2.769 | 0.490 / 3.155 | -7.49% / +4.95% | 2/7 | 0 | 10.52 / 10.00 | 1.141 / 2.675 | -11.48% | 326 / 30 |
+| 1280 | mixed | peer | 551.51 | 3.388 | 0.711 / 0.873 | 0.459 / 1.362 | +95.87% / -51.19% | 7/7 | 0 | 10.45 / 9.94 | 1.072 / 1.931 | -34.34% | 173 / 1 |
+| 1452 | bulk | base | 327.88 | 5.997 | 0.622 / 2.336 | 0.445 / 2.613 | — | — | 0 | 10.39 / 9.88 | — | — | — |
+| 1452 | bulk | correct | 318.05 | 6.111 | 0.645 / 2.367 | 0.450 / 2.669 | -1.00% / +0.47% | 3/7 | 0 | 10.41 / 9.88 | — | — | — |
+| 1452 | bulk | packed | 321.26 | 6.086 | 0.624 / 2.357 | 0.438 / 2.655 | -1.24% / +0.58% | 3/7 | 0 | 10.36 / 9.88 | — | — | — |
+| 1452 | bulk | peer | 592.49 | 3.153 | 0.667 / 0.805 | 0.429 / 1.252 | +84.96% / -48.82% | 7/7 | 0 | 10.34 / 9.86 | — | — | — |
+| 1452 | loss | base | 121.63 | 13.491 | 1.431 / 5.902 | 1.225 / 4.984 | — | — | 179 | 9.12 / 9.62 | — | — | — |
+| 1452 | loss | correct | 133.44 | 12.995 | 1.354 / 5.681 | 1.192 / 4.723 | +10.86% / -4.90% | 6/7 | 179 | 9.08 / 9.69 | — | — | — |
+| 1452 | loss | packed | 126.52 | 13.296 | 1.407 / 5.852 | 1.190 / 4.854 | +3.64% / -2.37% | 6/7 | 179 | 9.06 / 9.64 | — | — | — |
+| 1452 | loss | peer | 162.76 | 7.686 | 1.759 / 2.393 | 1.205 / 2.269 | +27.27% / -41.72% | 7/7 | 179 | 9.00 / 9.61 | — | — | — |
+| 1452 | mixed | base | 310.21 | 6.228 | 0.657 / 2.392 | 0.467 / 2.712 | — | — | 0 | 10.70 / 9.95 | 1.076 / 2.719 | — | 276 / 35 |
+| 1452 | mixed | correct | 328.54 | 5.974 | 0.622 / 2.310 | 0.444 / 2.599 | +2.83% / -2.13% | 4/7 | 0 | 10.44 / 9.97 | 1.252 / 2.586 | +4.10% | 258 / 39 |
+| 1452 | mixed | packed | 309.78 | 6.301 | 0.645 / 2.448 | 0.458 / 2.762 | -0.14% / +1.17% | 3/7 | 0 | 10.58 / 9.94 | 1.021 / 2.776 | -1.69% | 283 / 34 |
+| 1452 | mixed | peer | 639.94 | 2.955 | 0.621 / 0.754 | 0.419 / 1.167 | +94.68% / -49.99% | 7/7 | 0 | 10.28 / 9.94 | 0.948 / 1.895 | -33.73% | 148 / 1 |
+| 8192 | bulk | base | 1307.42 | 1.510 | 0.257 / 0.485 | 0.230 / 0.538 | — | — | 0 | 12.25 / 9.94 | — | — | — |
+| 8192 | bulk | correct | 1390.12 | 1.425 | 0.248 / 0.454 | 0.221 / 0.502 | -0.07% / -0.59% | 5/7 | 0 | 11.50 / 9.97 | — | — | — |
+| 8192 | bulk | packed | 1271.04 | 1.524 | 0.254 / 0.494 | 0.224 / 0.555 | +2.62% / -0.58% | 4/7 | 0 | 12.11 / 9.97 | — | — | — |
+| 8192 | bulk | peer | 2262.49 | 0.891 | 0.254 / 0.173 | 0.225 / 0.243 | +68.00% / -39.72% | 7/7 | 0 | 11.52 / 9.84 | — | — | — |
+| 8192 | loss | base | 681.42 | 3.064 | 0.476 / 1.144 | 0.465 / 0.984 | — | — | 31 | 10.64 / 9.75 | — | — | — |
+| 8192 | loss | correct | 673.75 | 3.162 | 0.477 / 1.165 | 0.488 / 1.023 | +2.09% / +2.48% | 3/7 | 31 | 10.22 / 9.75 | — | — | — |
+| 8192 | loss | packed | 629.54 | 3.330 | 0.511 / 1.218 | 0.489 / 1.083 | -2.76% / +4.56% | 2/7 | 31 | 10.75 / 9.78 | — | — | — |
+| 8192 | loss | peer | 792.43 | 2.287 | 0.572 / 0.610 | 0.484 / 0.577 | +10.25% / -26.06% | 7/7 | 31 | 10.11 / 9.72 | — | — | — |
+| 8192 | mixed | base | 1368.36 | 1.456 | 0.252 / 0.466 | 0.226 / 0.513 | — | — | 0 | 11.80 / 9.94 | 0.779 / 1.212 | — | 69 / 0 |
+| 8192 | mixed | correct | 1402.12 | 1.445 | 0.252 / 0.463 | 0.224 / 0.506 | -2.42% / +3.13% | 3/7 | 0 | 12.16 / 9.98 | 0.891 / 1.657 | -2.63% | 68 / 0 |
+| 8192 | mixed | packed | 1428.63 | 1.429 | 0.247 / 0.459 | 0.220 / 0.504 | +0.92% / -1.81% | 5/7 | 0 | 11.55 / 9.97 | 1.027 / 1.534 | +26.89% | 66 / 0 |
+| 8192 | mixed | peer | 2256.85 | 0.897 | 0.254 / 0.180 | 0.223 / 0.245 | +58.29% / -36.98% | 7/7 | 0 | 11.30 / 9.86 | 0.889 / 1.156 | -9.67% | 42 / 0 |
+
+</details>
+
+#### LinuxKit controlled loss
+
+The [seeded loss runner](docs/congestion.md#replaying-a-loss-distribution-across-revisions) ran 64 MiB per transfer on isolated loopback, MTU 1,500, 40 ms netem delay per direction and 1% random loss with offloads disabled. The four binaries used the same netem seed within each block. Of 32 trials, four with seed 569 were warm-ups. The 28 remaining trials with seeds 570–576 recorded 479–546 queue drops and zero receive overruns. The common seed controls the random sequence but does not select identical packets. No arm demonstrated a consistent lossy WAN gain. The retained correctness changes were 2.29% slower and used 2.03% more CPU paired in this sample, with median client peak RSS down 2.10 MiB. These changes address specific state and packet-handling errors.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1452 | 1% | prewalk | 25.61 | 6.176 | 1.468 / 1.563 | 1.603 / 1.559 | — | — | 490 | 22.42 / 12.73 | — | — | — |
+| 1452 | 1% | correct | 25.35 | 6.301 | 1.604 / 1.604 | 1.631 / 1.529 | -2.29% / +2.03% | 3/7 | 487 | 20.32 / 12.73 | — | — | — |
+| 1452 | 1% | denseonly | 25.47 | 6.240 | 1.606 / 1.621 | 1.559 / 1.523 | -0.48% / +1.71% | 2/7 | 485 | 19.67 / 12.73 | — | — | — |
+| 1452 | 1% | packed | 25.46 | 6.299 | 1.634 / 1.587 | 1.630 / 1.547 | -0.96% / +2.64% | 2/7 | 491 | 22.29 / 12.73 | — | — | — |
