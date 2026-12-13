@@ -193,3 +193,32 @@ fn application_pause_does_not_replace_rate_or_force_a_probe() {
         assert_eq!(b.phase(), Startup);
     }
 }
+
+#[test]
+fn probe_rtt_does_not_measure_the_queue_it_is_draining() {
+    let t = Instant::now();
+    let path = Duration::from_millis(30);
+    for v in ALL {
+        let mut b = sender(v, t);
+        flight(&mut b, t, path, 10);
+        let now = t + Duration::from_secs(11);
+        let old = b.on_packet_sent(now, 1200, 10, 0, false).unwrap();
+        let trigger = b.on_packet_sent(now, 1200, 11, 1200, false).unwrap();
+        b.on_delivery(trigger, now);
+        b.on_ack(now + path, now, 1200, false, &RttEstimator::new(path));
+        b.on_end_acks(now + path, 1200, false, None);
+        assert_eq!(b.phase(), ProbeRtt);
+
+        let delayed = Duration::from_millis(140);
+        b.on_delivery(old, now);
+        b.on_ack(now + delayed, now, 1200, false, &RttEstimator::new(delayed));
+        b.on_end_acks(now + delayed, 0, false, None);
+        assert_eq!(b.min_rtt.unwrap().0, path, "{v:?} accepted an old flight");
+
+        // An actual post-drain sample can legitimately raise the estimate.
+        let changed = Duration::from_millis(110);
+        flight(&mut b, now + delayed, changed, 4);
+        assert_eq!(b.min_rtt.unwrap().0, changed);
+        assert_ne!(b.phase(), ProbeRtt);
+    }
+}
