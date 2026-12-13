@@ -65,7 +65,10 @@ impl BandwidthEstimation {
         };
 
         let bandwidth = send_rate.min(ack_rate);
-        if !app_limited && self.max_filter.get() < bandwidth {
+        // A sliding maximum must see lower samples to expire the old peak.
+        // Same-time ACKs have no measurable interval. App-limited samples
+        // provide a lower bound and can only raise the estimate.
+        if bandwidth > 0 && (!app_limited || self.max_filter.get() < bandwidth) {
             self.max_filter.update_max(round, bandwidth);
         }
     }
@@ -82,14 +85,13 @@ impl BandwidthEstimation {
         self.max_filter.get()
     }
 
-    pub(crate) const fn bw_from_delta(bytes: u64, delta: Duration) -> Option<u64> {
+    pub(crate) fn bw_from_delta(bytes: u64, delta: Duration) -> Option<u64> {
         let window_duration_ns = delta.as_nanos();
         if window_duration_ns == 0 {
             return None;
         }
-        let b_ns = bytes * 1_000_000_000;
-        let bytes_per_second = b_ns / (window_duration_ns as u64);
-        Some(bytes_per_second)
+        let rate = u128::from(bytes) * 1_000_000_000 / window_duration_ns;
+        Some(rate.min(u128::from(u64::MAX)) as u64)
     }
 }
 

@@ -540,7 +540,7 @@ impl Controller for Bbr {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
+            pacing_rate: Some(self.pacing_rate.saturating_mul(8)),
             bandwidth_estimate: (bandwidth_estimate != 0)
                 .then(|| bandwidth_estimate.saturating_mul(8)),
         }
@@ -630,11 +630,10 @@ impl AckAggregationState {
     ) -> u64 {
         // Compute how many bytes are expected to be delivered, assuming max
         // bandwidth is correct.
-        let expected_bytes_acked = max_bandwidth
+        let expected_bytes_acked = (max_bandwidth as f64
             * now
                 .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
-                .as_micros() as u64
-            / 1_000_000;
+                .as_secs_f64()) as u64;
 
         // Reset the current aggregation epoch as soon as the ack arrival rate is
         // less than or equal to the max bandwidth.
