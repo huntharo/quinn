@@ -147,6 +147,21 @@ pub(super) struct Acked(tinyvec::TinyVec<[std::ops::Range<u64>; 2]>);
 
 impl Acked {
     pub(super) fn add(&mut self, sent: &SentPackets, range: std::ops::RangeInclusive<u64>) {
+        // With no gaps, the intersection is one run. Avoid touching every
+        // SentPacket here only to read it again during ACK processing.
+        let start = *range.start();
+        if sent.holes == 0 && (start >= sent.base || sent.older.is_empty()) {
+            let start = start.max(sent.base);
+            let end = range
+                .end()
+                .saturating_add(1)
+                .min(sent.base + sent.recent.len() as u64);
+            if start < end {
+                self.0.push(start..end);
+            }
+            return;
+        }
+
         for (pn, _) in sent.range(range).rev() {
             if let Some(last) = self.0.last_mut()
                 && last.start == pn + 1
