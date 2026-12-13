@@ -43,6 +43,9 @@ pub(super) struct Delivery {
 impl Delivery {
     pub(super) fn send(&mut self, now: Instant, prior: u64, app_limited: bool) -> NonZeroU64 {
         if prior == 0 {
+            // A new flight need not deliver the previous one: losses can
+            // leave the old app-limited watermark permanently ahead.
+            self.limited_until = 0;
             self.first_sent = Some(now);
             self.delivered_at = Some(now);
         }
