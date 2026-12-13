@@ -49,12 +49,19 @@ pub struct UdpSocketState {
     #[cfg(apple_fast)]
     apple_fast_path: AtomicBool,
 
+    // The connected sendmsg_x path can ignore per-message destinations.
+    #[cfg(apple_fast)]
+    pub(crate) apple_peer: Option<SocketAddr>,
+
     /// Cached `SO_SNDBUF`.
     #[cfg(apple)]
     send_buffer_size: AtomicUsize,
 }
 
 impl UdpSocketState {
+    /// On Apple platforms, connect dedicated UDP sockets before creating
+    /// this state and leave their peer unchanged for the state's lifetime.
+    /// A connected socket cannot support migration or multiple peers.
     pub fn new(sock: UdpSockRef<'_>) -> io::Result<Self> {
         let io = sock.0;
         let mut cmsg_platform_space = 0;
@@ -211,6 +218,12 @@ impl UdpSocketState {
             sendmsg_einval: AtomicBool::new(false),
             #[cfg(apple_fast)]
             apple_fast_path: AtomicBool::new(false),
+            #[cfg(apple_fast)]
+            apple_peer: match io.peer_addr() {
+                Ok(peer) => Some(peer.as_socket().ok_or(io::ErrorKind::InvalidInput)?),
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => None,
+                Err(e) => return Err(e),
+            },
             #[cfg(apple)]
             send_buffer_size: AtomicUsize::new(io.send_buffer_size().unwrap_or(usize::MAX)),
         })

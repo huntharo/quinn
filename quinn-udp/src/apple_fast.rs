@@ -18,7 +18,11 @@ pub(crate) fn send(
     io: SockRef<'_>,
     transmit: &Transmit<'_>,
 ) -> io::Result<()> {
-    if transmit.segment_size == Some(0) {
+    if state
+        .apple_peer
+        .is_some_and(|peer| peer != transmit.destination)
+        || transmit.segment_size == Some(0)
+    {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if state.is_apple_fast_path_enabled()
