@@ -12,7 +12,7 @@ from resume_matrix import trial
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("path", choices=("loop", "wan", "shaped", "step", "cubic-loss"))
+    parser.add_argument("path", choices=("loop", "wan", "wan-loss", "shaped", "step", "cubic-loss"))
     parser.add_argument("rounds", type=int)
     parser.add_argument("binaries", nargs="+", type=Path,
                         help="First binary is the baseline and provides Cubic")
@@ -21,7 +21,13 @@ def main():
     parser.add_argument("--controllers", nargs="+", choices=["cubic", "legacy", "v1", "v2", "v3"],
                         help="Compare senders with a common initial window, including Cubic in loss runs")
     parser.add_argument("--mib", type=int, help="Transfer size for equal-window comparisons")
+    parser.add_argument("--loss-seed", type=int,
+                        help="First shared netem seed for wan-loss. Increment once per shuffled block.")
     args = parser.parse_args()
+    if args.path == "wan-loss" and not args.controllers:
+        parser.error("wan-loss requires --controllers")
+    if args.loss_seed is not None and (args.path != "wan-loss" or args.loss_seed <= 0):
+        parser.error("--loss-seed requires wan-loss and a positive seed")
     if args.controllers and (args.saved or args.path == "cubic-loss"):
         parser.error("use --controllers with loop, wan, shaped or step and no saved state")
     if args.mib is not None and (not args.controllers or args.mib <= 0):
@@ -53,8 +59,9 @@ def main():
             if not all(saved):
                 raise RuntimeError("missing calibration sample")
         cases = ["loop"] if local else ["step"] if args.path == "step" else ["clean", "loss"]
-        if args.path == "cubic-loss":
+        if args.path in ("cubic-loss", "wan-loss"):
             cases = ["loss"]
+        if args.path == "cubic-loss":
             arms = arms[:1]
         for index in range(0 if local else 1, args.rounds + 1):
             for case in cases:
@@ -64,8 +71,9 @@ def main():
                     if case == "loss" and arm == "cubic" and args.path != "cubic-loss" and not args.controllers:
                         continue
                     size = args.mib or (128 if local else 64)
+                    seed = args.loss_seed + index - 1 if args.loss_seed is not None else None
                     result = trial(binary, directory, case, size, arm, saved, rate,
-                                   equal_window=bool(args.controllers))
+                                   equal_window=bool(args.controllers), loss_seed=seed)
                     result["equal_window"] = bool(args.controllers)
                     if any(result[role]["mtu"] != 1452 for role in ("client", "server")):
                         raise RuntimeError("unexpected path MTU")

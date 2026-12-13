@@ -55,3 +55,14 @@ Redirect each runner's stdout to a separate JSONL file. To print Markdown tables
 python3 bench/congestion_report.py mac.jsonl --rounds 7
 python3 bench/congestion_report.py linux.jsonl --rounds 3 --controllers legacy v1 v2 v3
 ```
+
+### Replaying a loss distribution across revisions
+
+On a disposable Linux loopback as above, use a kernel and `tc` supporting netem seeds and JSON statistics. LinuxKit 7.0.14 with iproute2 6.15.0 worked in the December 13 run. Use distinct filenames for each binary.
+
+```sh
+python3 bench/bbr_matrix.py wan-loss 8 target/cpu/base-linux target/cpu/candidate-linux \
+  --controllers v1 --mib 64 --loss-seed 569 > loss.jsonl
+```
+
+Use paths with a directory component such as `target/cpu/base-linux` when the binaries are outside PATH. All arms in block 1 share seed 569. Discard that warm-up and compare blocks 2 through 8 by binary and round. The runner verifies the seed reported by the kernel and logs the total qdisc drops. Both directions share one queue. Different ACK schedules and transfer lengths can change which packets are dropped, even for identical seeds.
