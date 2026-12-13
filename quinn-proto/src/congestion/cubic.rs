@@ -395,4 +395,25 @@ mod tests {
 
         assert_eq!(cubic.state.window, window + BASE_DATAGRAM_SIZE);
     }
+
+    #[test]
+    fn fast_convergence_starts_at_reduced_window() {
+        let now = Instant::now();
+        let mut c = Cubic::new(Arc::default(), now, 1200);
+        c.state.w_max = 100_000.0;
+        c.on_congestion_event(now, now, false, false, 1200);
+        assert_eq!(c.state.w_cubic(Duration::ZERO, 1200).round() as u64, c.window());
+    }
+
+    #[test]
+    fn ecn_supersedes_a_pending_spurious_loss() {
+        let now = Instant::now();
+        let mut c = Cubic::new(Arc::default(), now, 1200);
+        c.on_congestion_event(now, now, false, false, 1200);
+        let later = now + Duration::from_secs(1);
+        c.on_congestion_event(later, later, false, true, 0);
+        let reduced = c.window();
+        c.on_spurious_congestion_event();
+        assert_eq!(c.window(), reduced);
+    }
 }
