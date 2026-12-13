@@ -2,6 +2,7 @@ use std::{
     cmp,
     collections::{BTreeMap, VecDeque},
     mem,
+    num::NonZeroU64,
     ops::{Bound, Index, IndexMut, Range},
 };
 
@@ -290,7 +291,7 @@ impl IndexMut<SpaceId> for [PacketSpace; SpaceId::VALUES.len()] {
 #[derive(Debug, Clone)]
 pub(super) struct SentPacket {
     /// Congestion controller delivery history key, local to this path.
-    pub(super) delivery: Option<std::num::NonZeroU64>,
+    pub(super) delivery: Option<NonZeroU64>,
     /// [`PathData::generation`](super::PathData::generation) of the path on which this packet was sent
     pub(super) path_generation: u64,
     /// The time the packet was sent.
@@ -301,8 +302,9 @@ pub(super) struct SentPacket {
     pub(super) size: u16,
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
-    /// The largest packet number acknowledged by this packet
-    pub(super) largest_acked: Option<u64>,
+    /// Exclusive end of the highest ACK range. Zero represents no ACK,
+    /// so this field costs a single word even for packets with no ACKs.
+    pub(super) ack_end: Option<NonZeroU64>,
     /// Data which needs to be retransmitted in case the packet is lost.
     /// The data is boxed to minimize `SentPacket` size for the typical case of
     /// packets only containing ACKs and STREAM frames.
@@ -823,9 +825,14 @@ impl PendingAcks {
         }
     }
 
-    /// Remove ACKs of packets numbered at or below `max` from the set of pending ACKs
-    pub(super) fn subtract_below(&mut self, max: u64) {
-        self.ranges.remove(0..(max + 1));
+    pub(super) fn ack_end(&self) -> Option<NonZeroU64> {
+        // QUIC packet numbers fit in 62 bits.
+        self.ranges.max().and_then(|n| NonZeroU64::new(n + 1))
+    }
+
+    /// Remove pending ACKs strictly below the exclusive end of an ACK range.
+    pub(super) fn subtract_below(&mut self, end: NonZeroU64) {
+        self.ranges.remove(0..end.get());
     }
 
     /// Returns the set of currently pending ACK ranges
@@ -1133,9 +1140,26 @@ mod test {
     }
 
     #[test]
+    fn ack_end_includes_packet_zero_but_excludes_later_arrivals() {
+        let mut acks = PendingAcks::new();
+        let now = Instant::now();
+        assert_eq!(acks.ack_end(), None);
+        for n in [0, 1, (1u64 << 62) - 2] {
+            acks.insert_one(n, now);
+            let end = acks.ack_end().unwrap();
+            assert_eq!(end.get(), n + 1);
+            acks.insert_one(n + 1, now);
+            acks.subtract_below(end);
+            assert!(acks.ranges().iter().eq(std::iter::once(n + 1..n + 2)));
+            acks.subtract_below(acks.ack_end().unwrap());
+            assert_eq!(acks.ack_end(), None);
+        }
+    }
+
+    #[test]
     fn sent_packet_size() {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
-        assert!(size_of::<SentPacket>() <= 128);
+        assert!(size_of::<SentPacket>() <= 96);
     }
 }

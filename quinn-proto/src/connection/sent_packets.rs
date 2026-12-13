@@ -346,7 +346,7 @@ mod tests {
             time_sent: Instant::now(),
             size,
             ack_eliciting: false,
-            largest_acked: None,
+            ack_end: None,
             retransmits: Default::default(),
             stream_frames: Default::default(),
         }

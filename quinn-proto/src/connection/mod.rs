@@ -965,7 +965,7 @@ impl Connection {
             );
             pad_datagram |= sent.requires_padding;
 
-            if sent.largest_acked.is_some() {
+            if sent.ack_end.is_some() {
                 self.spaces[space_id].pending_acks.acks_sent();
                 self.timers.stop(Timer::MaxAckDelay);
                 self.next_bundled_ack_time = Some(now + self.next_bundled_ack_delay());
@@ -1578,7 +1578,7 @@ impl Connection {
         for packet in newly_acked.iter() {
             acked_packets += 1;
             if let Some(info) = self.spaces[space].take(packet) {
-                if let Some(acked) = info.largest_acked {
+                if let Some(acked) = info.ack_end {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
                     // our earlier ACKs were lost, but allows for simpler state tracking. See
@@ -3694,7 +3694,7 @@ impl Connection {
         // so we have next_bundled_ack_time to control when to send ACKs.
         let any_frames_sent = buf.len() > pre_payload_len;
         if any_frames_sent
-            && sent.largest_acked.is_none()
+            && sent.ack_end.is_none()
             && self.next_bundled_ack_time.is_some_and(|time| time <= now)
             && space.pending_acks.can_send_with_other_frames()
         {
@@ -3757,7 +3757,7 @@ impl Connection {
             buf.truncate(no_acks_len);
             return;
         }
-        sent.largest_acked = space.pending_acks.ranges().max();
+        sent.ack_end = space.pending_acks.ack_end();
         stats.frame_tx.acks += 1;
     }
 
@@ -4409,7 +4409,7 @@ const KEY_UPDATE_MARGIN: u64 = 10_000;
 #[derive(Default)]
 struct SentFrames {
     retransmits: ThinRetransmits,
-    largest_acked: Option<u64>,
+    ack_end: Option<std::num::NonZeroU64>,
     stream_frames: StreamMetaVec,
     /// Whether the packet contains non-retransmittable frames (like datagrams)
     non_retransmits: bool,
@@ -4419,7 +4419,7 @@ struct SentFrames {
 impl SentFrames {
     /// Returns whether the packet contains only ACKs
     fn is_ack_only(&self, streams: &StreamsState) -> bool {
-        self.largest_acked.is_some()
+        self.ack_end.is_some()
             && !self.non_retransmits
             && self.stream_frames.is_empty()
             && self.retransmits.is_empty(streams)
