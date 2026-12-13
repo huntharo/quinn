@@ -52,7 +52,7 @@ def docker(*cmd):
 
 
 @contextlib.contextmanager
-def bridge(image, binary, delay, loss, gro, link_mtu, tcp_max_mib):
+def bridge(image, binaries, delay, loss, gro, link_mtu, tcp_max_mib):
     # Delay in transit. Sender-side netem distorts TCP Small Queues (tc-netem(8)).
     name = "quinn-" + uuid.uuid4().hex[:12]
     with tempfile.TemporaryDirectory(dir="target") as tmp, contextlib.ExitStack() as cleanup:
@@ -89,8 +89,11 @@ def bridge(image, binary, delay, loss, gro, link_mtu, tcp_max_mib):
                 "--cpus",
                 "2",
                 *extra,
-                "-v",
-                f"{binary}:/transport:ro",
+                *[
+                    arg
+                    for label, binary in binaries.items()
+                    for arg in ("-v", f"{binary}:/{label}:ro")
+                ],
                 "-v",
                 f"{Path(__file__).resolve()}:/matrix.py:ro",
                 "-v",
@@ -219,7 +222,7 @@ def result(proc):
     return values
 
 
-def trial(nodes, args, variant, mixed, mtu, window):
+def trial(nodes, args, variant, mixed, mtu, window, build):
     tcp = variant == "tcp"
     options = ["--cert", "/trial/cert.der", "--mib", str(args.mib)]
     if tcp:
@@ -249,7 +252,7 @@ def trial(nodes, args, variant, mixed, mtu, window):
             "-Bu",
             "/matrix.py",
             "_peer",
-            "/transport",
+            f"/{build}",
             role,
             addr,
             *options,
@@ -305,6 +308,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Local Linux image with Python 3.10+, iproute2 and ethtool")
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--candidate", type=Path, help="Interleave a second QUIC executable with the baseline"
+    )
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--mib", type=int, default=256)
     parser.add_argument("--seed", type=int, default=569)
@@ -354,8 +360,10 @@ def main():
         parser.error("invalid transfer size, trial count, delay or loss")
     if args.tcp_max_mib is not None and not 1 <= args.tcp_max_mib <= 1024:
         parser.error("invalid autotuning ceiling")
-    binary = args.binary.resolve(strict=True)
-    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    binaries = {"baseline": args.binary.resolve(strict=True)}
+    if args.candidate:
+        binaries["candidate"] = args.candidate.resolve(strict=True)
+    digests = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in binaries.items()}
     rng = random.Random(args.seed)
     cases = [("tcp", False, None, None)] if "tcp" in args.arms else []
     quic = [
@@ -368,19 +376,37 @@ def main():
     cases.extend((arm, False, mtu, win) for arm, mtu, win in quic)
     if args.mixed:
         cases.extend((arm, True, mtu, win) for arm, mtu, win in quic)
+    cases = [
+        (*case, build)
+        for case in cases
+        for build in binaries
+        if case[0] != "tcp" or build == "baseline"
+    ]
+    if len(set(cases)) != len(cases):
+        parser.error("duplicate trial configurations")
     with bridge(
-        args.image, binary, args.delay, args.loss, args.gro, args.link_mtu, args.tcp_max_mib
+        args.image, binaries, args.delay, args.loss, args.gro, args.link_mtu, args.tcp_max_mib
     ) as nodes:
         for n in range(args.rounds + 1):
             rng.shuffle(cases)
-            for arm, mixed, mtu, win in cases:
+            for order, (arm, mixed, mtu, win, build) in enumerate(cases):
                 try:
-                    row = trial(nodes, args, arm, mixed, mtu, win)
+                    row = trial(nodes, args, arm, mixed, mtu, win, build)
                 except Exception as exc:
-                    raise RuntimeError(f"round={n} {arm=} {mixed=} {mtu=} {win=}") from exc
+                    raise RuntimeError(f"round={n} {build=} {arm=} {mixed=} {mtu=} {win=}") from exc
                 if n:
                     print(
-                        json.dumps(dict(row, round=n, seed=args.seed, binary_sha256=digest)),
+                        json.dumps(
+                            dict(
+                                row,
+                                round=n,
+                                seed=args.seed,
+                                binary_sha256=digests[build],
+                                build=build,
+                                order=order,
+                                block_size=len(cases),
+                            )
+                        ),
                         flush=True,
                     )
 
