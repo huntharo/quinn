@@ -140,6 +140,34 @@ impl SentPackets {
     }
 }
 
+/// Intersect descending ACK ranges with the retained send history. Appending
+/// runs avoids shifting every previous range for each new gap.
+#[derive(Default)]
+pub(super) struct Acked(tinyvec::TinyVec<[std::ops::Range<u64>; 2]>);
+
+impl Acked {
+    pub(super) fn add(&mut self, sent: &SentPackets, range: std::ops::RangeInclusive<u64>) {
+        for (pn, _) in sent.range(range).rev() {
+            if let Some(last) = self.0.last_mut()
+                && last.start == pn + 1
+            {
+                last.start = pn;
+            } else {
+                debug_assert!(self.0.last().is_none_or(|last| pn < last.start));
+                self.0.push(pn..pn + 1);
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().rev().cloned().flatten()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +432,39 @@ mod tests {
         assert!(packets.recent.capacity() <= 512);
         packets.insert(1 << 60, packet(100));
         assert_eq!(packets.range(..).count(), 2);
+    }
+
+    #[test]
+    fn ack_intersections_are_ordered_and_exclude_missing_packets() {
+        // All possible sets of retained and acknowledged numbers over 6 slots.
+        for present in 0..64 {
+            let mut map = SentPackets::default();
+            for pn in 0..6 {
+                if present & (1 << pn) != 0 {
+                    map.insert(pn, packet(1));
+                }
+            }
+            map.insert(1 << 50, packet(1));
+            for acknowledged in 0..64 {
+                let mut acked = Acked::default();
+                acked.add(&map, 6..=(1 << 60));
+                let mut end = 6;
+                while end != 0 {
+                    let last = end - 1;
+                    end -= 1;
+                    if acknowledged & (1 << last) == 0 {
+                        continue;
+                    }
+                    while end > 0 && acknowledged & (1 << (end - 1)) != 0 {
+                        end -= 1;
+                    }
+                    acked.add(&map, end..=last);
+                }
+                let expected = (0..6)
+                    .filter(|pn| present & acknowledged & (1 << pn) != 0)
+                    .chain([1 << 50]);
+                assert!(acked.iter().eq(expected));
+            }
+        }
     }
 }

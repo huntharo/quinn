@@ -28,7 +28,6 @@ use crate::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet,
         PacketNumber, PartialDecode, SpaceId,
     },
-    range_set::ArrayRangeSet,
     shared::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
         EndpointEvent, EndpointEventInner,
@@ -1561,12 +1560,10 @@ impl Connection {
         }
 
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
-        let mut newly_acked = ArrayRangeSet::new();
+        let mut newly_acked = sent_packets::Acked::default();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            for (pn, _) in self.spaces[space].sent_packets.range(range) {
-                newly_acked.insert_one(pn);
-            }
+            newly_acked.add(&self.spaces[space].sent_packets, range);
         }
 
         if newly_acked.is_empty() {
@@ -1577,7 +1574,8 @@ impl Connection {
         // ECN counters count packets, even when a single range covers many.
         let mut acked_packets = 0;
         let mut delivered = 0u64;
-        for packet in newly_acked.elts() {
+        // Keep delivery callbacks in ascending order.
+        for packet in newly_acked.iter() {
             acked_packets += 1;
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
