@@ -40,6 +40,7 @@ pub(super) struct State {
     /// The time when QUIC first detects a loss, causing it to enter recovery. When a packet sent
     /// after this time is acknowledged, QUIC exits recovery.
     recovery_start_time: Option<Instant>,
+    paused: Duration,
 }
 
 /// CUBIC Functions.
@@ -66,7 +67,8 @@ impl State {
     fn w_est(&self, t: Duration, rtt: Duration, max_datagram_size: u64) -> f64 {
         let w_max = self.w_max / max_datagram_size as f64;
         (w_max * BETA_CUBIC
-            + 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC) * t.as_secs_f64() / rtt.as_secs_f64())
+            + 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC) * t.as_secs_f64()
+                / rtt.max(Duration::from_micros(1)).as_secs_f64())
             * max_datagram_size as f64
     }
 }
@@ -79,6 +81,7 @@ pub struct Cubic {
     state: State,
     /// Copy of the controller state to restore when a spurious congestion event is detected.
     pre_congestion_state: Option<State>,
+    last_ack: Option<Instant>,
 }
 
 impl Cubic {
@@ -92,6 +95,7 @@ impl Cubic {
             },
             current_mtu: current_mtu as u64,
             pre_congestion_state: None,
+            last_ack: None,
             config,
         }
     }
@@ -102,6 +106,29 @@ impl Cubic {
 }
 
 impl Controller for Cubic {
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        _: u64,
+        _: u64,
+        prior: u64,
+        _: bool,
+    ) -> Option<std::num::NonZeroU64> {
+        // Pause the growth curve while the pipe is empty. Moving the loss
+        // timestamp instead would change which ACKs count towards recovery.
+        if prior == 0
+            && let Some(last) = self.last_ack.take()
+        {
+            for state in std::iter::once(&mut self.state).chain(self.pre_congestion_state.as_mut())
+            {
+                if let Some(epoch) = state.recovery_start_time {
+                    state.paused += now.saturating_duration_since(last.max(epoch));
+                }
+            }
+        }
+        None
+    }
+
     fn on_ack(
         &mut self,
         now: Instant,
@@ -110,6 +137,7 @@ impl Controller for Cubic {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        self.last_ack = Some(now);
         if app_limited
             || self
                 .state
@@ -140,7 +168,9 @@ impl Controller for Cubic {
                 }
             }
 
-            let t = now - ca_start_time;
+            let t = now
+                .saturating_duration_since(ca_start_time)
+                .saturating_sub(self.state.paused);
 
             // w_cubic(t + rtt)
             let w_cubic = self.state.w_cubic(t + rtt.get(), self.current_mtu);
@@ -204,6 +234,7 @@ impl Controller for Cubic {
         self.pre_congestion_state = (!is_ecn).then(|| self.state.clone());
 
         self.state.recovery_start_time = Some(now);
+        self.state.paused = Duration::ZERO;
         let window = self.state.window as f64;
 
         // Fast convergence lowers W_max first; the 0.7 loss reduction still
@@ -402,7 +433,10 @@ mod tests {
         let mut c = Cubic::new(Arc::default(), now, 1200);
         c.state.w_max = 100_000.0;
         c.on_congestion_event(now, now, false, false, 1200);
-        assert_eq!(c.state.w_cubic(Duration::ZERO, 1200).round() as u64, c.window());
+        assert_eq!(
+            c.state.w_cubic(Duration::ZERO, 1200).round() as u64,
+            c.window()
+        );
     }
 
     #[test]
@@ -415,5 +449,26 @@ mod tests {
         let reduced = c.window();
         c.on_spurious_congestion_event();
         assert_eq!(c.window(), reduced);
+    }
+
+    #[test]
+    fn idle_time_earns_no_growth_credit() {
+        let t = Instant::now();
+        let mut c = Cubic::new(Default::default(), t, 1200);
+        let rtt = Duration::from_millis(20);
+        c.on_congestion_event(t, t, false, false, 1200);
+        c.on_ack(t + rtt, t, 1200, false, &RttEstimator::new(rtt));
+        let mut other = c.clone();
+        for (cc, gap) in [
+            (&mut c, Duration::ZERO),
+            (&mut other, Duration::from_secs(3600)),
+        ] {
+            let sent = t + rtt + gap;
+            cc.on_packet_sent(sent, 1200, 1, 0, false);
+            cc.on_ack(sent + rtt, sent, 1200, false, &RttEstimator::new(rtt));
+            assert_eq!(cc.state.recovery_start_time, Some(t));
+        }
+        assert_eq!(c.window(), other.window());
+        assert_eq!(c.state.cwnd_inc, other.state.cwnd_inc);
     }
 }
