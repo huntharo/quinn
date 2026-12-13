@@ -194,17 +194,13 @@ impl Bbr {
         }
 
         if should_advance_gain_cycling {
-            self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
-            self.last_cycle_start = Some(now);
-            // Stay in low gain mode until the target BDP is hit.  Low gain mode
-            // will be exited immediately when the target BDP is achieved.
-            if DRAIN_TO_TARGET
-                && self.pacing_gain < 1.0
-                && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
-                && in_flight > self.get_target_cwnd(1.0)
-            {
+            // Keep the index and gain together. Advancing just the index
+            // can wrap back to a high gain before the queue has drained.
+            if DRAIN_TO_TARGET && self.pacing_gain < 1.0 && in_flight > self.get_target_cwnd(1.0) {
                 return;
             }
+            self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
+            self.last_cycle_start = Some(now);
             self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
         }
     }
@@ -522,6 +518,9 @@ impl Controller for Bbr {
         self.current_mtu = new_mtu as u64;
         self.min_cwnd = calculate_min_window(self.current_mtu);
         self.init_cwnd = self.config.initial_window.max(self.min_cwnd);
+        if self.recovery_window != 0 {
+            self.recovery_window = self.recovery_window.max(self.min_cwnd);
+        }
         self.cwnd = self.cwnd.max(self.min_cwnd);
     }
 
