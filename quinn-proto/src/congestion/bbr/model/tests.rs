@@ -95,32 +95,44 @@ fn capacity_drop_ages_out_across_probe_cycles() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 proptest::proptest! {
     #[test]
-    fn feedback_sequences(events in proptest::collection::vec((1..500u64, 1200..9000u16, 0..10u8, 1..12u64), 1..90)) {
+    fn feedback_sequences(events in proptest::collection::vec(
+        (1..500u64, 1200..9000u16, 0..10u8, 1..12u64), 1..90
+    )) {
         for v in ALL {
             let mut t = Instant::now();
-            let mut b = sender(v,t);
+            let mut b = sender(v, t);
             for &(ms, mtu, action, count) in &events {
                 let rtt = Duration::from_millis(ms);
                 b.on_mtu_update(mtu);
                 let bytes = u64::from(mtu);
-                let mut ids: Vec<_> = (0..count).map(|i| b.on_packet_sent(t,bytes,i,i*bytes,action==1).unwrap()).collect();
-                if action<4 {
-                    ids.pop();
-                    b.on_congestion_event(t+rtt,t,action==0,action==2,bytes);
+                let limited = action == 1;
+                let mut ids: Vec<_> = (0..count)
+                    .map(|i| b.on_packet_sent(t, bytes, i, i * bytes, limited).unwrap())
+                    .collect();
+                match action {
+                    0 | 3 => {
+                        ids.pop();
+                        b.on_congestion_event(t + rtt, t, action == 0, false, bytes);
+                    }
+                    2 => b.on_congestion_event(t + rtt, t, false, true, 0),
+                    _ => {}
                 }
-                if action%2==0 {ids.reverse();}
+                if action % 2 == 0 {
+                    ids.reverse();
+                }
                 for id in ids {
-                    b.on_delivery(id,t);
-                    b.on_ack(t+rtt,t,bytes,action==1,&RttEstimator::new(rtt));
+                    b.on_delivery(id, t);
+                    b.on_ack(t + rtt, t, bytes, limited, &RttEstimator::new(rtt));
                 }
-                t+=rtt;
-                b.on_end_acks(t,0,false,None);
-                proptest::prop_assert!(b.window()>=4*bytes);
-                proptest::prop_assert!(b.window()<=b.cwnd);
-                proptest::prop_assert!(b.phase()!=ProbeRtt || b.window()<=b.probe_window());
-                proptest::prop_assert!(b.bandwidth()==0 || b.rate>0);
+                t += rtt;
+                b.on_end_acks(t, 0, limited, None);
+                proptest::prop_assert!(b.window() >= 4 * bytes);
+                proptest::prop_assert!(b.window() <= b.cwnd);
+                proptest::prop_assert!(b.phase() != ProbeRtt || b.window() <= b.probe_window());
+                proptest::prop_assert!(b.bandwidth() == 0 || b.rate > 0);
             }
         }
     }
