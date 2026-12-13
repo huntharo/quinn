@@ -99,3 +99,36 @@ python3 -B bench/congestion_report.py mac-sides.jsonl --rounds 7 --variants base
 ```
 
 Change columns show median percentage changes within matched rounds. A negative CPU or p99 change is an improvement. CPU wins count rounds with strictly lower combined CPU. The runner records the SHA-256 of each executable before warm-up. Keep the binaries unchanged during the run and compare the recorded hashes with your saved builds. Identical hashes are expected when only flags differ.
+
+## Compare against TCP away from loopback
+
+Build `cargo build --locked --release -p bench --bin transport` for the guest's Linux architecture. Run from the repository root with a local Linux image containing Python 3.10 or later, `ip`, `tc`, `ethtool`, and a compatible runtime for the executable. Docker must support internal bridges, veth, and container `NET_ADMIN` for offload or router tests. Use a trusted image. Only the temporary server namespace can write the shared certificate directory.
+
+```sh
+python3 -B bench/veth_matrix.py "$image" "$bin" --mixed > direct.jsonl
+python3 -B bench/veth_matrix.py "$image" "$bin" --gro --delay 10 --tcp-max-mib 32 \
+  --mib 64 --mixed > routed.jsonl
+python3 -B bench/veth_matrix.py "$image" "$bin" --gro --link-mtu 9000 --mtu 1452 8192 \
+  --arms tcp v1 --stream-window-kib 0 8192 --mixed > jumbo.jsonl
+```
+
+The runner uses one warmup and seven randomized blocks. Each block contains one TCP/TLS bulk reference when `tcp` is selected. Group QUIC rows by controller, scenario, payload size and stream window. Pair by round within each file. For a transfer of `bytes / 1048576` MiB, divide that size by `wall_ns / 1e9` for throughput. Sum both peers' user and system seconds, multiply by 1,000 and divide by the transfer size for CPU ms/MiB. Check mixed p99, missed echo slots, peak RSS, QUIC loss declarations and TCP retransmissions separately.
+
+`--delay` adds one-way delay in milliseconds on a separate router. `--loss` adds random loss in percent per direction and disables sender segmentation and veth GRO for per-packet drops. The seed controls trial order only. A virtual link still shares a kernel and has no physical line rate. Repeat on the deployment path before changing production policy.
+
+### Controlled jumbo networks
+
+On the short 9,000 B virtual link, increasing QUIC payload size while retaining Quinn's default 1,250,000-byte stream receive window avoided the latency and memory cost of forcing 8 MiB of credit. See [the measurements](../PERF_LEDGER.md#linux-virtual-ethernet-comparison). For a controlled network where both peers expect jumbo packets, configure **both** the receiver's endpoint limit and the sender's discovery ceiling. For example, on each peer before constructing the endpoint and attaching the transport configuration, use the following settings.
+
+```rust
+use quinn::{EndpointConfig, MtuDiscoveryConfig, TransportConfig};
+
+let mut endpoint = EndpointConfig::default();
+endpoint.max_udp_payload_size(8192).expect("valid UDP payload size");
+let mut discovery = MtuDiscoveryConfig::default();
+discovery.upper_bound(8192).probe_upper_bound_first(true);
+let mut transport = TransportConfig::default();
+transport.mtu_discovery_config(Some(discovery));
+```
+
+The benchmark fixes the MTU to isolate packet cost. This deployment example keeps the initial and minimum MTUs at their defaults, so using jumbo packets depends on successful discovery. Check the resulting path MTU. Larger endpoint limits allocate more receive space. On longer paths size stream credit for the bandwidth-delay product and account for the sender's own window. A short-link credit setting can throttle a WAN transfer.

@@ -1499,3 +1499,112 @@ Connecting both ends with default buffers again cut paired bulk CPU at 1,452 B, 
 After the cache reverts and connected-socket guard, locked workspace tests passed 489 on macOS (seven ignored) and 495 on LinuxKit (six ignored). The packed-layout-only test was removed with the optimization. Apple fast UDP passed 21 with one ignored. The protocol library passed 421 with two ignored under `PROPTEST_CASES=4096`. Formatting and strict all-target Clippy passed on both hosts, including separate fuzz checks, plus macOS Apple-feature bench and UDP, and Windows GNU excluding fuzz. There was no new Windows runtime test.
 
 Five Python report tests passed. The variant report validated all six loopback matrices, including the one-sided socket configurations. A separate functional smoke test verified the recorded digest against the binary. Digest recording was added after the performance runs. The comparison above used separate hash checks and the same executable for all socket arms. For new runs the matrix runner hashes binaries once before warm-up.
+
+## 2026-12-13 — Separate the TCP comparison from loopback, protect coalesced receives
+
+### Windows UDP boundaries
+
+- The local `quiche` repository is Google's C++ QUICHE at `0687d645`. Its [standalone Windows socket implementation](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/core/quic_udp_socket_win.inc#L114-L206) loops over single-message receives and returns the byte count. It does not request UDP receive coalescing or parse a coalescing stride. There is no comparable URO repair to port there. Embedders can supply their own sockets.
+- [Quinn #2041](https://github.com/quinn-rs/quinn/issues/2041) reports sizes such as 2,540 and 3,810 B. These are exact multiples of 1,270 B. [Winsock](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options) permits a short final UDP datagram when a coalescing stride is provided. [MsQuic](https://github.com/microsoft/msquic/blob/main/src/platform/datapath_winuser.c#L3229-L3280) uses that stride and clips the last delivery to the remaining bytes. Quinn already handles this case.
+- Test `6d956462` failed when an unmarked 2,540 B receive fit an aggregate buffer despite the endpoint advertising only 1,472 B. Fix `c49a6455` validates the actual individual datagram size, nonzero stride and backing capacity before copying. Nine cases include both reported sizes, marked batches, a short tail, an allowed jumbo, malformed metadata, and the adjacent valid buffer. No new unsafe code. No packet splitting by guessed MTU.
+- Scope is the Quinn endpoint. It discards an unusable receive and prevents invalid input from reaching QUIC parsing. It cannot reconstruct missing boundaries or detect an unmarked aggregate within the configured limit. No change to Windows URO defaults or standalone quinn-udp. This is a synthetic reproduction of the input shape. [Loopback can pass on affected Windows hosts](https://github.com/quinn-rs/quinn/issues/2041#issuecomment-3062026859). A physical affected adapter still needs verification.
+
+### macOS regression control
+
+The original 3,609.90 MiB/s at 0.568 ms/MiB was TCP with userspace TLS on the Mac's loopback interface. Repeated on this M5 Max with both paths in the same randomized blocks. QUIC used connected dedicated sockets on both ends, 4 MiB buffers, model BBR v1 and the fast Apple feature. This setup is only for a known single peer. TCP used normal host segmentation. Its runner label 8192 is a placeholder. Both used TLS 1.3 AES-128-GCM with ring. The QUIC receiver consumes chunks and TCP reads into 64 KiB buffers.
+
+`f02bc0e6` lets the benchmark request up to 16,356 B for a 16,384 B IPv4 loopback MTU. Old was `354127be` with just this CLI range change. New includes the receive validation. A preliminary 512 MiB sweep timed out in round six at 1,452 B after 26 rows with a six-second deadline. Excluded that sweep. The fresh 256 MiB matrix completed all 49 timed trials under a 20 s deadline. At 8,192 B the paired median CPU change was +1.55% with three wins in seven, despite slightly lower absolute median CPU. At 1,452 and 16,356 B paired CPU changed by −4.82% and −6.31%. No consistent evidence of a speedup from validation.
+
+```sh
+python3 -B bench/transport_matrix.py --variant old "$old" 0 default --controller old v1 \
+  --connect-udp old both --udp-buffer-mib old 4 --variant new "$new" 0 default \
+  --controller new v1 --connect-udp new both --udp-buffer-mib new 4 --tcp "$new" \
+  --scenario bulk --mtu 1452 8192 16356 --mib 256 --seed 7269 --rounds 7 --timeout 20 --keep-going
+```
+
+| Peer configuration | MiB/s | CPU ms/MiB | Client user / system | Server user / system | Client / server RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| new 1452 bulk | 633.38 | 2.935 | 0.617 / 0.744 | 0.414 / 1.160 | 10.11 / 9.94 |
+| old 1452 bulk | 593.75 | 3.086 | 0.638 / 0.789 | 0.423 / 1.236 | 10.47 / 9.94 |
+| new 8192 bulk | 2225.12 | 0.868 | 0.241 / 0.174 | 0.214 / 0.244 | 12.22 / 10.00 |
+| old 8192 bulk | 2198.48 | 0.872 | 0.243 / 0.171 | 0.215 / 0.241 | 12.33 / 10.00 |
+| new 16356 bulk | 2953.90 | 0.651 | 0.205 / 0.110 | 0.191 / 0.145 | 14.05 / 10.09 |
+| old 16356 bulk | 2651.70 | 0.692 | 0.212 / 0.119 | 0.195 / 0.166 | 13.98 / 10.11 |
+| TCP/TLS | 3667.14 | 0.574 | 0.188 / 0.095 | 0.161 / 0.128 | 7.61 / 7.67 |
+
+### Linux virtual Ethernet comparison
+
+`bench/veth_matrix.py` at `f6798ffb` runs the same locked Linux arm64 release `transport` binary at `f02bc0e6` in two disposable network namespaces, each with a two-CPU quota on the four-vCPU LinuxKit guest. It checks interface type, link MTU, transfer length and reported QUIC MTU. IPv4, one bulk stream per fresh connection, ring TLS 1.3 AES-128-GCM, current-thread Quinn, 4 MiB requested UDP buffers, 8 MiB stream credit unless specified. Kernel TCP CUBIC with Nagle disabled. V1 means model BBR v1. QUIC CUBIC and v1 have equal initial windows at a given payload size. A TCP row runs once per round per link, using its own MSS. All timings reserved all 18 physical-host slots. Each matrix uses a shuffled warmup followed by seven shuffled rounds, seed 569. Each table cell is a median of trials unless specified. Per-peer process CPU includes setup and teardown. It excludes the Docker launcher, separate router, and work outside the transport processes. Transfer wall time starts after handshake. Linux RSS is a child high-water mark with an apparent launcher floor around 15.5 MiB. Treat small RSS differences as unresolved.
+
+- Plain uses a 1,500 B link with TSO and UDP segmentation enabled, generic receive offload disabled. GRO enables generic receive offload on both veth peers. These are separate runs. Neither establishes how many packets were actually merged. Both are directly bridged and use 256 MiB. This is a virtual network on the same kernel, with no physical NIC, link rate cap or internet path.
+- On plain, v1 used 1.497 ms/MiB versus TCP's 0.612. The two QUIC userspace components alone were 0.545 and 0.489, already exceeding TCP's total. All seven paired rounds favored TCP on both CPU and throughput, also with GRO. A UDP-only change cannot close the observed CPU gap if userspace work stays fixed.
+- Discarded two exploratory 20 ms runs with delay at sender egress. TCP measured 52.43 MiB/s with default tuning and 31.42 with both autotuning ceilings at 32 MiB. [tc-netem(8)](https://man7.org/linux/man-pages/man8/tc-netem.8.html) warns that TCP Small Queues can distort this arrangement. The retained delayed topology puts netem on the separate forwarding namespace's egress to each receiver, using explicit bidirectional host routes on one isolated bridge. The first two-bridge topology timed out in warmup with zero rows and was discarded. The retained setups verified routes at teardown and rejected sampled QUIC RTTs below 95% of configured delay. No host networking changes.
+- Jumbo uses one 9,000 B link for both payload sizes and TCP. At 8 MiB stream credit the first matrix showed 1,552.51 → 2,367.83 MiB/s and 1.292 → 0.748 ms/MiB for 1,452 → 8,192 B. Paired median CPU fell 42.29% but mixed p99 rose 217.24% and bulk client RSS rose 76.96%. This rules out blindly increasing MTU.
+
+Reproduce with a local image containing Python 3.10+, iproute2, ethtool and the Linux release binary on the host at `$bin`. The image used here was `riser-e2e:local` and the executable SHA-256 was `9b86809e928082dddb754d6a736c4fcd6b4608d8f765889bda9805c80663ffb2`.
+
+```sh
+matrix() { python3 -B bench/veth_matrix.py riser-e2e:local "$bin" "$@"; }
+matrix --mixed
+matrix --gro --mixed
+matrix --gro --link-mtu 9000 --mtu 1452 8192 --arms tcp v1 --mixed
+matrix --gro --delay 10 --tcp-max-mib 32 --mib 64 --arms tcp cubic v1 --mixed
+matrix --gro --link-mtu 9000 --mtu 1452 8192 --arms tcp v1 --stream-window-kib 0 8192 --mixed
+matrix --gro --delay 40 --tcp-max-mib 32 --mib 64 --arms tcp v1 --mixed
+matrix --delay 10 --loss 1 --tcp-max-mib 32 --mib 8 --arms tcp cubic v1 --mixed
+```
+
+In command order the matrices are plain, gro, jumbo, router, win, long and loss. All 259 measured trials completed. Each mixed trial measures a high-priority QUIC echo stream with a 2 ms schedule and one outstanding request. Parentheses count skipped probe slots, including slots skipped when RTT exceeds the interval. p99 is a median of trial percentiles. TCP is bulk only. Loss columns count sender QUIC lost packets or TCP RetransSegs and are different metrics. The receive column is the maximum client UDP RcvbufErrors delta. No injected loss unless stated.
+
+| Matrix | Controller, UDP bytes, workload | MiB/s | CPU ms/MiB | Client user / system | Server user / system | p50 / p99 ms (skips) | Loss median / max | Receive errors | RSS MiB C / S |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| plain | TCP/TLS bulk | 3105.44 | 0.612 | 0.196 / 0.140 | 0.180 / 0.110 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| plain | cubic 1452 bulk | 1277.25 | 1.527 | 0.568 / 0.201 | 0.463 / 0.293 | — | 0 / 0 | 0 | 15.53 / 15.44 |
+| plain | v1 1452 bulk | 1330.62 | 1.497 | 0.545 / 0.189 | 0.489 / 0.268 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| plain | cubic 1452 mixed | 1273.67 | 1.557 | 0.572 / 0.197 | 0.468 / 0.300 | 1.397 / 5.592 (11) | 0 / 0 | 0 | 15.44 / 15.44 |
+| plain | v1 1452 mixed | 1229.84 | 1.552 | 0.566 / 0.182 | 0.497 / 0.307 | 0.659 / 2.158 (1) | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | TCP/TLS bulk | 2919.19 | 0.631 | 0.192 / 0.162 | 0.175 / 0.099 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | cubic 1452 bulk | 1377.04 | 1.447 | 0.539 / 0.172 | 0.462 / 0.263 | — | 0 / 0 | 0 | 15.53 / 15.44 |
+| gro | v1 1452 bulk | 1271.74 | 1.553 | 0.603 / 0.169 | 0.480 / 0.313 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | cubic 1452 mixed | 1361.11 | 1.392 | 0.555 / 0.163 | 0.458 / 0.280 | 1.246 / 5.411 (19) | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | v1 1452 mixed | 1308.04 | 1.527 | 0.551 / 0.194 | 0.501 / 0.278 | 0.944 / 2.392 (1) | 0 / 0 | 0 | 15.44 / 15.44 |
+| jumbo | TCP/TLS bulk | 3279.67 | 0.574 | 0.189 / 0.138 | 0.165 / 0.080 | — | 0 / 0 | 0 | 15.57 / 15.65 |
+| jumbo | v1 1452 bulk | 1552.51 | 1.292 | 0.501 / 0.134 | 0.421 / 0.236 | — | 0 / 0 | 0 | 15.57 / 15.57 |
+| jumbo | v1 8192 bulk | 2367.83 | 0.748 | 0.235 / 0.168 | 0.235 / 0.098 | — | 0 / 0 | 0 | 27.54 / 15.57 |
+| jumbo | v1 1452 mixed | 1524.19 | 1.311 | 0.498 / 0.137 | 0.438 / 0.238 | 0.908 / 1.440 (0) | 0 / 0 | 0 | 15.57 / 15.57 |
+| jumbo | v1 8192 mixed | 2806.78 | 0.671 | 0.230 / 0.135 | 0.219 / 0.085 | 0.876 / 5.117 (10) | 0 / 0 | 0 | 22.42 / 15.57 |
+| win | TCP/TLS bulk | 3028.79 | 0.622 | 0.206 / 0.150 | 0.186 / 0.126 | — | 0 / 12 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 1452 bulk | 1251.70 | 1.582 | 0.583 / 0.181 | 0.491 / 0.314 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-default 1452 bulk | 1231.26 | 1.599 | 0.581 / 0.209 | 0.527 / 0.297 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 8192 bulk | 2238.42 | 0.818 | 0.271 / 0.182 | 0.248 / 0.138 | — | 0 / 0 | 0 | 28.66 / 15.78 |
+| win | v1-default 8192 bulk | 2238.28 | 0.818 | 0.274 / 0.160 | 0.248 / 0.151 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 1452 mixed | 1241.42 | 1.593 | 0.551 / 0.199 | 0.495 / 0.312 | 0.847 / 2.212 (1) | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-default 1452 mixed | 1173.91 | 1.664 | 0.608 / 0.232 | 0.526 / 0.309 | 0.667 / 1.562 (0) | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 8192 mixed | 2092.41 | 0.886 | 0.274 / 0.214 | 0.259 / 0.154 | 2.014 / 4.917 (23) | 0 / 0 | 0 | 28.62 / 15.69 |
+| win | v1-default 8192 mixed | 2245.19 | 0.815 | 0.282 / 0.134 | 0.266 / 0.129 | 0.900 / 1.644 (0) | 0 / 0 | 0 | 15.90 / 15.77 |
+| router | TCP/TLS bulk | 90.99 | 1.025 | 0.325 / 0.162 | 0.269 / 0.213 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| router | cubic 1452 bulk | 149.49 | 2.726 | 0.792 / 0.542 | 0.713 / 0.682 | — | 33 / 328 | 0 | 15.69 / 15.77 |
+| router | v1 1452 bulk | 155.08 | 2.660 | 0.752 / 0.572 | 0.681 / 0.647 | — | 20 / 186 | 0 | 15.69 / 15.69 |
+| router | cubic 1452 mixed | 151.32 | 2.564 | 0.776 / 0.501 | 0.711 / 0.633 | 22.290 / 31.273 (196) | 40 / 143 | 0 | 15.78 / 15.69 |
+| router | v1 1452 mixed | 151.64 | 2.578 | 0.752 / 0.558 | 0.724 / 0.604 | 22.098 / 25.743 (192) | 80 / 380 | 0 | 15.69 / 15.69 |
+| long | TCP/TLS bulk | 44.85 | 0.952 | 0.271 / 0.208 | 0.199 / 0.209 | — | 4 / 21 | 0 | 15.69 / 15.69 |
+| long | v1 1452 bulk | 42.17 | 3.590 | 1.061 / 0.709 | 0.957 / 0.882 | — | 223 / 631 | 0 | 15.69 / 15.69 |
+| long | v1 1452 mixed | 41.69 | 3.499 | 0.929 / 0.807 | 1.065 / 0.826 | 82.642 / 89.605 (778) | 20 / 240 | 0 | 15.69 / 15.69 |
+| loss | TCP/TLS bulk | 0.75 | 8.284 | 2.536 / 3.593 | 0.579 / 1.849 | — | 58 / 73 | 0 | 15.69 / 15.69 |
+| loss | cubic 1452 bulk | 0.83 | 37.419 | 8.068 / 8.099 | 10.428 / 11.386 | — | 63 / 69 | 0 | 15.69 / 15.69 |
+| loss | v1 1452 bulk | 27.26 | 13.821 | 1.841 / 4.564 | 2.467 / 5.439 | — | 66 / 127 | 0 | 15.69 / 15.69 |
+| loss | cubic 1452 mixed | 0.76 | 48.275 | 11.118 / 11.354 | 13.242 / 12.296 | 30.969 / 53.034 (4942) | 65 / 71 | 0 | 15.69 / 15.69 |
+| loss | v1 1452 mixed | 27.50 | 14.941 | 2.146 / 4.058 | 2.293 / 5.883 | 22.668 / 25.919 (133) | 86 / 197 | 0 | 15.78 / 15.77 |
+
+### What to change in deployment
+
+- **Use a verified path MTU and size the flow-control window independently.** The second jumbo matrix (win) interleaved default credit of 1,250,000 bytes and 8 MiB on each payload size. At 8,192 B, default credit kept bulk throughput almost identical (2,238.28 versus 2,238.42 MiB/s). Mixed p99 was 1.644 versus 4.917 ms and client peak RSS was 15.90 versus 28.62 MiB. Both improved seven times out of seven. Relative to 1,452 B and 8 MiB of credit, 8,192 B with default credit improved paired bulk throughput 76.99% and cut CPU 47.22%, winning all seven rounds on both. Compared with 1,452 B and **default** credit, mixed p99 medians were 1.644 versus 1.562 ms, with five of seven paired p99 wins. Do not assume an unconditional latency improvement. See [deployment notes](docs/congestion.md#controlled-jumbo-networks).
+- **The 1,500 B deficit is real on a virtual link.** At 20 ms added RTT (router), v1 completed 64 MiB faster than TCP in all seven rounds (+73.51% paired median), but used more CPU in all seven. At 80 ms (long), v1 lost six of seven on throughput (−9.27% paired median) and all seven on CPU (+294.80%). These tests used 32 MiB TCP autotuning ceilings on each side. They measure cold 64 MiB transfers, not steady state.
+- **Audit loss declarations before increasing the send budget.** In the 80 ms run with no deliberate loss, one v1 transfer declared 631 packets lost while the final server TX and client RX datagram totals differed by four. Stats are taken at different times. This discrepancy is compatible with late delivery or spurious loss detection, but does not identify which packet numbers arrived or prove a cause. The next measurement should match packet numbers, ACK times and loss thresholds with queue observations.
+- The 20 and 80 ms router qdiscs reported zero drops across warmup and measured runs. TCP ranged from 12.29 to 136.91 MiB/s at 20 ms versus 145.88 to 166.27 for Quinn v1. At 80 ms TCP ranged from 41.94 to 47.50 versus 39.44 to 43.14. No physical WAN or NIC claim.
+- **The lossy throughput advantage depended on the congestion controller.** With 20 ms added RTT, independent 1% random loss in each direction and 8 MiB transfers, v1 reached 27.26 MiB/s versus Quinn CUBIC 0.83 and TCP CUBIC 0.75. Median wall times were 293.46, 9,603.58 and 10,713.43 ms. Paired v1/TCP throughput ratio was 37.88×, while paired CPU increased 78.54%. Mixed v1 p99 was 25.919 ms versus Quinn CUBIC 53.034. The router reported 274,861 packets sent and 2,852 dropped including warmup. The kernel loss sequence was unseeded. Both endpoints disabled TSO, GSO, veth GRO and UDP segmentation. This is a short loss stress test with different offload settings, not a prediction for TCP BBR, long transfers or other networks.
+- **No ordinary-MTU CPU parity.** Keep loopback as a regression check, continue measuring 1,500 B routed paths, and do not change the global MTU, receive credit, controller or Windows offload defaults based on these experiments.
+
+### Verification for the receive guard
+
+Locked workspace tests passed on macOS (490 passed, seven ignored) and LinuxKit (496 passed, six ignored). Strict Clippy passed for macOS, Linux and Windows GNU workspace targets with fuzz checked separately on the native platforms. The Apple fast UDP suite passed 21 with one ignored and its Clippy checks passed, including the transport benchmark. The protocol library suite with 4,096 proptest cases passed 421 with two ignored. All five Python congestion-report tests passed. Native Windows hardware was not exercised for this guard.
