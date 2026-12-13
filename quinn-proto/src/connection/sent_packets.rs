@@ -401,10 +401,9 @@ mod tests {
             for offset in (0..n).step_by(16) {
                 let first = start + offset;
                 let last = (first + 16).min(start + n);
-                for (pn, _) in map.range(first..last) {
-                    black_box(pn);
-                }
-                for pn in first..last {
+                let mut acked = Acked::default();
+                acked.add(black_box(&map), first..=last - 1);
+                for pn in acked.iter() {
                     sum += black_box(map.remove(pn).unwrap()).size as u64;
                 }
             }
@@ -435,6 +434,29 @@ mod tests {
     }
 
     #[test]
+    fn ack_ranges_clip_both_ends_of_a_dense_suffix() {
+        let mut map = SentPackets::default();
+        map.insert(5, packet(0));
+        for pn in 100..200 {
+            map.insert(pn, packet(1200));
+        }
+        let mut acked = Acked::default();
+        acked.add(&map, 201..=u64::MAX);
+        acked.add(&map, 150..=200);
+        acked.add(&map, 80..=130);
+        acked.add(&map, 0..=50);
+        assert!(
+            acked
+                .iter()
+                .eq([5].into_iter().chain(100..=130).chain(150..200))
+        );
+        map.remove(5).unwrap();
+        let mut acked = Acked::default();
+        acked.add(&map, 0..=u64::MAX);
+        assert!(acked.iter().eq(100..200));
+    }
+
+    #[test]
     fn ack_intersections_are_ordered_and_exclude_missing_packets() {
         // All possible sets of retained and acknowledged numbers over 6 slots.
         for present in 0..64 {
@@ -444,26 +466,30 @@ mod tests {
                     map.insert(pn, packet(1));
                 }
             }
-            map.insert(1 << 50, packet(1));
-            for acknowledged in 0..64 {
-                let mut acked = Acked::default();
-                acked.add(&map, 6..=(1 << 60));
-                let mut end = 6;
-                while end != 0 {
-                    let last = end - 1;
-                    end -= 1;
-                    if acknowledged & (1 << last) == 0 {
-                        continue;
-                    }
-                    while end > 0 && acknowledged & (1 << (end - 1)) != 0 {
-                        end -= 1;
-                    }
-                    acked.add(&map, end..=last);
+            for sparse in [false, true] {
+                if sparse {
+                    map.insert(1 << 50, packet(1));
                 }
-                let expected = (0..6)
-                    .filter(|pn| present & acknowledged & (1 << pn) != 0)
-                    .chain([1 << 50]);
-                assert!(acked.iter().eq(expected));
+                for acknowledged in 0..64 {
+                    let mut acked = Acked::default();
+                    acked.add(&map, 6..=(1 << 60));
+                    let mut end = 6;
+                    while end != 0 {
+                        let last = end - 1;
+                        end -= 1;
+                        if acknowledged & (1 << last) == 0 {
+                            continue;
+                        }
+                        while end > 0 && acknowledged & (1 << (end - 1)) != 0 {
+                            end -= 1;
+                        }
+                        acked.add(&map, end..=last);
+                    }
+                    let expected = (0..6)
+                        .filter(|pn| present & acknowledged & (1 << pn) != 0)
+                        .chain(sparse.then_some(1 << 50));
+                    assert!(acked.iter().eq(expected));
+                }
             }
         }
     }
