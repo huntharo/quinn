@@ -150,3 +150,15 @@ Each randomized block interleaves builds for every requested QUIC workload. An o
 - Exit 0 means no flagged regression in the tested cells. Look for a repeatable gain before landing an optimization. Use the paired interquartile range and number of worse rounds to decide where to repeat. Preserve the raw JSONL including failures.
 
 The report compares declared losses and subsequently acknowledged losses separately. An ACK after the retained history expires cannot be matched. Neither counter establishes physical packet loss. The default CI job tests the reporting logic using fixed inputs. Run performance comparisons on reserved machines.
+
+### Match loss declarations to packet arrivals
+
+Use a separate diagnostic run. Logging changes timing. The example below captures seven transfers with 80 ms added RTT, no injected loss, and a 1,452-byte UDP payload. Each transfer uses a fresh connection.
+
+```sh
+python3 -B bench/veth_matrix.py "$image" "$bin" --arms v1 --delay 40 --gro --mib 64 \
+  --tcp-max-mib 32 --rounds 7 --trace-loss > trace.jsonl
+python3 -B bench/loss_report.py trace.jsonl
+```
+
+For server-to-client traffic, the report matches each server loss declaration with later acknowledgments at the sender and possible-duplicate rejections at the receiver. It joins packet numbers within one packet number space and transfer. `late` includes numbers with both kinds of evidence. `rejected_only` excludes those. `unmatched` means neither was observed. A packet can be delivered after the sender has already queued a retransmission. The report cannot distinguish where reordering occurred or infer a physical drop from missing trace evidence.
