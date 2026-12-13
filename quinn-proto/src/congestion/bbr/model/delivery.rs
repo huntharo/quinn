@@ -94,6 +94,12 @@ impl Delivery {
             let outstanding = (self.last_id - id).min(MAX_RECORDS as u64) as usize;
             let discard = self.history.len().saturating_sub(outstanding + REORDER);
             self.history.drain(..discard);
+            // Avoid retaining a maximum-size flight after a capacity drop.
+            // Leave slack for a follow-up flight and avoid resizing small queues.
+            if self.history.capacity() > 1024 && self.history.len() < self.history.capacity() / 8 {
+                self.history
+                    .shrink_to((2 * self.history.len()).max(2 * REORDER));
+            }
         }
         let interval = now
             .saturating_duration_since(r.delivered_at)
