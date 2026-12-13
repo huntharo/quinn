@@ -1794,3 +1794,107 @@ python3 -B bench/veth_report.py pinned.jsonl --rounds 14 --min-probes 100 --tole
 ```
 
 As documented in the guide, the report exits 1 on a metric flag. Check the flagged metrics before interpreting a run. A separate instrumented build counted the map size before each expiration check, counted actual predicate evaluations, and asserted after every drain that no expired record survived. With the same loss settings and three measured transfers (shuffle seed 569), full inspection would have visited 2,580,276 records across both peers. The prefix walk visited 156,349 (−93.94%, 16.50× fewer checks). The three server histories peaked at 61, 94 and 55 entries. The extra assertions and counters were excluded from timed builds.
+
+## 2026-12-13 — HTTP/3 interoperability and Rust stack comparison on Boat
+
+**Scope.** The four clients (Quinn + h3, Cloudflare Tokio, Cloudflare CLI and Google CLI) each downloaded the exact 1,048,613-byte body from all three servers (Quinn + h3, Cloudflare Tokio and Google CLI). All 12 combinations passed. Across the three separate benchmark series, 385 timed transfers and 55 warmups finished. Keep Quinn for now. Cloudflare Tokio is a credible alternative for the sender. Its HTTP/3 advantage at 80 ms was consistent with Cubic, while the direction of the CPU difference changed between the two BBRv2 runs. The standalone Google CLI does not set a speed ceiling.
+
+- Quinn `ad7f3c8e` (tree `cbc91c753201332617d557923a0870f5a1d1098f`) with [Hyperium h3](https://github.com/hyperium/h3/tree/059daa9706a43fed7d2d940b5c64403d0a19eb03) and its adapter pointed at this local Quinn 0.12. [Cloudflare quiche](https://github.com/cloudflare/quiche/tree/5a6e572a79311a957ec18efa2746a3fe0867b710) 0.30.1 and tokio-quiche 0.23.0 match the new `quiche-rs` checkout. [Google QUICHE](https://github.com/google/quiche/tree/0687d6457df802a2f33f9aabc289471421f50e3f) is a different C++ implementation. Both `quiche` and `google-quiche` local checkouts point to Google, at different commits.
+- The application protocol here is HTTP/3. We have no Riser stream benchmark or physical WAN result from this comparison. The numbers cover the complete example stacks, including the TLS provider, event loop, file handling, packet I/O and controllers. Riser would need its own integration with [ApplicationOverQuic](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/tokio-quiche/src/quic/connection/mod.rs#L787) or a lower-level event loop.
+- One default Boat VM, four AMD EPYC vCPUs, 8 GB, Linux 7.0.0-44-generic. Client and server pinned to vCPUs 2 and 1, each in a network namespace connected over 1,500 B veth links through a third namespace. No compiles during timing. Direct is routed with no added delay, 128 MiB. WAN is 64 MiB, 40 ms each way. Loss is 16 MiB, 10 ms and independent 1% netem loss each way, endpoint offloads disabled. Direct and WAN enabled endpoint GRO and UDP segmentation. The router had GRO/GSO/TSO off. Ping checks gave 0.068 / 80.124 / 20.099 ms average RTT respectively. Kernel random loss is not paired by seed.
+- Rust endpoints used release builds, a 1,350 B maximum UDP payload, one connection per GET, no Retry, requested 4 MiB client SO_RCVBUF, initial client stream/connection credit 8/16 MiB. The Quinn client verifies the ephemeral fixture CA. The Cloudflare clients disable certificate verification on the isolated network. Single-threaded Tokio peers use the same file contents and verify status 200, exact byte count, every byte and FIN. Cloudflare's separate CLI was also checked against Quinn in both directions. Smoke body length 1,048,613 B. This checks one GET per connection. It does not certify migration, 0-RTT, datagrams or general interoperability.
+- Each matrix discarded one randomized block and used seven shuffled blocks (Python random seed 569). The client timer runs from connection initiation to verified EOF. CPU and peak RSS use Linux wait4 over the whole peer processes including launch, excluding the harness. RSS includes the server reading the whole file. The duration of server shutdown is excluded from throughput. Per-peer user and system columns are ms/MiB. Independent medians need not add up. Last columns use median within-block percentage changes against Quinn Cubic or Quinn model v2 for BBRv2. Higher throughput and lower CPU are favorable.
+- Arm names give the server. `q` is Quinn, `tq` is Cloudflare Tokio and `cf` is the Cloudflare CLI. The default client is Quinn. A `t:` prefix switches the client to Cloudflare Tokio. `q-v1` and `q-v2` are the fork's model controllers with IW10. [Cloudflare maps bbr and bbr2 to BBRv2](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/quiche/src/recovery/mod.rs#L434-L442).
+- Excluded an earlier pass with 212,992 B default client socket buffers. It finished 72 direct trials, then showed receive-queue drops during the 80 ms warmup. The first Tokio-to-Tokio warmup took 23.21 seconds. We stopped during warmup, increased both clients' receive buffers and added per-trial UDP RcvbufErrors deltas. This was a setup correction. No paired effect size is attributed to the buffer change.
+
+| Path | Arm | MiB/s | ms/MiB | C user | C sys | S user | S sys | C RSS MiB | S RSS MiB | Δ speed | Δ CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| direct | cf-cubic | 277.56 | 6.159 | 1.951 | 0.586 | 1.679 | 1.888 | 10.76 | 146.22 | -14.71% | 21.87% |
+| direct | q-cubic | 337.64 | 4.882 | 1.642 | 0.426 | 1.183 | 1.632 | 16.93 | 146.19 | — | — |
+| direct | q-v1 | 296.98 | 5.624 | 1.844 | 0.495 | 1.320 | 1.982 | 10.76 | 145.13 | — | — |
+| direct | q-v2 | 294.56 | 5.710 | 1.867 | 0.471 | 1.302 | 2.154 | 10.75 | 145.84 | — | — |
+| direct | t:q-cubic | 298.23 | 5.594 | 2.107 | 0.368 | 1.228 | 1.903 | 15.80 | 146.91 | -11.27% | 9.80% |
+| direct | t:tq-bbr2 | 328.13 | 5.281 | 1.882 | 0.352 | 1.528 | 1.361 | 10.76 | 136.07 | 15.00% | -8.97% |
+| direct | t:tq-cubic | 292.19 | 5.935 | 2.048 | 0.401 | 1.446 | 1.890 | 16.66 | 138.35 | -13.28% | 21.56% |
+| direct | tq-bbr2 | 333.62 | 5.048 | 1.836 | 0.334 | 1.745 | 1.328 | 10.76 | 136.05 | 15.11% | -8.62% |
+| direct | tq-cubic | 352.05 | 5.144 | 1.732 | 0.429 | 1.478 | 1.502 | 16.42 | 138.09 | 2.15% | 5.37% |
+| wan | cf-cubic | 33.29 | 5.712 | 1.933 | 0.554 | 1.858 | 1.539 | 10.74 | 83.61 | -5.70% | -14.83% |
+| wan | q-cubic | 35.30 | 7.043 | 2.131 | 0.901 | 1.761 | 2.206 | 10.73 | 81.12 | — | — |
+| wan | q-v1 | 37.29 | 8.152 | 2.438 | 1.060 | 1.884 | 2.739 | 10.74 | 82.01 | — | — |
+| wan | q-v2 | 37.75 | 7.399 | 2.267 | 1.029 | 1.875 | 2.429 | 10.73 | 81.59 | — | — |
+| wan | t:q-cubic | 31.65 | 7.467 | 2.680 | 0.735 | 1.797 | 2.282 | 10.73 | 80.38 | -11.11% | 8.70% |
+| wan | t:tq-bbr2 | 41.72 | 6.789 | 2.354 | 0.660 | 1.893 | 2.033 | 13.09 | 76.70 | 10.56% | -5.25% |
+| wan | t:tq-cubic | 43.65 | 5.619 | 2.174 | 0.546 | 1.570 | 1.554 | 16.09 | 76.65 | 23.74% | -20.37% |
+| wan | tq-bbr2 | 38.98 | 8.370 | 2.308 | 1.082 | 2.394 | 2.352 | 10.74 | 74.20 | 3.99% | 15.91% |
+| wan | tq-cubic | 41.73 | 5.142 | 1.723 | 0.585 | 1.620 | 1.403 | 10.73 | 73.91 | 18.20% | -18.00% |
+| loss | cf-cubic | 1.25 | 21.508 | 6.205 | 3.706 | 5.773 | 5.827 | 10.67 | 30.58 | 67.14% | -59.25% |
+| loss | q-cubic | 0.75 | 58.954 | 17.183 | 11.112 | 16.031 | 14.408 | 10.67 | 31.60 | — | — |
+| loss | q-v1 | 39.75 | 11.250 | 2.486 | 2.266 | 2.303 | 4.156 | 15.38 | 32.34 | — | — |
+| loss | q-v2 | 37.64 | 11.787 | 2.433 | 2.336 | 1.973 | 4.619 | 15.23 | 32.40 | — | — |
+| loss | t:q-cubic | 0.81 | 60.454 | 21.586 | 10.515 | 14.897 | 14.904 | 10.67 | 31.64 | 4.28% | 5.54% |
+| loss | t:tq-bbr2 | 44.11 | 10.889 | 3.376 | 1.837 | 2.455 | 3.264 | 14.12 | 25.47 | 13.33% | -3.68% |
+| loss | t:tq-cubic | 1.13 | 29.532 | 8.971 | 4.419 | 8.284 | 7.555 | 10.67 | 23.91 | 51.67% | -49.10% |
+| loss | tq-bbr2 | 47.70 | 11.242 | 2.429 | 1.923 | 2.650 | 3.676 | 15.63 | 25.06 | 20.87% | -0.55% |
+| loss | tq-cubic | 1.09 | 24.900 | 5.819 | 4.631 | 7.591 | 6.255 | 10.67 | 23.91 | 39.47% | -57.76% |
+
+### Rust results
+
+All 189 measured transfers finished, plus 27 warmups. Cold-start bulk only. Across the seven paired 80 ms samples, switching both peers from Quinn Cubic to Cloudflare Tokio Cubic increased speed 23.74% and reduced CPU 20.37% (seven CPU wins). Switching just the server gave +18.20% and −18.00% (seven CPU wins). Switching just the client gave −11.11% and +8.70%. With the same Quinn client, Cloudflare's CLI and Tokio servers also differed (33.29 versus 41.73 MiB/s). A CLI alone is a poor proxy for the Tokio implementation.
+
+Cloudflare Tokio BBRv2 against Quinn model v2 at both ends gave +10.56% speed and −5.25% CPU at 80 ms (four CPU wins). With the Quinn client held constant, Cloudflare BBRv2 raised CPU 15.91% there (one CPU win). On the 1% path it delivered 47.70 MiB/s to Quinn, the highest independent median, but paired CPU changed only −0.55% (four wins). The complete Cloudflare stack gained 13.33% speed at 3.68% lower CPU on that path. Controller selection greatly outweighed the library difference under loss. The 16 MiB test is shorter than the earlier 64 MiB BBR tests and has a different RTT.
+
+No client reported a receive-buffer drop in this matrix. The Cloudflare Tokio Cubic server reported 2,706 receive-buffer drops across seven direct trials and 68 in one 80 ms trial, excluding warmups. No such errors in the loss matrix. The router reported no drops at 80 ms and 10,224 across both directions in the loss simulation including warmup. Socket drops and netem drops have different causes. The absolute medians and matched effects in the unshaped runs varied between runs. For context, guest CPU steal accounted for about 4.5% of aggregate CPU time in the first sized direct run and 0.4% in the repeat. The Cloudflare Tokio server is a useful baseline for a raw-stream follow-up. This HTTP/3 comparison cannot justify changing Riser's transport or establish mixed-stream p99 or a throughput ceiling.
+
+A platform difference also surfaced in the [Windows Tokio receive code](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/tokio-quiche/src/quic/router/windows.rs#L29-L47). It cites Quinn #2041, accepts short final segments, drops unidentifiable oversized receives and attempts to turn off URO after three such events. Merged packets small enough to fit the single-datagram limit can evade that heuristic. This is source inspection only.
+
+### Repeat with both Rust peer buffers sized and Google included
+
+Both Rust servers now also request a 4 MiB receive buffer. These are new randomized blocks. The second matrix is not paired against the first. All 154 measured transfers completed, plus 22 warmups. Neither peer reported receive-buffer errors. The `g` prefix on a path identifies this repeat. The Google standalone server uses its defaults, a different TLS stack from Quinn, dynamic 1 KiB response chunks instead of a file read, and the [single-packet writer](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/tools/quic_server.cc#L145-L147). We built the standalone binaries using Clang, Bazel 8.2.1 `-c opt --copt=-O1`. Linker selection reverted to the Bazel default after GNU bfd rejected --start-lib. Google client → Quinn, Quinn → Google and Cloudflare Tokio → Google all passed the byte check with 1,048,613 B. Google client verification of the ephemeral certificate was disabled. All Google timing uses the Quinn client. The Google toy server is not representative of Chromium or an optimized production deployment.
+
+- At 80 ms, Cloudflare Tokio Cubic saved CPU against Quinn Cubic in seven of seven paired transfers with either client. A server-only swap gave +17.90% throughput and −16.20% combined CPU, while switching both ends gave +23.56% and −19.05%. Both changes were consistent with the first matrix. On the direct link the full-stack swap instead gave −5.66% speed and +11.09% CPU.
+- At 80 ms the full Cloudflare BBRv2 stack versus Quinn model v2 was 9.77% faster but used 1.68% more CPU. Switching only the sender increased combined CPU by 13.56% in the paired median, with no CPU wins in seven pairs. The corresponding sender-only change on the 1% loss path was +22.29% throughput with −3.66% CPU (four CPU wins). The speed improvement was more consistent than the CPU improvement.
+- Before choosing a library for Riser, separate sender batching, ACK load and pacing using its raw stream protocol. This is a higher priority than switching libraries on the basis of HTTP/3 throughput alone. Neither mixed latency nor TCP was measured in these runs.
+
+| Path | Arm | MiB/s | ms/MiB | C user | C sys | S user | S sys | C RSS MiB | S RSS MiB | Δ speed | Δ CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gdirect | google | 59.62 | 27.382 | 5.562 | 5.044 | 10.738 | 5.743 | 10.75 | 10.75 | -85.59% | 601.40% |
+| gdirect | q-cubic | 403.60 | 3.983 | 1.416 | 0.293 | 1.050 | 1.207 | 17.01 | 145.15 | — | — |
+| gdirect | q-v2 | 394.94 | 4.235 | 1.305 | 0.359 | 1.076 | 1.271 | 10.76 | 145.25 | — | — |
+| gdirect | t:q-cubic | 376.29 | 4.431 | 1.643 | 0.243 | 1.053 | 1.303 | 16.51 | 146.75 | -9.79% | 9.41% |
+| gdirect | t:tq-bbr2 | 372.62 | 4.575 | 1.513 | 0.301 | 1.320 | 1.145 | 10.75 | 136.24 | 3.49% | 1.10% |
+| gdirect | t:tq-cubic | 365.71 | 4.691 | 1.716 | 0.268 | 1.263 | 1.319 | 16.18 | 138.46 | -5.66% | 11.09% |
+| gdirect | tq-bbr2 | 427.18 | 3.965 | 1.408 | 0.296 | 1.305 | 1.076 | 10.75 | 136.08 | 6.02% | -3.92% |
+| gdirect | tq-cubic | 375.02 | 4.727 | 1.515 | 0.331 | 1.261 | 1.364 | 16.79 | 137.92 | -9.82% | 12.20% |
+| gwan | google | 23.16 | 40.785 | 4.590 | 3.752 | 20.004 | 11.020 | 10.75 | 11.27 | -35.33% | 653.44% |
+| gwan | q-cubic | 35.82 | 5.391 | 1.736 | 0.540 | 1.469 | 1.692 | 10.75 | 81.86 | — | — |
+| gwan | q-v1 | 38.26 | 5.360 | 1.736 | 0.599 | 1.312 | 1.738 | 10.75 | 81.86 | — | — |
+| gwan | q-v2 | 38.46 | 5.313 | 1.703 | 0.619 | 1.384 | 1.682 | 10.75 | 82.61 | — | — |
+| gwan | t:tq-bbr2 | 42.28 | 5.391 | 1.756 | 0.511 | 1.600 | 1.574 | 12.05 | 76.81 | 9.77% | 1.68% |
+| gwan | t:tq-cubic | 44.25 | 4.350 | 1.641 | 0.394 | 1.162 | 1.178 | 16.68 | 76.68 | 23.56% | -19.05% |
+| gwan | tq-bbr2 | 39.96 | 5.860 | 1.771 | 0.638 | 1.729 | 1.816 | 10.75 | 74.25 | 3.29% | 13.56% |
+| gwan | tq-cubic | 42.30 | 4.549 | 1.503 | 0.512 | 1.378 | 1.179 | 10.76 | 73.96 | 17.90% | -16.20% |
+| gloss | google | 1.55 | 53.150 | 13.629 | 8.954 | 19.765 | 11.337 | 10.76 | 10.76 | 95.71% | 6.65% |
+| gloss | q-cubic | 0.79 | 51.462 | 15.605 | 7.675 | 12.481 | 12.310 | 10.75 | 31.60 | — | — |
+| gloss | q-v1 | 38.95 | 9.682 | 2.203 | 2.202 | 1.917 | 3.467 | 15.49 | 32.39 | — | — |
+| gloss | q-v2 | 38.34 | 10.344 | 2.330 | 2.128 | 1.943 | 3.777 | 15.36 | 32.34 | — | — |
+| gloss | t:tq-bbr2 | 45.24 | 9.556 | 2.823 | 1.774 | 2.302 | 2.798 | 13.98 | 25.34 | 17.63% | -4.89% |
+| gloss | tq-bbr2 | 45.31 | 9.679 | 2.209 | 1.899 | 2.253 | 3.157 | 17.41 | 25.98 | 22.29% | -3.66% |
+
+### Isolating the Google packet writer
+
+The standalone server has a separate Linux batch writer available in its source tree. In a disposable copy we linked `linux_only_srcs` and `linux_only_hdrs` into the `io_tool_support` Bazel target and switched [CreateWriter](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/tools/quic_server.cc#L145-L147) to [QuicGsoBatchWriter](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/core/batch_writer/quic_gso_batch_writer.cc). We preserved the original binary and used the same client, compiler options and response generation. In the table, `google` is stock and `gso` is this variant. The last two columns compare with Quinn Cubic within each block. The next paragraph instead compares Google directly against itself. No socket drops in 42 timed transfers and six warmups.
+
+| Path | Arm | MiB/s | ms/MiB | C user | C sys | S user | S sys | C RSS MiB | S RSS MiB | Δ speed | Δ CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| xdirect | google | 61.44 | 25.140 | 4.961 | 3.955 | 9.461 | 4.975 | 10.62 | 10.62 | -86.05% | 597.98% |
+| xdirect | gso | 219.35 | 6.759 | 1.652 | 0.425 | 4.049 | 0.461 | 10.62 | 11.29 | -53.75% | 89.06% |
+| xdirect | q-cubic | 450.03 | 3.593 | 1.226 | 0.242 | 0.893 | 1.079 | 17.37 | 146.15 | — | — |
+| xwan | google | 21.15 | 47.098 | 5.838 | 4.492 | 24.708 | 12.069 | 10.75 | 11.34 | -41.05% | 648.19% |
+| xwan | gso | 25.48 | 14.440 | 2.792 | 1.199 | 8.623 | 1.560 | 10.74 | 11.37 | -28.78% | 125.72% |
+| xwan | q-cubic | 35.75 | 6.251 | 2.016 | 0.686 | 1.532 | 1.969 | 10.74 | 81.15 | — | — |
+
+On the direct path GSO increased paired speed 227.34% and reduced paired combined CPU 72.89%. The median number of datagrams **sent by the unchanged Quinn client** fell from 57,372 to 3,874 and its voluntary context switches fell from 58,755 to 3,078. At 80 ms the paired changes were +20.77% speed and −69.41% CPU. Client datagrams fell from 22,133 to 3,123. These counts include more than ACKs. CPU improved in all seven pairs on each path. This isolates a benefit from using Google's batch writer in this application. It cannot predict the effect of increasing Quinn's already enabled GSO batching limit.
+
+### Reproduction and limitations
+
+The local ignored directory `target/quiche-interop/` has replay instructions, generated lockfiles, harness sources and patches, per-trial JSONL, SHA-256 manifests, reports with IQR, and qdisc counters. It contains no TLS keys. The first run used `rust4.sh`, the repeat used `gtest.sh`, and the isolated writer comparison used `fastgso.sh` and `gsotest.sh`. The checks use `matrix4.py` and `gm.py` with independent peer processes. In the Cloudflare Tokio client rows, zero-valued datagram fields are uncollected. The Google CLI parser was corrected to inspect the response rather than the empty request before the final interoperability pass. The Boat VM was deleted. No changes to the local reference checkouts, no laptop compilation or timing, and no production changes in this experiment.
