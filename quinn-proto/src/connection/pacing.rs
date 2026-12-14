@@ -60,21 +60,24 @@ impl Pacer {
         requested: u64,
         bytes: u64,
         mtu: u16,
+        min_rtt: Duration,
         now: Instant,
     ) -> Option<Instant> {
         let rate = requested
             .min(self.max_bytes_per_second.unwrap_or(u64::MAX))
             .max(1);
-        // Coalesce a second timer tick only at rates high enough to send
-        // a full batch every millisecond. Keep small windows and explicit
-        // rate limits on their original schedule.
+        // Coalesce a second timer tick only if this still leaves at least
+        // ten release opportunities per RTT and the sender can fill a
+        // batch every millisecond. Preserve explicit limits and short paths.
         let per_ms = rate / 1000;
-        let batch =
-            if self.max_bytes_per_second.is_none() && per_ms >= MIN_BURST_SIZE * u64::from(mtu) {
-                2 * per_ms
-            } else {
-                per_ms
-            };
+        let batch = if self.max_bytes_per_second.is_none()
+            && min_rtt >= 10 * TARGET_BURST_INTERVAL
+            && per_ms >= MIN_BURST_SIZE * u64::from(mtu)
+        {
+            2 * per_ms
+        } else {
+            per_ms
+        };
         let quantum = batch
             .clamp(u64::from(mtu), MAX_BURST_SIZE * u64::from(mtu))
             .max(bytes);
@@ -453,17 +456,23 @@ mod controller_rate_tests {
     fn model_rate_respects_path_limit_and_caps_idle_credit() {
         let t = Instant::now();
         let mut pacer = Pacer::new(Duration::from_millis(100), 120_000, 1200, Some(120_000), t);
-        assert_eq!(pacer.delay_at_rate(1_000_000, 1200, 1200, t), None);
+        assert_eq!(
+            pacer.delay_at_rate(1_000_000, 1200, 1200, Duration::from_millis(80), t),
+            None
+        );
         pacer.on_transmit(1200);
         assert_eq!(
-            pacer.delay_at_rate(1_000_000, 1200, 1200, t),
+            pacer.delay_at_rate(1_000_000, 1200, 1200, Duration::from_millis(80), t),
             Some(t + Duration::from_millis(10))
         );
         let later = t + Duration::from_secs(100);
-        assert_eq!(pacer.delay_at_rate(60_000, 1200, 1200, later), None);
+        assert_eq!(
+            pacer.delay_at_rate(60_000, 1200, 1200, Duration::from_millis(80), later),
+            None
+        );
         pacer.on_transmit(1200);
         assert_eq!(
-            pacer.delay_at_rate(60_000, 1200, 1200, later),
+            pacer.delay_at_rate(60_000, 1200, 1200, Duration::from_millis(80), later),
             Some(later + Duration::from_millis(20))
         );
     }
@@ -472,35 +481,50 @@ mod controller_rate_tests {
     fn model_rate_obeys_path_cap_and_bounds_idle_burst() {
         let t = Instant::now();
         let mut p = Pacer::new(Duration::from_millis(80), 24000, 1200, Some(120000), t);
-        assert_eq!(p.delay_at_rate(9_000_000, 1200, 1200, t), None);
+        assert_eq!(
+            p.delay_at_rate(9_000_000, 1200, 1200, Duration::from_millis(80), t),
+            None
+        );
         p.on_transmit(1200);
         assert_eq!(
-            p.delay_at_rate(9_000_000, 1200, 1200, t),
+            p.delay_at_rate(9_000_000, 1200, 1200, Duration::from_millis(80), t),
             Some(t + Duration::from_millis(10))
         );
         let idle = t + Duration::from_secs(90);
-        assert_eq!(p.delay_at_rate(9_000_000, 1200, 1200, idle), None);
+        assert_eq!(
+            p.delay_at_rate(9_000_000, 1200, 1200, Duration::from_millis(80), idle),
+            None
+        );
         p.on_transmit(1200);
-        assert!(p.delay_at_rate(9_000_000, 1200, 1200, idle).is_some());
+        assert!(
+            p.delay_at_rate(9_000_000, 1200, 1200, Duration::from_millis(80), idle)
+                .is_some()
+        );
     }
 
     #[test]
     fn high_rate_batches_respect_the_requested_rate_and_idle_bound() {
         let now = Instant::now();
         let mtu = 1200;
-        for (rate, limit, expected) in [
-            (10_800_000, None, 9),
-            (12_000_000, None, 20),
-            (12_000_000, Some(12_000_000), 10),
-            (1_200_000_000, None, 256),
+        for (rate, limit, ms, expected) in [
+            (10_800_000, None, 80, 9),
+            (12_000_000, None, 80, 20),
+            (12_000_000, None, 1, 10),
+            (12_000_000, Some(12_000_000), 80, 10),
+            (1_200_000_000, None, 80, 256),
         ] {
             let mut p = Pacer::new(Duration::from_millis(80), 1_200_000, mtu, limit, now);
             let idle = now + Duration::from_secs(1);
             for _ in 0..expected {
-                assert_eq!(p.delay_at_rate(rate, mtu.into(), mtu, idle), None);
+                assert_eq!(
+                    p.delay_at_rate(rate, mtu.into(), mtu, Duration::from_millis(ms), idle),
+                    None
+                );
                 p.on_transmit(mtu);
             }
-            let next = p.delay_at_rate(rate, mtu.into(), mtu, idle).unwrap();
+            let next = p
+                .delay_at_rate(rate, mtu.into(), mtu, Duration::from_millis(ms), idle)
+                .unwrap();
             assert!(next > idle);
             assert!(next <= idle + Duration::from_millis(2));
         }
@@ -514,7 +538,10 @@ mod controller_rate_tests {
         let mut sent = 0;
         for tick in 0..=50 {
             let now = t + Duration::from_millis(2 * tick);
-            while p.delay_at_rate(1_200_000, 1200, 1200, now).is_none() {
+            while p
+                .delay_at_rate(1_200_000, 1200, 1200, Duration::from_millis(80), now)
+                .is_none()
+            {
                 p.on_transmit(1200);
                 sent += 1;
                 assert!(sent <= 101);
