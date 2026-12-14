@@ -16,6 +16,7 @@ pub(super) struct Pacer {
     capacity: u64,
     last_window: u64,
     last_mtu: u16,
+    rate_waiting: bool,
     tokens: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
@@ -36,6 +37,7 @@ impl Pacer {
             capacity,
             last_window: window,
             last_mtu: mtu,
+            rate_waiting: false,
             tokens: capacity,
             max_bytes_per_second,
             prev: now,
@@ -83,24 +85,32 @@ impl Pacer {
             .max(bytes);
         let elapsed = now.saturating_duration_since(self.prev);
         let refill = (elapsed.as_secs_f64() * rate as f64) as u64;
-        // A 1 ms timer can fire a tick late. Capping credit at the requested
-        // quantum would turn that delay into a lower delivery-rate sample,
-        // which then lowers the requested rate again on every filter rotation.
-        // Allow bounded catch-up while active. Bootstrap and long idle periods
-        // still start with one quantum. Invalidate the window-based cache.
-        let capacity = if self.last_window != 0 || refill > 5 * quantum {
+        // Coarse timers can deliver a 1 ms pacing wake a full tick late.
+        // Treating that as idle starves the sender and depresses subsequent
+        // delivery-rate samples. Only a pending wait can earn extra credit.
+        // Keep it available as the driver drains the burst at the same time.
+        let catch_up = self.rate_waiting && elapsed <= min_rtt;
+        let capacity = if self.last_window != 0
+            || (refill > 5 * quantum && (!catch_up || self.max_bytes_per_second.is_some()))
+        {
             quantum
         } else {
-            (4 * quantum)
-                .min(MAX_BURST_SIZE * u64::from(mtu))
-                .max(bytes)
+            let mut cap = 4 * quantum;
+            if self.max_bytes_per_second.is_none()
+                && (self.tokens > cap || (catch_up && refill > cap))
+            {
+                let horizon = (min_rtt / 2).min(Duration::from_millis(16));
+                cap = cap.max((horizon.as_secs_f64() * rate as f64) as u64);
+            }
+            cap.min(MAX_BURST_SIZE * u64::from(mtu)).max(bytes)
         };
         self.last_window = 0;
         self.tokens = self.tokens.saturating_add(refill).min(capacity);
         if refill > 0 {
             self.prev = now;
         }
-        if self.tokens >= bytes {
+        self.rate_waiting = self.tokens < bytes;
+        if !self.rate_waiting {
             return None;
         }
         let ns = (u128::from(quantum - self.tokens) * 1_000_000_000).div_ceil(u128::from(rate));
@@ -127,6 +137,7 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
+        self.rate_waiting = false;
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
