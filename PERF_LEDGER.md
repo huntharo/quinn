@@ -2263,3 +2263,42 @@ The coordinator supplied the local `b19dd29-win-24ms-pacer-ab.json`, SHA-256
 The stock and A server binary SHA-256 prefixes were `1f31c4479f` and
 `5ae917e3f7`. The candidate patch SHA-256 was
 `ff53959dcc96a8ccd3c29290762a788ee378cf9f36fcd26b7819eeba9d6d52ca`.
+
+### Native Windows Server 2022 — final bounded credit
+
+The coordinator reran the same Riser `b19dd29` comparison with `0f0d9e00`
+against `666ae7db`. The Windows Server 2022 t3.xlarge service sent a cold
+128 MiB transfer to a Linux c7i.xlarge client over 24 ms netem. Five shuffled
+blocks each contained both builds and both model versions. No OS timer
+adjustment. The pacer diff matches the tested `bounded.patch` SHA-256 above.
+
+Rechecked the two server binary hashes, logged server versions, client
+controller selections and both endpoints' zero loss and congestion counters
+in all 20 trials. All ten patched transfers completed without an early
+stagnant exit. Stock V2 completed all five. Stock V3 exited early three
+times and timed out twice. Both V3 timeouts ended at 95 s, with only 68.66
+and 65.88 MiB transferred in blocks 2 and 3.
+
+| Model | MiB/s stock → final | Combined ms/MiB stock → final | Paired speed | Paired CPU | Stock → final completed |
+|---|---:|---:|---:|---:|---:|
+| V2 | 95.71 → 106.17 | 11.23 → 11.35 | +11.31% (5/5 wins) | −6.64% (3/5 wins) | 5 → 5 |
+| V3 | 1.61 → 109.84 | 31.04 → 11.24 | 5/5 wins | −63.79% (4/5 wins) | 3 → 5 |
+
+As for A, the independent medians include partial progress, and paired
+changes use the median within-block percentage. V2's independent CPU
+median increased slightly despite the paired improvement. V2 server CPU
+medians were 9.03 → 9.40 ms/MiB, V3 20.26 → 9.52 ms/MiB. Three stock V2
+trials recorded wakes over 10 ms late, compared with none on the final build.
+
+The ratio of V3 medians reflects three stock collapses. Using only the
+three completed V3 pairs gives +37.52% speed and −23.60% combined CPU.
+In blocks 1 and 4, where neither sender collapsed, throughput went from
+100.24 to 116.62 MiB/s (+16.34%) and 73.82 to 101.52 MiB/s (+37.52%).
+CPU increased 4.17% in block 1 and decreased 23.60% in block 4. The small
+sample supports the pacing fix. It does not establish a preferred controller
+across paths or isolate the difference between A and the final build.
+
+The coordinator supplied `b19dd29-win-24ms-bounded-ab.json`, SHA-256
+`d9cff8f0a784691279b3dcf630dec2e31ef87b4bb3fdd260b91f8d6b3f1d296d`.
+Server binary SHA-256 prefixes were `b95eed8bc7` (stock) and
+`a3fc3e62cf` (final). No Windows production timer or controller setting changed.
