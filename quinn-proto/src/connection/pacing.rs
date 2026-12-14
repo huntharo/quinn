@@ -17,6 +17,7 @@ pub(super) struct Pacer {
     last_window: u64,
     last_mtu: u16,
     rate_waiting: bool,
+    draining_catch_up: bool,
     tokens: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
@@ -38,6 +39,7 @@ impl Pacer {
             last_window: window,
             last_mtu: mtu,
             rate_waiting: false,
+            draining_catch_up: false,
             tokens: capacity,
             max_bytes_per_second,
             prev: now,
@@ -88,7 +90,8 @@ impl Pacer {
         // Coarse timers can deliver a 1 ms pacing wake a full tick late.
         // Treating that as idle starves the sender and depresses subsequent
         // delivery-rate samples. Only a pending wait can earn extra credit.
-        // Keep it available as the driver drains the burst at the same time.
+        // Preserve excess only while draining that wake at the same timestamp.
+        // A later ACK or a rate cut must not refill an enlarged bucket.
         let catch_up = self.rate_waiting && elapsed <= min_rtt;
         let capacity = if self.last_window != 0
             || (refill > 5 * quantum && (!catch_up || self.max_bytes_per_second.is_some()))
@@ -96,9 +99,8 @@ impl Pacer {
             quantum
         } else {
             let mut cap = 4 * quantum;
-            if self.max_bytes_per_second.is_none()
-                && (self.tokens > cap || (catch_up && refill > cap))
-            {
+            let draining = self.draining_catch_up && elapsed.is_zero();
+            if self.max_bytes_per_second.is_none() && (draining || (catch_up && refill > cap)) {
                 let horizon = (min_rtt / 2).min(Duration::from_millis(16));
                 cap = cap.max((horizon.as_secs_f64() * rate as f64) as u64);
             }
@@ -106,6 +108,7 @@ impl Pacer {
         };
         self.last_window = 0;
         self.tokens = self.tokens.saturating_add(refill).min(capacity);
+        self.draining_catch_up = self.tokens > 4 * quantum;
         if refill > 0 {
             self.prev = now;
         }
@@ -138,6 +141,7 @@ impl Pacer {
         );
 
         self.rate_waiting = false;
+        self.draining_catch_up = false;
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
@@ -485,6 +489,39 @@ mod controller_rate_tests {
         }
         // One quantum at bootstrap, then elapsed credit, capped at half an RTT.
         assert_eq!(counts, [1, 11, 17]);
+    }
+
+    #[test]
+    fn rate_cut_does_not_turn_ordinary_tokens_into_catch_up() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(80);
+        let mut p = Pacer::new(rtt, 100_000, 1200, None, t);
+        let now = t + rtt;
+        assert_eq!(p.delay_at_rate(24_000_000, 1200, 1200, rtt, now), None);
+        p.on_transmit(1200);
+        // A rate reduction can leave more than four new quanta in the
+        // bucket even when no timer was late.
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, now), None);
+        assert_eq!(p.tokens, 4 * 1200);
+    }
+
+    #[test]
+    fn catch_up_credit_cannot_refill_on_the_next_ack() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(80);
+        let mut p = Pacer::new(rtt, 100_000, 1200, None, t);
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t), None);
+        p.on_transmit(1200);
+        assert!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t).is_some());
+        let late = t + Duration::from_millis(10);
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, late), None);
+        assert_eq!(p.tokens, 10 * 1200);
+        p.on_transmit(1200);
+        // The congestion window stopped the burst. Only another late
+        // pacing wake can earn more than the usual four quanta.
+        let ack = late + Duration::from_millis(2);
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, ack), None);
+        assert_eq!(p.tokens, 4 * 1200);
     }
 
     #[test]
