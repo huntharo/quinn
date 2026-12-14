@@ -2055,3 +2055,250 @@ python3 -B bench/veth_matrix.py "$image" "$baseline" --candidate "$candidate" \
 python3 -B bench/veth_report.py clean.jsonl
 python3 -B bench/veth_report.py loss.jsonl
 ```
+
+## 2026-12-14 — Recovering credit after coarse pacing wakes
+
+The Riser coordinator traced ten cold 128 MiB transfers from Windows Server
+2022 on a t3.xlarge to Linux on a c7i.xlarge at 24 ms emulated RTT, Riser
+`b19dd29`, Quinn `666ae7db` plus logging. The command line selected V2 for
+all ten trials. Five ran at 84.51–113.89 MiB/s and five at 1.51–3.92 MiB/s,
+all with zero reported loss or congestion events. In one slow trial the
+sender recorded 45,170 pacing wakes, 4,875 over 4 ms late. Startup ended
+after three stagnant rounds at 719,301 B/s. These are coordinator-supplied
+baseline observations. The following experiments were on Linux.
+
+### Pacer mechanism
+
+The original direct-rate token bucket kept up to four quanta but treated
+a refill above five quanta as idle and reset to **one**. At 2,054,431 B/s
+and 1,452 B MTU its quantum was 2,054 B. An actual 7,937 µs wait earned
+16,306 B, well over that cutoff. With queued data but too few packets in
+flight, the bandwidth sampler could report a plateau at a low rate.
+
+Test commit `7a13089d` replays the observed rate and 25,312 µs minimum RTT
+with a 7,937 µs wake followed by a synthetic 15,625 µs wake. Bootstrap and
+the two wakes released 1, 1, 1 packets on the old code. Candidate A
+(`28758c78`) released 1, 11, 17. Only a pending rate wait can earn the
+additional elapsed credit, bounded by half the minimum RTT or 16 ms,
+whichever is smaller. The previous four-quantum allowance remains the
+floor for active catch-up. The 256-packet bound, path rate limits, idle
+restart, congestion window and BBR state machine stay in place.
+
+Full-transfer test `5b426ffc` runs real QUIC over a simulated 100 Mb/s FIFO,
+12 ms propagation each way. Only sender timer deadlines round up to 64 Hz.
+An arriving ACK can wake the server earlier. The 4 MiB V2 transfer took
+7.114 s on the old pacer, 0.473185 s with A. V3 took 0.474823 s with A.
+No drops or integrity errors in the patched runs.
+
+### Sender-only A/B on Boat
+
+One default four-vCPU VM, Linux 7.0.0-44-generic x86_64, Rust 1.97.1
+release, 1,500 B routed veth, independent 12 ms netem delay each way,
+no shaping or injected loss. Fixed Quinn client, one CPU per endpoint.
+The harness from `4640d935` uses controller defaults, 1,200 → 1,452 B MTU
+discovery, 32 MiB stream and 64 MiB send/receive connection windows,
+4 MiB socket requests. The sender alone changes. Linux timer slack permits
+wakeup coalescing and does not enforce a fixed delay. One warm-up and seven
+shuffled blocks, seed 569. A four-second client process deadline includes
+setup and teardown. The table shows completion counts, then independent
+medians of successful trials only. CPU is both processes' user + system
+time in ms/MiB. A timeout never counts as a completed zero-throughput trial.
+
+| 128 MiB cold | Completed old → A | MiB/s old → A | CPU old → A |
+|---|---:|---:|---:|
+| V2, 50 µs inherited | 7 → 7 | 250.59 → 253.97 | 3.518 → 3.321 |
+| V2, 4 ms | 4 → 7 | 217.59 → 233.18 | 3.460 → 3.499 |
+| V3, 4 ms | 4 → 7 | 213.78 → 234.76 | 3.855 → 3.703 |
+| CUBIC, 4 ms | 7 → 7 | 245.69 → 268.98 | 3.402 → 3.393 |
+| V2, 15 ms | 0 → 3 | — → 42.62 | — → 5.004 |
+
+Matched V2 at ordinary slack changed −0.16% speed and **+3.93% CPU**.
+The CPU sign differs from the ratio of independent medians. At 4 ms, V2
+had four complete pairs (+2.89% speed, +3.77% CPU), V3 four (+12.83%,
+−1.30%) and CUBIC seven (+9.12%, +2.59%). The other six 4 ms model
+controls timed out, so treating only completed pairs as representative
+would hide the largest effect.
+
+At 80 ms, seven separate blocks tested a cold transfer followed by two
+concurrent streams of one quarter the size each. CPU includes both stages.
+Clean used endpoint offloads. The 1% path disabled offloads and GSO and
+dropped independently in both directions. The loss sequence varies by run.
+
+| V2 at inherited slack | Cold MiB/s old → A | Warm pair MiB/s old → A | CPU old → A | Paired changes cold / pair / CPU |
+|---|---:|---:|---:|---|
+| 256 MiB clean | 151.64 → 150.94 | 386.16 → 422.23 | 3.046 → 3.057 | +0.01% / +1.11% / −0.43% |
+| 16 MiB 1% loss | 14.48 → 14.18 | 30.28 → 31.65 | 18.956 → 18.842 | −0.88% / +1.61% / +0.06% |
+
+One lossy A trial ran at 7.398 MiB/s. The clean mixed median of per-run
+p99 moved from 163.635 to 168.607 ms. The loss figure moved from 126.511
+to 83.698 ms. Each cell had a median of two or three probes per run,
+insufficient for a tail claim. In the seeded 100 → 10 Mb/s capacity drop,
+queue drops increased from 817 to 819 on V2 and 3,450 to 3,492 on V1.
+V3 stayed at 869. This motivated a separate check for stale pending waits.
+
+### Distinguishing a late wake from a rate cut
+
+A rate reduction could leave ordinary tokens above the new four-quantum
+bound. Limiting the exception to a draining catch-up burst restored V1's
+queue drops to 3,450. A separate attempt to clear the waiting flag on a
+timely timer or a full window did not restore the model results and was
+discarded. Tracing V2 showed a 7.484 ms wait followed by ACKs spaced
+2.323 ms apart that kept refilling the larger bucket. The final version
+(`0f0d9e00`, arm `e`) also requires that the clock has not advanced since
+that refill to drain excess tokens. Later calls return to ordinary credit
+unless another pending wait qualifies. The 64 Hz test now takes 0.480020 s
+on V2 and 0.476764 s on V3. All 20 simulated sender/scenario combinations
+match baseline loss and queue-drop counts. The only elapsed-time difference
+in the printed matrix is V1 step, 3.182533 → 3.182567 s.
+
+A separate stress comparison allowed ten seconds for 128 MiB at 15 ms
+timer slack. The old sender timed out 7/7 after the receiving interface
+counted just 3.76–4.45 MB per attempt. These are wire counters, not verified
+application bytes. A completed 7/7 at 34.34 MiB/s median. The final revision
+completed 7/7 at 32.64 MiB/s in a later independent block. This is still
+far below ordinary timer throughput. No additional controls were paired
+with that later 15 ms block. The other cases below pair the final revision
+directly against stock using the same receiver.
+
+All CPU values are ms/MiB across both processes. Split columns are client
+user/system then server user/system. RSS is peak client/server MiB.
+Loss is the median sender count after the first transfer. Probe columns
+give median completed count and median of per-run p50 and p99 in ms.
+
+| Workload | CC | Sender slack ms | Arm | Done | MiB/s | Warm pair | CPU | CPU split | RSS | Loss | Echo n / p50 / p99 |
+|---|---|---:|---|---:|---:|---:|---:|---|---|---:|---|
+| 24 ms bulk | V2 | 0.05 | base | 7/7 | 261.07 | — | 3.223 | 1.133 / 0.536 / 1.031 / 0.472 | 35.55 / 12.88 | 0 | — |
+| 24 ms bulk | V2 | 0.05 | e | 7/7 | 260.55 | — | 3.407 | 1.215 / 0.534 / 1.143 / 0.500 | 21.80 / 12.91 | 0 | — |
+| 24 ms bulk | V2 | 4 | base | 4/7 | 232.07 | — | 3.376 | 1.140 / 0.640 / 1.090 / 0.545 | 34.45 / 12.92 | 0 | — |
+| 24 ms bulk | V2 | 4 | e | 7/7 | 246.41 | — | 3.442 | 1.234 / 0.584 / 1.081 / 0.569 | 41.34 / 12.96 | 0 | — |
+| 24 ms bulk | V3 | 4 | base | 2/7 | 219.02 | — | 3.737 | 1.356 / 0.570 / 1.130 / 0.681 | 34.15 / 12.90 | 0 | — |
+| 24 ms bulk | V3 | 4 | e | 7/7 | 252.42 | — | 3.381 | 1.182 / 0.504 / 1.085 / 0.583 | 28.38 / 12.92 | 0 | — |
+| 24 ms bulk | V2 | 15 | e | 7/7 | 32.64 | — | 5.151 | 1.773 / 0.671 / 1.716 / 0.937 | 10.48 / 11.42 | 0 | — |
+| 24 ms mixed | V2 | 0.05 | base | 7/7 | 577.33 | — | 2.921 | 1.061 / 0.334 / 0.954 / 0.559 | 43.40 / 13.00 | 0 | 96 / 27.903 / 64.111 |
+| 24 ms mixed | V2 | 0.05 | e | 7/7 | 619.70 | — | 2.771 | 1.017 / 0.327 / 0.925 / 0.507 | 42.33 / 13.00 | 0 | 81 / 26.999 / 56.707 |
+| 80 ms clean | V2 | 0.05 | base | 7/7 | 150.89 | 376.03 | 3.087 | 1.180 / 0.453 / 1.082 / 0.420 | 63.82 / 18.13 | 0 | 3 / 86.641 / 166.223 |
+| 80 ms clean | V2 | 0.05 | e | 7/7 | 150.93 | 416.10 | 3.331 | 1.167 / 0.448 / 1.140 / 0.483 | 48.78 / 18.55 | 0 | 3 / 81.848 / 157.529 |
+| 80 ms loss | V2 | 0.05 | base | 7/7 | 14.44 | 32.29 | 17.664 | 3.401 / 3.640 / 3.429 / 7.216 | 21.84 / 10.59 | 124 | 2 / 81.258 / 126.487 |
+| 80 ms loss | V2 | 0.05 | e | 7/7 | 14.35 | 31.84 | 18.866 | 3.446 / 3.221 / 3.951 / 7.744 | 21.69 / 10.59 | 122 | 2 / 81.306 / 128.406 |
+
+Under 4 ms slack, stock V2 missed three deadlines and V3 missed five.
+The final patch completed all fourteen. Throughput changed +8.38% paired
+on four complete V2 pairs and +11.85% on two V3 pairs. The censored runs
+make these small subsets unsuitable for estimating the overall speedup.
+
+The separate 2 GiB single-stream mixed control used 35 ms sequential
+echo probes at ordinary timer slack. Paired speed improved 15.48%, CPU
+fell 9.02% and p99 fell 8.95%. There were 664 completed and 46 skipped
+probes on stock versus 617 and 54 on the final build. Most runs had fewer
+than 100 samples. Median loss was zero, but final block 5 reported 270
+lost packets and one congestion event in 1,515,816 transmitted datagrams.
+No measured control reported loss. The excluded control warm-up reported
+848. This test cannot establish a tail or loss improvement.
+
+At 24 ms and default timer slack, the first seven 128 MiB pairs gave
++1.42% speed and +7.45% CPU. A 14-pair check (seed 570) gave +2.29%
+and −2.88%. The combined 21-pair median changes were **+1.83% speed,
+−0.52% CPU** (14 speed wins, 11 CPU wins). The independent CPU medians
+were 3.341 → 3.407. This is weak evidence for any CPU change.
+
+At 80 ms the final version's paired clean cold and warm speeds changed
++0.05% and +10.15%. Combined CPU rose 2.46%. With 1% loss, paired cold
+and warm speeds changed −0.64% and +0.06% and CPU rose 3.51%. The small
+echo samples are unsuitable for p99 comparisons. The patch addresses
+delayed wakes, leaving Startup thresholds and random-loss exit policy
+unchanged. The native Windows comparison of A and the separate validation
+of the final version belong to the Riser coordinator.
+
+### Verification and artifacts
+
+Locked Linux release workspace tests passed (510 passed, six ignored).
+The separate ignored FIFO matrix passed. Workspace formatting and strict
+all-target release Clippy passed. The final socket binary includes the same
+pacer implementation as `0f0d9e00`. One comment and a unit test were added
+after building it and before the full verification suite. No OS timer
+changes in production, new unsafe code, controller switches or dependency
+changes. The ignored `target/coarse-pacer/` directory contains the runners,
+raw JSONL, test logs and patches. `candidate.patch` is A, and `bounded.patch`
+is the final pacer-only patch against `666ae7db` (SHA-256
+`e9098d51fc912f6b43f91cc549210ec44cc8d29a67d8eac8863013651fa0ddb4`).
+
+### Native Windows Server 2022 — candidate A only
+
+The Riser coordinator ran five shuffled cold blocks with a Windows Server
+2022 t3.xlarge SCM service sending 128 MiB to a Linux c7i.xlarge client,
+24 ms netem, no OS timer changes. Riser `b19dd29`, stock Quinn `666ae7db`
+versus `28758c78`. This run predates the stricter `0f0d9e00` credit lifetime
+and provides no native measurement of that change.
+
+Rechecked the 20 per-trial server binary hashes against the two recorded
+builds, the server's logged model version, the client's controller environment
+and both endpoints' path counters. All matched the assigned arms and all
+reported zero packet losses and congestion events. Nineteen transfers finished.
+In V3 block 4 the stock sender transferred 58.72 MiB before the 95 s timeout.
+Its 0.62 MiB/s measures partial progress. The candidate finished at 69.90 MiB/s.
+
+| Model | Stock → A completed | Early stagnant exits | MiB/s stock → A | C+S ms/MiB stock → A | Paired speed | Paired CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| V2 | 5 → 5 | 0 → 0 | 71.68 → 75.88 | 15.34 → 17.37 | −3.18% (2/5 wins) | +16.81% (2/5 wins) |
+| V3 | 4 → 5 | 2 → 0 | 79.38 → 91.86 | 14.47 → 13.93 | +18.29% (5/5 wins) | −9.98% (4/5 wins) |
+
+The table reproduces the harness convention of including partial progress
+and CPU per transferred MiB in the all-attempt medians. Each paired change
+is the median of the within-block percentage changes. On the four **completed
+V3 pairs**, A was 17.01% faster (4/4) and used 6.56% less combined CPU
+(3/4). Even excluding both early exits, V3 was faster in all three remaining
+pairs (+15.72% speed, −3.13% CPU). Those subsets are sensitivity checks.
+
+V2 server CPU increased from 13.31 to 15.26 ms/MiB (+21.04% paired).
+The higher independent V2 speed median hides a paired regression. Neither
+V2 arm collapsed here, so these five pairs cannot quantify a reduction in
+V2 failure rate. Keep the earlier ten V2 diagnostic attempts separate.
+V3 stock blocks 1 and 4 recorded 29,383 and 53,821 pacing wakes, including
+179 and 1,112 over 10 ms late. A recorded 1,096–1,351 wakes per V3 run
+and none over 10 ms late. This association alone does not establish a change
+in OS timer resolution.
+
+The coordinator supplied the local `b19dd29-win-24ms-pacer-ab.json`, SHA-256
+`01d8e7099c1174d357c8dc93dd065ccacb1285f4966353456cbf1ae8a405b7a3`.
+The stock and A server binary SHA-256 prefixes were `1f31c4479f` and
+`5ae917e3f7`. The candidate patch SHA-256 was
+`ff53959dcc96a8ccd3c29290762a788ee378cf9f36fcd26b7819eeba9d6d52ca`.
+
+### Native Windows Server 2022 — final bounded credit
+
+The coordinator reran the same Riser `b19dd29` comparison with `0f0d9e00`
+against `666ae7db`. The Windows Server 2022 t3.xlarge service sent a cold
+128 MiB transfer to a Linux c7i.xlarge client over 24 ms netem. Five shuffled
+blocks each contained both builds and both model versions. No OS timer
+adjustment. The pacer diff matches the tested `bounded.patch` SHA-256 above.
+
+Rechecked the two server binary hashes, logged server versions, client
+controller selections and both endpoints' zero loss and congestion counters
+in all 20 trials. All ten patched transfers completed without an early
+stagnant exit. Stock V2 completed all five. Stock V3 exited early three
+times and timed out twice. Both V3 timeouts ended at 95 s, with only 68.66
+and 65.88 MiB transferred in blocks 2 and 3.
+
+| Model | MiB/s stock → final | Combined ms/MiB stock → final | Paired speed | Paired CPU | Stock → final completed |
+|---|---:|---:|---:|---:|---:|
+| V2 | 95.71 → 106.17 | 11.23 → 11.35 | +11.31% (5/5 wins) | −6.64% (3/5 wins) | 5 → 5 |
+| V3 | 1.61 → 109.84 | 31.04 → 11.24 | 5/5 wins | −63.79% (4/5 wins) | 3 → 5 |
+
+As for A, the independent medians include partial progress, and paired
+changes use the median within-block percentage. V2's independent CPU
+median increased slightly despite the paired improvement. V2 server CPU
+medians were 9.03 → 9.40 ms/MiB, V3 20.26 → 9.52 ms/MiB. Three stock V2
+trials recorded wakes over 10 ms late, compared with none on the final build.
+
+The ratio of V3 medians reflects three stock collapses. Using only the
+three completed V3 pairs gives +37.52% speed and −23.60% combined CPU.
+In blocks 1 and 4, where neither sender collapsed, throughput went from
+100.24 to 116.62 MiB/s (+16.34%) and 73.82 to 101.52 MiB/s (+37.52%).
+CPU increased 4.17% in block 1 and decreased 23.60% in block 4. The small
+sample supports the pacing fix. It does not establish a preferred controller
+across paths or isolate the difference between A and the final build.
+
+The coordinator supplied `b19dd29-win-24ms-bounded-ab.json`, SHA-256
+`d9cff8f0a784691279b3dcf630dec2e31ef87b4bb3fdd260b91f8d6b3f1d296d`.
+Server binary SHA-256 prefixes were `b95eed8bc7` (stock) and
+`a3fc3e62cf` (final). No Windows production timer or controller setting changed.

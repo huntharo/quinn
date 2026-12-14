@@ -997,6 +997,7 @@ mod test {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
     proptest::proptest! {
         #[test]
         fn dedup_matches_received_set(
@@ -1216,6 +1217,7 @@ mod test {
 #[cfg(test)]
 mod loss_history_tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
     use proptest::prelude::*;
 
     #[test]
@@ -1243,6 +1245,7 @@ mod loss_history_tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     proptest! {
         #[test]
         fn loss_history_matches_full_scan(

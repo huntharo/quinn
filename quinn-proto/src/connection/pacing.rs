@@ -16,6 +16,8 @@ pub(super) struct Pacer {
     capacity: u64,
     last_window: u64,
     last_mtu: u16,
+    rate_waiting: bool,
+    draining_catch_up: bool,
     tokens: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
@@ -36,6 +38,8 @@ impl Pacer {
             capacity,
             last_window: window,
             last_mtu: mtu,
+            rate_waiting: false,
+            draining_catch_up: false,
             tokens: capacity,
             max_bytes_per_second,
             prev: now,
@@ -83,24 +87,33 @@ impl Pacer {
             .max(bytes);
         let elapsed = now.saturating_duration_since(self.prev);
         let refill = (elapsed.as_secs_f64() * rate as f64) as u64;
-        // A 1 ms timer can fire a tick late. Capping credit at the requested
-        // quantum would turn that delay into a lower delivery-rate sample,
-        // which then lowers the requested rate again on every filter rotation.
-        // Allow bounded catch-up while active. Bootstrap and long idle periods
-        // still start with one quantum. Invalidate the window-based cache.
-        let capacity = if self.last_window != 0 || refill > 5 * quantum {
+        // Coarse timers can deliver a 1 ms pacing wake a full tick late.
+        // Treating that as idle starves the sender and depresses subsequent
+        // delivery-rate samples. Only a pending wait can earn extra credit.
+        // Preserve excess only while draining that wake at the same timestamp.
+        // A later ACK or a rate cut must not refill an enlarged bucket.
+        let catch_up = self.rate_waiting && elapsed <= min_rtt;
+        let capacity = if self.last_window != 0
+            || (refill > 5 * quantum && (!catch_up || self.max_bytes_per_second.is_some()))
+        {
             quantum
         } else {
-            (4 * quantum)
-                .min(MAX_BURST_SIZE * u64::from(mtu))
-                .max(bytes)
+            let mut cap = 4 * quantum;
+            let draining = self.draining_catch_up && elapsed.is_zero();
+            if self.max_bytes_per_second.is_none() && (draining || (catch_up && refill > cap)) {
+                let horizon = (min_rtt / 2).min(Duration::from_millis(16));
+                cap = cap.max((horizon.as_secs_f64() * rate as f64) as u64);
+            }
+            cap.min(MAX_BURST_SIZE * u64::from(mtu)).max(bytes)
         };
         self.last_window = 0;
         self.tokens = self.tokens.saturating_add(refill).min(capacity);
+        self.draining_catch_up = self.tokens > 4 * quantum;
         if refill > 0 {
             self.prev = now;
         }
-        if self.tokens >= bytes {
+        self.rate_waiting = self.tokens < bytes;
+        if !self.rate_waiting {
             return None;
         }
         let ns = (u128::from(quantum - self.tokens) * 1_000_000_000).div_ceil(u128::from(rate));
@@ -127,6 +140,8 @@ impl Pacer {
             "zero-sized congestion control window is nonsense"
         );
 
+        self.rate_waiting = false;
+        self.draining_catch_up = false;
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
         if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
@@ -451,6 +466,91 @@ mod tests {
 #[cfg(test)]
 mod controller_rate_tests {
     use super::*;
+
+    #[test]
+    fn late_rate_wake_preserves_earned_credit() {
+        // 24 ms path, observed Windows Startup rate and two coarse wake intervals.
+        let t = Instant::now();
+        let rtt = Duration::from_micros(25_312);
+        let rate = 2_054_431;
+        let mtu = 1452;
+        let mut p = Pacer::new(rtt, 47_847, mtu, None, t);
+        let mut now = t;
+        let mut counts = Vec::new();
+        for us in [0, 7937, 15_625] {
+            now += Duration::from_micros(us);
+            let mut sent = 0;
+            while p.delay_at_rate(rate, mtu.into(), mtu, rtt, now).is_none() {
+                p.on_transmit(mtu);
+                sent += 1;
+                assert!(sent <= 18);
+            }
+            counts.push(sent);
+        }
+        // One quantum at bootstrap, then elapsed credit, capped at half an RTT.
+        assert_eq!(counts, [1, 11, 17]);
+    }
+
+    #[test]
+    fn rate_cut_does_not_turn_ordinary_tokens_into_catch_up() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(80);
+        let mut p = Pacer::new(rtt, 100_000, 1200, None, t);
+        let now = t + rtt;
+        assert_eq!(p.delay_at_rate(24_000_000, 1200, 1200, rtt, now), None);
+        p.on_transmit(1200);
+        // A rate reduction can leave more than four new quanta in the
+        // bucket even when no timer was late.
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, now), None);
+        assert_eq!(p.tokens, 4 * 1200);
+    }
+
+    #[test]
+    fn catch_up_credit_cannot_refill_on_the_next_ack() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(80);
+        let mut p = Pacer::new(rtt, 100_000, 1200, None, t);
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t), None);
+        p.on_transmit(1200);
+        assert!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t).is_some());
+        let late = t + Duration::from_millis(10);
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, late), None);
+        assert_eq!(p.tokens, 10 * 1200);
+        p.on_transmit(1200);
+        // The congestion window stopped the burst. Only another late
+        // pacing wake can earn more than the usual four quanta.
+        let ack = late + Duration::from_millis(2);
+        assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, ack), None);
+        assert_eq!(p.tokens, 4 * 1200);
+    }
+
+    #[test]
+    fn coarse_wake_credit_requires_an_active_wait() {
+        let t = Instant::now();
+        for (ms, wait, cap, elapsed, packets) in [
+            (80, false, None, 16, 1),
+            (80, true, None, 16, 16),
+            (80, true, None, 35, 16),
+            (24, true, None, 16, 12),
+            (24, true, None, 25, 1),
+            (80, true, Some(1_200_000), 16, 1),
+            (80, true, None, 1000, 1),
+        ] {
+            let rtt = Duration::from_millis(ms);
+            let mut p = Pacer::new(rtt, 100_000, 1200, cap, t);
+            assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t), None);
+            p.on_transmit(1200);
+            if wait {
+                assert!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t).is_some());
+            }
+            let now = t + Duration::from_millis(elapsed);
+            for _ in 0..packets {
+                assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, now), None);
+                p.on_transmit(1200);
+            }
+            assert!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, now).is_some());
+        }
+    }
 
     #[test]
     fn model_rate_respects_path_limit_and_caps_idle_credit() {
