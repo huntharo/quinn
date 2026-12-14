@@ -946,3 +946,955 @@ python3 -B bench/bbr_matrix.py cubic-loss 1 ./bins/old
 To rerun the mixed control use the same loopback binaries and `bench/transport_matrix.py` with scenario mixed, 512 MiB, probe interval 1 ms, payload 1452, zero worker threads and `--udp-buffer-mib 1`. Run both peers with `--bbr` only in the BBR arms. The research runs included additional rejected arms, so the retained-arm reproduction above changes the shuffle. Rejected patch fingerprints (Git blob hashes of the local diffs against `34a34f7a`, not published commits) are `bcc3232eac23e18c618d92438fe2c6a6a5c65a0e` for group, `cf3c3dd6de49b789d41df8286aaacaeb0bd37744` for end and `8bee12503d4f066588f38626764ab3d19eff7c35` for fair.
 
 **Verification.** Five new regression tests include one proptest over RTT sequences. All 23 focused BBR tests passed on each native platform, including the 14 existing Careful Resume tests. Locked workspace results were 458 passed and 5 ignored on macOS, 464 passed and 4 ignored on LinuxKit. Strict Clippy passed for all non-fuzz workspace targets on macOS, Linux and Windows GNU, with separate native fuzz checks. Windows was cross-checked only. The isolated draft passed 437 workspace tests with 5 ignored on macOS. Its lint check allowed the inherited `clippy::nonminimal_bool` on unchanged main. No such allowance was needed on the fork. All CPU reservations were released after the corresponding run.
+
+## December 13 model-based congestion experiments
+
+Source `1caf744d` on `perf/model-based-congestion`, based on `24bcb67c`. [Reproduction instructions and controller scope](docs/congestion.md). These measurements compare the controllers on the same transport revision. They do not isolate changes to default CUBIC from the previous release. All new model senders remain opt-in.
+
+### Regression evidence
+
+* `cf2138c9` reproduced a stale 12,000,000 B/s estimate after 30 rounds delivering 1,200,000 B/s. `583f7524` feeds eligible lower samples to the aging filter.
+* `ed0cd2e1` exposed a CUBIC fast-convergence origin of 7,140 B after reduction to 8,400 B and the ability to undo a later ECN reduction. `9ceafddf` fixes both. `79f68bcd` pauses the curve while the pipe is empty.
+* `6fcfe539` adds per-packet send history hooks and direct pacing. `dafc5da9` implements the experimental models. `fa5c3dd5` reproduced v1 drain-index advancement and a recovery floor below four packets after an MTU increase. `ed012858` fixes both.
+* In the first Linux clean run at `41d52e95`, two transfers finished and the third, v3, sent only about 15 MB of traffic after 50 seconds without qdisc drops. I stopped that private container. In a separate instrumented reproduction the sender requested 1,290,167 B/s while sampling about 650,000 B/s. `024f70bb` reproduced 51 sends against a budget of 101 when a 1 ms refill woke every 2 ms. `1caf744d` separates wakeup quantum from bounded catch-up capacity. The test now sends 101 packets. The stopped trial is excluded from the completed matrix below.
+
+### Linux netem
+
+LinuxKit arm64, four-vCPU container, private IPv4 loopback, 1,500 B interface MTU and 1,452 B QUIC payload limit. Tokio current-thread processes with 4 MiB requested socket buffers, 8 MiB stream credit, GSO disabled. Each arm starts with 14,520 B. Each cell is the median of three 64 MiB transfers in shuffled blocks with 40 ms delay each way, unshaped rate, 50,000-packet netem queue, and either no injected loss or 1% random bidirectional loss. The 24 timed transfers completed with zero UDP receive overruns. These are emulated paths on one host. The physical cross-region results elsewhere in this ledger concern different code.
+
+Combined CPU includes both processes. User and system columns are ms/MiB, RSS is peak MiB per process, and lost is the sender's declared packet loss. Metrics are independent medians and can differ from the sum of displayed components.
+
+#### clean, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS | overruns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| legacy | 39.543 | 4.926 | 2.518 | 2.409 | 1.000 | 12.473 | 12.473 | 0.000 |
+| v1 | 42.820 | 5.596 | 2.948 | 2.560 | 0.000 | 12.473 | 12.473 | 0.000 |
+| v2 | 43.088 | 5.357 | 2.763 | 2.515 | 0.000 | 12.473 | 12.473 | 0.000 |
+| v3 | 42.905 | 5.584 | 3.175 | 2.392 | 0.000 | 12.473 | 12.473 | 0.000 |
+
+#### loss, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS | overruns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| legacy | 25.344 | 7.061 | 3.916 | 3.145 | 508.000 | 20.574 | 12.473 | 0.000 |
+| v1 | 25.519 | 7.562 | 4.114 | 3.553 | 485.000 | 21.973 | 12.473 | 0.000 |
+| v2 | 25.317 | 7.159 | 3.932 | 3.401 | 465.000 | 20.695 | 12.473 | 0.000 |
+| v3 | 25.458 | 7.724 | 4.208 | 3.494 | 469.000 | 23.129 | 12.473 | 0.000 |
+
+All three models improved clean median throughput by 8–9% with 9–14% more CPU per MiB. With loss, the v2 trials were 10.42, 25.68 and 25.32 MiB/s. The median hides a substantial slow run. No general loss advantage is established. CUBIC is in the simulation and macOS comparisons only.
+
+### macOS IPv4 loopback
+
+Seven shuffled blocks after one warm-up block, seed 569, current-thread Tokio on both peers, fast Apple path, default ACK policy, 105 completed trials. The mixed case schedules a round trip every 2 ms and records skipped intervals. p50 and p99 are medians of per-transfer percentiles. The loss relay discards every hundredth datagram in the server-to-client direction. CPU covers both peers and excludes the relay. The earlier pre-fix screen at `775fa437` gave mixed p99 of 5.144 ms for legacy and 1.636 ms for the new v1. The following numbers supersede that screen.
+
+#### bulk, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cubic | 317.612 | 6.221 | 1.173 | 5.047 | 0.000 | 10.250 | 9.875 |
+| legacy | 316.334 | 6.233 | 1.173 | 5.061 | 0.000 | 10.562 | 9.891 |
+| v1 | 321.534 | 6.297 | 1.194 | 5.114 | 0.000 | 9.781 | 9.703 |
+| v2 | 316.627 | 6.365 | 1.224 | 5.148 | 0.000 | 9.938 | 9.766 |
+| v3 | 312.942 | 6.422 | 1.231 | 5.193 | 0.000 | 10.016 | 9.797 |
+
+#### loss, 1452 B, 8 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cubic | 118.898 | 14.234 | 3.292 | 10.941 | 59.000 | 8.891 | 9.688 |
+| legacy | 123.601 | 14.407 | 3.283 | 11.113 | 59.000 | 9.469 | 9.703 |
+| v1 | 125.939 | 14.679 | 3.419 | 11.269 | 59.000 | 8.953 | 9.672 |
+| v2 | 99.127 | 14.200 | 3.554 | 10.645 | 59.000 | 8.859 | 9.688 |
+| v3 | 115.728 | 13.991 | 3.346 | 10.610 | 59.000 | 8.953 | 9.703 |
+
+#### mixed, 1452 B, 64 MiB
+
+| Controller | MiB/s | ms/MiB | user | system | server lost | client RSS | server RSS | p50 ms | p99 ms | missed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cubic | 312.523 | 6.317 | 1.208 | 5.110 | 0.000 | 10.547 | 9.938 | 2.632 | 3.837 | 45.000 |
+| legacy | 316.117 | 6.284 | 1.204 | 5.079 | 0.000 | 10.359 | 9.938 | 2.322 | 3.749 | 39.000 |
+| v1 | 304.762 | 6.562 | 1.258 | 5.305 | 0.000 | 9.859 | 9.750 | 0.932 | 1.349 | 0.000 |
+| v2 | 317.085 | 6.365 | 1.222 | 5.137 | 0.000 | 9.875 | 9.766 | 1.067 | 1.866 | 0.000 |
+| v3 | 307.062 | 6.510 | 1.252 | 5.268 | 0.000 | 10.047 | 9.734 | 0.875 | 1.608 | 0.000 |
+
+V1 cut mixed p99 by 64% relative to legacy BBR with 3.6% less mixed throughput and 4.4% higher mixed CPU. V2 kept mixed throughput but lost 19.8% of relay throughput. V3 also lost relay throughput. No default switch is justified by this matrix.
+
+### Virtual link matrix
+
+Four MiB per transfer. Each direction serializes at 100 Mb/s with 100 ms of FIFO backlog. Short uses 12 ms propagation RTT. Other paths use 80 ms. Loss independently drops 1% per direction after serialization. Step cuts the link to 10 Mb/s after 1 MiB of wire bytes per direction. The final two replays matched all displayed throughputs and drop counts. CUBIC step completion times differed by 28 µs. The matrix is a seeded experiment with a virtual clock, so throughput reflects the simulated path.
+
+| Sender | Short MiB/s | Clean MiB/s | Loss MiB/s | Step MiB/s | Step queue drops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CUBIC | 10.512 | 4.798 | 0.193 | 1.265 | 1550 |
+| Legacy BBR | 10.514 | 4.879 | 4.418 | 1.269 | 3509 |
+| Model v1 | 10.317 | 4.688 | 3.693 | 1.256 | 3516 |
+| Model v2 | 10.250 | 4.685 | 3.689 | 1.257 | 817 |
+| Model v3 | 10.216 | 4.640 | 3.682 | 1.253 | 869 |
+
+The short CUBIC run overflowed the queue 518 times. Other short runs and all clean runs had zero drops. Each lossy run dropped 51 packets across the two directions and declared 36 server packets lost. The modern models gave up throughput on this short lossy transfer but substantially limited drops during the capacity step.
+
+### Validation
+
+* Locked workspace tests passed on macOS (481 passed, 6 ignored) and Linux (487 passed, 5 ignored). Strict workspace Clippy passed on both, including separate fuzz checks. The Windows GNU cross-check passed with fuzz excluded. The extended matrix also ran explicitly.
+* After separating ECN-only feedback in the property generator and matching the native-only proptest dependency, the macOS protocol suite passed again with 4,096 cases per property (413 tests passed, one extended matrix ignored), as did strict protocol Clippy and formatting. No Windows or Wasm runtime tests were performed.
+* LLVM line coverage with the regular protocol library tests, excluding test modules and test-only seeding, was 436/444 (98.20%) for legacy BBR's main module, 57/62 for its sampler, 60/60 for the shared max filter, 428/439 (97.49%) for the three models together, 62/63 for the new delivery sampler and 175/190 (92.11%) for CUBIC. The earlier local source audit measured 64/402 for upstream BBR at `b209d0c6` and 424/444 for the fork at `24bcb67c`. Shared line coverage does not show which version exercised a line.
+* The controller suite still needs competing flows, migration with pending delivery records, wider bandwidth and RTT sweeps, loss-seed distributions and physical WAN testing. No comparison here establishes full BBR draft conformance or a CPU advantage over TCP.
+
+## December 13 sent history and ACK cost
+
+The reference is `2d913afc`. Fork PRs 1–6 were reviewed against this revision. Their Linux GSO cap, ceiling-first option, Windows UDP changes, startup byte comparison, minimum RTT clock and target-window arithmetic were already included. No duplicate cherry-picks were necessary.
+
+### Profile and locality
+
+LinuxKit arm64, two v1 processes, 1,452 B, 1,536 MiB, four-vCPU container. Software CPU-clock sampling at 997 Hz with DWARF stacks put 5.62% of server samples in sent-packet insertion, 1.53% in a B-tree node operation, 1.24% in PacketSpace::take and 0.86% in B-tree removal. The AES-GCM encryption kernel accounted for 21.45%. The client sampled at 20.75% in the decryption kernel. Separate macOS wall-clock samples put 1,057 sender stacks in sendmsg_x. Waiting in kevent contributes wall time and cannot be interpreted as process CPU. Hardware events including cache misses and cycles were unavailable in the Linux VM.
+
+The old index searches a B-tree for almost every send and ACK. At `53fdfd15`, the dense suffix uses a deque indexed by the distance from its first packet. Only the sparse prefix uses the tree. Up to 32 absent slots may be walked across the entire suffix. A gap that cannot fit this bound moves existing entries to the tree without allocating for the gap. A packet can move into the tree at most once. A Bloom filter would add work on the common successful lookup. The direct index answers membership exactly.
+
+One separate 256 MiB allocation trace per binary counted 32,287 to 1,984 sender malloc/calloc/realloc calls, 42,699,296 to 3,837,995 cumulative requested bytes. These include startup, vary with losses and do not measure live memory. The traced transfers declared 404 and 1,887 sender losses. Timing from these traces is excluded.
+
+Cachegrind 3.19, simulated 32 KiB 8-way L1 and 4 MiB 16-way last-level cache, 64-byte lines, Linux arm64 release. Each process includes harness startup, 65,536 insertions, range walks in groups of 16 and 65,536 ordered removals. Left is the B-tree at `1a601a4d`, right is the dense suffix at `53fdfd15`. Each packet record is 104 bytes on this target. Reproduce by building the protocol library tests in release mode, then running the test executable under Cachegrind with `FLIGHT=256`, `512` and `1024` and arguments `flight_workload --ignored --nocapture`.
+
+| Flight | Instructions | Data references | L1 data misses | Last-level data misses |
+|---:|---:|---:|---:|---:|
+| 256 | 60,433,262 → 18,862,744 | 34,314,289 → 13,131,785 | 339,585 → 23,962 | 12,963 → 12,543 |
+| 512 | 63,475,833 → 18,863,670 | 34,789,895 → 13,131,096 | 363,257 → 222,260 | 13,801 → 12,928 |
+| 1,024 | 67,264,894 → 19,628,270 | 35,449,912 → 13,761,582 | 372,861 → 339,616 | 15,507 → 17,246 |
+
+At 1,024 packets, simulated last-level misses rose 11.2%. The deque releases excess capacity when utilization drops below one eighth above a 512-slot capacity, so this workload can repeat shrink and regrowth. Simulated misses are specific to the trace and cache configuration.
+
+### Correctness
+
+* `ba0825d0` failed when one of two adjacent packets lost its ECN mark. `067bf8de` counts newly acknowledged packets for ECN validation. One range used to count as one packet.
+* A stateful oracle compared lookup, removal, ordered traversal and bytes-in-flight presence to an independent ordered map over 4,096 generated histories with skips, large gaps and out-of-order removals. A persistent old packet cannot force allocating the entire packet-number span.
+* `a838806e` intersects descending ACK blocks in append order, then emits ascending packet callbacks. The old vector inserted each disjoint block at the front, moving 496, 2,016 and 8,128 existing runs for 32, 64 and 128 separated blocks respectively. These are analytical counts. The new collector shifts zero preceding runs on insertion, apart from vector growth. All 4,096 six-position retained/acknowledged combinations were checked along with a large sparse gap.
+* `4ecc0d5b` reproduced a delivery sampler retaining capacity for 65,536 records after a flight drained to 64. `f5533592` reduces the capacity to 128 in that case and checks a reordered delivery still works. The 20-case virtual link matrix matched the pre-change CSV including delivery time, throughput and packet loss.
+
+### Paired transfer results
+
+`base` is the saved release binary from `2d913afc`, `ring` is `53fdfd15` including the ECN fix, and `final` is `f5533592` including descending ACK collection and memory release. Equal starting windows of 14,520 bytes, fixed 1,452-byte QUIC payload limit, current-thread Tokio, separate IPv4 processes and default ACK policy. All timings used full CPU reservations. Seven measured blocks per loopback case after one discarded warm-up, random order seed 569. Medians and inclusive interquartile range. Combined user and system CPU in ms/MiB exclude the relay. Paired CPU is the median percentage change within blocks against base, with strict wins counted per block. Lost is sender-declared packets. Peak RSS is MiB per client and server. Mixed probes every 2 ms, p50 and p99 in milliseconds, missed counts skipped intervals.
+
+Linux used a four-vCPU arm64 container with 1 MiB requested socket buffers and 256 MiB bulk/mixed or 32 MiB relay transfers. macOS used the fast Apple feature, stock buffers and 96 MiB bulk/mixed or 12 MiB relay transfers. The relay deliberately drops every hundredth server datagram but can also overflow. For example, baseline Linux v1 had 1,878–6,604 sender-declared losses over 32 MiB. This is a load test of the relay path. Use netem to assess controlled loss.
+
+To replay the loopback matrix, save each release binary outside the Cargo output directory before rebuilding. Run the following in the target environment with the binaries named by arm. Use only base and final on macOS and remove the buffer flag there. For Linux netem in an isolated namespace, use the [controller suite](docs/congestion.md) with `wan 6 base-linux final-linux --controllers v1 --mib 64` and discard round 1.
+
+```sh
+set --
+for arm in base ring final
+do
+    for cc in v1 v3 cubic
+    do
+        set -- "$@" --variant "$arm-$cc" "./$arm" 0 default \
+            --controller "$arm-$cc" "$cc" --udp-buffer-mib "$arm-$cc" 1
+    done
+done
+python3 bench/transport_matrix.py "$@" --mtu 1452 --rounds 7 --mib 256 --loss-mib 32 --timeout 12
+```
+
+#### LinuxKit loopback
+
+| CC | Case | Revision | MiB/s | CPU [IQR] | User / sys | Paired CPU | Wins | Lost | RSS C / S | p50 / p99 | Missed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cubic | bulk | base | 1642.49 | 1.161 [1.137–1.166] | 0.919 / 0.224 | — | — | 0 | 12.11 / 12.11 | — | — |
+| cubic | bulk | ring | 1656.62 | 1.137 [1.096–1.143] | 0.912 / 0.210 | -2.35% | 6/7 | 0 | 12.11 / 12.11 | — | — |
+| cubic | bulk | final | 1723.94 | 1.103 [1.092–1.132] | 0.922 / 0.192 | -3.06% | 7/7 | 0 | 12.11 / 12.11 | — | — |
+| cubic | loss | base | 296.53 | 3.173 [3.126–3.378] | 1.909 / 1.418 | — | — | 238 | 12.11 / 12.11 | — | — |
+| cubic | loss | ring | 340.50 | 2.990 [2.901–3.161] | 1.614 / 1.460 | -3.19% | 5/7 | 238 | 12.11 / 12.11 | — | — |
+| cubic | loss | final | 342.44 | 2.922 [2.772–3.122] | 1.748 / 1.325 | -10.54% | 6/7 | 238 | 12.11 / 12.11 | — | — |
+| cubic | mixed | base | 1697.61 | 1.147 [1.118–1.167] | 0.954 / 0.187 | — | — | 0 | 12.11 / 12.11 | 1.139 / 2.876 | 3 |
+| cubic | mixed | ring | 1717.54 | 1.095 [1.083–1.124] | 0.890 / 0.197 | -3.41% | 5/7 | 0 | 12.11 / 12.11 | 1.137 / 2.370 | 1 |
+| cubic | mixed | final | 1699.99 | 1.125 [1.106–1.136] | 0.927 / 0.197 | -0.78% | 5/7 | 0 | 12.11 / 12.11 | 1.255 / 2.810 | 2 |
+| v1 | bulk | base | 1253.28 | 1.170 [1.160–1.221] | 0.965 / 0.218 | — | — | 0 | 12.11 / 12.11 | — | — |
+| v1 | bulk | ring | 1534.91 | 1.112 [1.104–1.145] | 0.906 / 0.213 | -4.56% | 7/7 | 0 | 12.11 / 12.11 | — | — |
+| v1 | bulk | final | 1579.94 | 1.112 [1.110–1.120] | 0.908 / 0.218 | -5.00% | 6/7 | 0 | 12.11 / 12.11 | — | — |
+| v1 | loss | base | 506.00 | 2.319 [2.283–2.363] | 1.512 / 0.832 | — | — | 5594 | 12.11 / 12.11 | — | — |
+| v1 | loss | ring | 523.88 | 2.349 [2.325–2.507] | 1.558 / 0.883 | +2.13% | 3/7 | 4051 | 12.11 / 12.11 | — | — |
+| v1 | loss | final | 585.45 | 2.384 [2.298–2.619] | 1.546 / 0.823 | +3.40% | 3/7 | 3383 | 12.11 / 12.11 | — | — |
+| v1 | mixed | base | 1344.11 | 1.155 [1.144–1.188] | 0.931 / 0.216 | — | — | 0 | 12.11 / 12.11 | 0.738 / 1.970 | 1 |
+| v1 | mixed | ring | 1297.39 | 1.143 [1.120–1.150] | 0.904 / 0.251 | -1.60% | 5/7 | 0 | 12.11 / 12.11 | 0.894 / 2.205 | 2 |
+| v1 | mixed | final | 1695.53 | 1.115 [1.105–1.182] | 0.922 / 0.206 | -3.47% | 4/7 | 0 | 12.11 / 12.11 | 1.021 / 2.019 | 1 |
+| v3 | bulk | base | 1410.54 | 1.196 [1.119–1.203] | 0.962 / 0.213 | — | — | 0 | 12.11 / 12.11 | — | — |
+| v3 | bulk | ring | 1475.51 | 1.125 [1.081–1.170] | 0.909 / 0.208 | -0.46% | 5/7 | 0 | 12.11 / 12.11 | — | — |
+| v3 | bulk | final | 1390.05 | 1.121 [1.089–1.139] | 0.885 / 0.224 | -1.98% | 5/7 | 0 | 12.11 / 12.11 | — | — |
+| v3 | loss | base | 326.05 | 2.829 [2.731–3.133] | 1.743 / 1.158 | — | — | 308 | 12.11 / 12.11 | — | — |
+| v3 | loss | ring | 336.83 | 2.894 [2.795–2.963] | 1.618 / 1.177 | -1.38% | 4/7 | 292 | 12.11 / 12.11 | — | — |
+| v3 | loss | final | 277.73 | 3.165 [2.925–3.290] | 1.778 / 1.436 | +5.93% | 3/7 | 238 | 12.11 / 12.11 | — | — |
+| v3 | mixed | base | 1320.94 | 1.163 [1.158–1.205] | 0.962 / 0.212 | — | — | 0 | 12.11 / 12.11 | 1.194 / 2.406 | 5 |
+| v3 | mixed | ring | 1573.40 | 1.115 [1.105–1.132] | 0.916 / 0.210 | -4.60% | 6/7 | 0 | 12.11 / 12.11 | 0.908 / 1.929 | 0 |
+| v3 | mixed | final | 1523.15 | 1.129 [1.104–1.151] | 0.909 / 0.204 | -1.79% | 6/7 | 0 | 12.11 / 12.11 | 0.697 / 1.741 | 0 |
+
+#### macOS loopback
+
+| CC | Case | Revision | MiB/s | CPU [IQR] | User / sys | Paired CPU | Wins | Lost | RSS C / S | p50 / p99 | Missed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cubic | bulk | base | 322.97 | 6.066 [6.026–6.617] | 1.131 / 4.935 | — | — | 0 | 10.20 / 9.91 | — | — |
+| cubic | bulk | final | 333.77 | 5.950 [5.890–6.199] | 1.061 / 4.898 | -2.45% | 5/7 | 0 | 10.34 / 9.95 | — | — |
+| cubic | loss | base | 122.60 | 13.602 [13.456–14.333] | 2.977 / 10.626 | — | — | 89 | 8.92 / 9.69 | — | — |
+| cubic | loss | final | 120.42 | 13.532 [13.426–13.735] | 2.938 / 10.548 | -0.95% | 5/7 | 89 | 8.94 / 9.64 | — | — |
+| cubic | mixed | base | 321.77 | 6.096 [5.990–6.968] | 1.128 / 4.968 | — | — | 0 | 10.59 / 9.98 | 2.374 / 4.262 | 61 |
+| cubic | mixed | final | 307.44 | 6.332 [6.027–6.504] | 1.120 / 5.212 | -1.06% | 4/7 | 0 | 10.56 / 10.09 | 2.434 / 4.455 | 63 |
+| v1 | bulk | base | 317.91 | 6.229 [6.155–6.518] | 1.168 / 5.060 | — | — | 0 | 9.97 / 9.84 | — | — |
+| v1 | bulk | final | 317.15 | 6.192 [6.130–6.281] | 1.127 / 5.069 | -1.71% | 6/7 | 0 | 10.00 / 9.80 | — | — |
+| v1 | loss | base | 130.97 | 13.808 [13.641–14.302] | 2.968 / 10.785 | — | — | 89 | 8.92 / 9.66 | — | — |
+| v1 | loss | final | 131.92 | 13.557 [13.529–14.108] | 2.903 / 10.651 | +0.27% | 3/7 | 89 | 8.98 / 9.64 | — | — |
+| v1 | mixed | base | 314.84 | 6.272 [6.072–6.805] | 1.178 / 5.095 | — | — | 0 | 10.06 / 9.84 | 1.046 / 2.472 | 8 |
+| v1 | mixed | final | 321.07 | 6.172 [6.110–6.337] | 1.129 / 5.044 | -3.70% | 4/7 | 0 | 10.11 / 9.89 | 0.978 / 2.622 | 11 |
+| v3 | bulk | base | 314.60 | 6.310 [6.254–6.410] | 1.191 / 5.142 | — | — | 0 | 9.94 / 9.86 | — | — |
+| v3 | bulk | final | 323.60 | 6.142 [6.088–6.954] | 1.116 / 5.026 | -0.96% | 5/7 | 0 | 10.09 / 9.84 | — | — |
+| v3 | loss | base | 100.59 | 13.800 [13.365–14.054] | 3.140 / 10.613 | — | — | 89 | 8.98 / 9.66 | — | — |
+| v3 | loss | final | 106.40 | 13.601 [13.278–15.664] | 3.059 / 10.542 | -0.85% | 4/7 | 89 | 8.94 / 9.59 | — | — |
+| v3 | mixed | base | 321.75 | 6.200 [6.153–6.924] | 1.161 / 5.048 | — | — | 0 | 9.81 / 9.86 | 1.071 / 2.233 | 9 |
+| v3 | mixed | final | 316.72 | 6.261 [6.085–6.399] | 1.127 / 5.133 | -2.67% | 5/7 | 0 | 10.06 / 9.86 | 0.965 / 2.074 | 3 |
+
+The Linux model v1 bulk CPU improvement was mostly userspace. Median user CPU fell from 0.965 to 0.908 ms/MiB while system CPU stayed at 0.218. Server UDP send calls barely changed (75.55 to 75.75 per MiB). V1 mixed p99 moved from 1.970 to 2.019 ms on Linux and 2.472 to 2.622 ms on macOS. Linux v3 relay throughput fell from 326.05 to 277.73 MiB/s. This regressed despite fewer declared losses. macOS v1 bulk remained kernel dominated, at 5.069 system ms/MiB of 6.192 combined.
+
+To check short-transfer tail noise, repeat just mixed CUBIC and v1 with seed 2571 and seven new shuffled blocks of 1,024 MiB on Linux and 256 MiB on macOS. Linux v1 paired CPU dropped 8.8% and median p99 improved. The longer macOS v1 run still had slightly worse p99. Longer macOS CUBIC showed a 5.33% paired CPU increase despite lower p99. This does not establish a general latency improvement.
+
+#### LinuxKit mixed follow-up
+
+| CC | Case | Revision | MiB/s | CPU [IQR] | User / sys | Paired CPU | Wins | Lost | RSS C / S | p50 / p99 | Missed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cubic | mixed | base | 1626.25 | 1.184 [1.168–1.224] | 0.974 / 0.209 | — | — | 0 | 11.99 / 11.99 | 0.777 / 2.236 | 5 |
+| cubic | mixed | final | 1646.94 | 1.173 [1.147–1.192] | 0.963 / 0.202 | -0.92% | 4/7 | 0 | 11.99 / 11.99 | 1.078 / 2.016 | 4 |
+| v1 | mixed | base | 1152.94 | 1.243 [1.177–1.523] | 1.024 / 0.229 | — | — | 0 | 11.99 / 11.99 | 0.962 / 2.821 | 36 |
+| v1 | mixed | final | 1236.05 | 1.150 [1.113–1.186] | 0.936 / 0.208 | -8.80% | 5/7 | 0 | 11.99 / 11.99 | 1.078 / 2.139 | 6 |
+
+#### macOS mixed follow-up
+
+| CC | Case | Revision | MiB/s | CPU [IQR] | User / sys | Paired CPU | Wins | Lost | RSS C / S | p50 / p99 | Missed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| cubic | mixed | base | 281.01 | 6.773 [6.665–7.686] | 1.205 / 5.570 | — | — | 0 | 11.22 / 9.98 | 2.885 / 6.228 | 225 |
+| cubic | mixed | final | 259.48 | 7.257 [6.569–7.557] | 1.213 / 6.045 | +5.33% | 2/7 | 0 | 11.03 / 10.25 | 3.240 / 5.808 | 260 |
+| v1 | mixed | base | 282.38 | 6.759 [6.616–7.110] | 1.235 / 5.523 | — | — | 0 | 10.70 / 10.00 | 1.243 / 2.973 | 64 |
+| v1 | mixed | final | 288.81 | 6.672 [6.655–6.800] | 1.188 / 5.486 | -4.18% | 4/7 | 0 | 10.78 / 9.97 | 1.275 / 3.049 | 66 |
+
+The following comparison uses 64 MiB over 80 ms emulated RTT (40 ms each direction, either clean or 1% unseeded random loss), four-vCPU container, IPv4 private loopback, 4 MiB requested buffers, 8 MiB stream window and segmentation off. Five measured blocks after one warm-up, zero UDP receive overruns. V1 clean sender I/O increased to about 740 calls/MiB compared with about 76 on GSO loopback. Sender packet loss counts differed between arms, and CPU rose in all five unseeded loss pairs.
+
+#### Linux netem
+
+| CC | Case | Revision | MiB/s | CPU [IQR] | User / sys | Paired CPU | Wins | Lost | RSS C / S | p50 / p99 | Missed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v1 | clean | base | 42.88 | 5.359 [5.146–5.399] | 2.797 / 2.526 | — | — | 0 | 12.46 / 12.46 | — | — |
+| v1 | clean | final | 42.00 | 5.209 [4.924–5.433] | 2.665 / 2.350 | -0.02% | 3/5 | 3 | 12.46 / 12.46 | — | — |
+| v1 | loss | base | 26.22 | 6.676 [6.569–6.701] | 3.415 / 3.206 | — | — | 478 | 22.19 / 12.46 | — | — |
+| v1 | loss | final | 25.07 | 7.228 [7.122–7.314] | 3.652 / 3.470 | +9.59% | 0/5 | 533 | 25.71 / 12.46 | — | — |
+
+A follow-up added `wan-loss` and `--loss-seed`. The same configuration ran with iproute2 6.15.0, a shared kernel random sequence within each block, three shuffled arms and 64 MiB per transfer. Discard seed 569 and compare seeds 570–576. The runner verifies each seed with the kernel. Across forward and reverse traffic the queue dropped 483–547 packets in the measured runs, with no UDP receive overruns. A common random sequence still does not identify identical lost packets because the ACK and data packet order can vary.
+
+#### Linux netem with paired loss seeds
+
+| CC | Case | Revision | MiB/s | CPU [IQR] | User / sys | Paired CPU | Wins | Lost | RSS C / S | p50 / p99 | Missed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| v1 | loss | base | 25.88 | 7.355 [7.154–7.571] | 4.021 / 3.463 | — | — | 483 | 20.36 / 12.60 | — | — |
+| v1 | loss | ring | 25.86 | 7.166 [7.024–7.462] | 3.704 / 3.620 | -4.24% | 4/7 | 494 | 21.93 / 12.60 | — | — |
+| v1 | loss | final | 25.50 | 7.294 [7.257–7.315] | 3.714 / 3.527 | -1.18% | 4/7 | 483 | 22.42 / 12.60 | — | — |
+
+Final v1 won four of seven paired CPU comparisons under seeded loss. Median throughput slipped 1.5%, and median client peak RSS rose 2.06 MiB. The seeded follow-up did not reproduce the 9.59% unseeded CPU regression. Neither run demonstrates a reliable lossy WAN gain. The strongest evidence is reduced sender work and Linux loopback bulk CPU. macOS is still dominated by kernel I/O. No physical WAN or Windows runtime comparison was run for these changes.
+
+#### Observed combined CPU ranges for model v1
+
+All entries are min–max ms/MiB across measured rounds. The tables above give medians, interquartile ranges and paired wins.
+
+| Path | Scenario | Base | Final |
+|---|---|---:|---:|
+| LinuxKit | bulk | 1.114–1.410 | 1.069–1.185 |
+| LinuxKit | loss | 2.248–2.490 | 2.037–2.696 |
+| LinuxKit | mixed | 1.097–1.237 | 1.094–1.371 |
+| macOS | bulk | 6.034–9.606 | 6.046–6.567 |
+| macOS | loss | 13.097–18.839 | 13.265–16.068 |
+| macOS | mixed | 5.983–8.471 | 5.982–6.882 |
+| LinuxKit long | mixed | 1.126–1.648 | 1.085–1.400 |
+| macOS long | mixed | 6.574–7.515 | 6.476–6.869 |
+| netem | clean | 4.662–5.434 | 4.759–5.464 |
+| netem | loss | 6.054–7.194 | 6.978–7.317 |
+| netem seeded | loss | 6.891–7.865 | 6.915–7.464 |
+
+#### Verification
+
+Locked workspace tests passed on macOS (486 passed, 7 ignored) and Linux (492 passed, 6 ignored). The extended virtual path matrix and cache workload ran separately. Strict workspace Clippy passed on macOS and Linux with separate fuzz checks. Windows GNU cross-Clippy passed excluding fuzz. No new unsafe blocks. The branch retains the default controller selection.
+
+## December 13 follow-up on ACK locality and stale observations
+
+### Cache experiment
+
+Each Linux arm64 release test inserts 65,536 packets and processes ACKs in groups of 16. The test now calls the production ACK intersection and removes the resulting packet numbers. This changes the trace from the earlier range-only profile. Compare columns within this experiment. The three columns in each cell are the original ACK walk, the bounds shortcut, then the shortcut with 96-byte records.
+
+| Flight | Instructions | Data references | L1 data misses | Last-level data misses |
+|---:|---:|---:|---:|---:|
+| 256 | 20,807,005 → 17,350,102 → 17,613,862 | 13,513,858 → 12,543,546 → 12,216,484 | 24,034 → 24,066 → 16,339 | 12,585 → 12,619 → 12,594 |
+| 512 | 20,807,403 → 17,350,389 → 17,613,877 | 13,513,466 → 12,542,907 → 12,215,708 | 222,186 → 230,759 → 214,272 | 12,969 → 13,034 → 12,977 |
+| 1,024 | 21,569,929 → 17,962,015 → 18,182,379 | 14,144,661 → 13,123,633 → 12,753,248 | 339,842 → 347,007 → 314,581 | 17,287 → 17,446 → 17,055 |
+
+* The baseline uses production code from `07aa3853` plus the new test trace in `1ac82068`. The subsequent builds include the BBR fixes below, which the fixed-work test does not invoke. Counts include test harness startup.
+* `5e7a5a3e` clips the ACK interval against the contiguous suffix. It falls back to exact iteration if any holes exist or the range could touch a sparse prefix. The exhaustive six-slot oracle covers all 8,192 presence/ACK mask and storage combinations. No probabilistic membership test is needed.
+* `c87005b0` stores the exclusive end of the highest ACK range as an optional nonzero integer. This preserves packet zero, fits the full 62-bit packet number space and reduces each sent record from 104 to 96 bytes. Tests include arrivals above the acknowledged range.
+* The shortcut alone lowered instructions but increased simulated L1 misses at 512 and 1,024 packets. Packing adds some instructions back. Together the changes lowered data references by 9.6–9.8% and simulated L1 misses by 32.0%, 3.6% and 7.4% respectively. Last-level misses increased by nine and eight in the two smaller traces and fell by 232 in the largest. These simulated counts cannot establish a hardware cache miss rate or a transfer time improvement.
+
+Reproduce in the Linux guest with Cachegrind 3.19. Set `test_bin` to the executable printed by Cargo.
+
+```sh
+cargo test --release --locked -p quinn-proto --lib --no-run
+for n in 256 512 1024; do
+  FLIGHT=$n RUST_TEST_THREADS=1 valgrind --tool=cachegrind \
+    --I1=32768,8,64 --D1=32768,8,64 --LL=4194304,16,64 \
+    "$test_bin" flight_workload --ignored --nocapture
+done
+```
+
+### Regressions reproduced before fixes
+
+* `ec4e70d5` failed after loss of an app-limited tail with zero prior bytes in flight. The next busy flight inherited the old delivery watermark. `a4e7b970` clears it at zero inflight and still marks a new app-limited send. Tests also cover 1,200 B and 1 MiB prior flights.
+* `bf4d357e` let a reordered ACK from before ProbeRTT inflate a 30 ms minimum to 140 ms. `d99e8531` records the last delivery ID when the pipe reaches the probe window. Only an RTT from a later send can rebase the estimate. The timer and a fresh sample are both required for exit. All three model versions also accept a genuine change to 110 ms.
+* `9ccd968f` exposed two Apple failures. An empty datagram panicked and a queued batch sent through the fallback merged 5, 5 and 3 bytes into one 13-byte datagram. `60025625` preserves boundaries and ECN over IPv4 and IPv6, rejects zero segment sizes and oversized batches, and encodes the shared control data once per fast send. This reduces control storage from 32 × 128 B to 128 B per batch. It leaves receive buffer initialization intact.
+* [XNU sendmsg_x](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c#L1896-L1965) can report a successful prefix. A deterministic short-send test exercises suffix retries and backpressure. A blocked first send returns WouldBlock. After partial progress, a blocked suffix returns WriteZero so the caller will not replay the prefix. Quinn logs the send error and relies on normal loss recovery for any unsent packets. No rate of partial sends was measured.
+
+Validation of `c87005b0` used four CPU slots, locked dependencies, four build jobs and four test threads. macOS workspace tests passed 490 with seven ignored. LinuxKit passed 496 with six ignored. The Apple fast feature passed 20 UDP tests with one ignored. The protocol library passed 422 with two ignored under `PROPTEST_CASES=4096`. Strict all-target Clippy passed on macOS and Linux including separate fuzz checks, for the Apple UDP feature, and for Windows GNU excluding fuzz. Formatting passed.
+
+### Transfer checks and decision on sent history
+
+**Reverted both cache experiments.** The new test trace and the BBR and Apple correctness fixes remain. `854658e2` removes the packed record and `8fd722d4` removes the bounds shortcut. Sent records are back to 104 bytes on Linux arm64. An instruction or simulated cache advantage by itself was insufficient to justify the transport changes.
+
+* In the first 1,452 B LinuxKit run, packed bulk CPU rose 3.47% paired with just one CPU win in seven. Paired mixed p99 rose 46.78%. Each baseline mixed transfer returned only 68–108 probes. In the 1 GiB follow-up, the corresponding deltas were −0.47% CPU and −1.42% p99. This did not reproduce a large ordinary-MTU latency regression.
+* Jumbo mixed p99 with packing rose 26.46% paired in the short Linux run, 6.32% in the longer one and 26.89% on macOS. The bounds shortcut without packing also increased paired jumbo p99 on Linux by 19.52% and 11.10%. The longer Linux run found just four CPU wins in seven for packed 1,452 B bulk and three in seven at 1,280 B. The shared-socket macOS packed change was also inconclusive at 1,452 B, with paired bulk CPU up 0.58%.
+* The first macOS matrix was invalid. The script built to a custom Cargo target directory and copied a stale binary from the default path. The purported packed arm and the connected diagnostic had the same SHA-256. All 189 rows were excluded. A fresh comparison used four verified distinct executables. The final socket comparison uses a single executable with runtime flags.
+
+All loopback comparisons used an exclusive CPU reservation, current-thread Tokio, separate IPv4 server/client processes, ring AES-128-GCM, model v1, default ACK policy, one discarded warm-up block and seven shuffled measured blocks. The fixed QUIC payload limit is in bytes. The initial window follows the benchmark's MTU-dependent rule. Bulk and mixed are downloads with a 2 ms interactive probe period in mixed. Loss uses a separate relay which drops every hundredth downstream datagram and can itself overflow. The relay's CPU is excluded. Use the seeded netem run to assess controlled loss.
+
+Each cell is the median of seven values. CPU and client/server user/system splits are ms/MiB. Totals and splits have independent medians. Speed is MiB/s, RSS is peak MiB per client/server, lost counts server-declared packets and latency is milliseconds. Paired percentages are the median of within-block ratios against the first arm for each case. CPU wins count strict reductions. Paired percentages can differ in sign from a ratio of column medians.
+
+* `prewalk` (Linux) and `base` (macOS) use production code from `07aa3853`. The Linux baseline also contains test-only changes. `correct` uses `1ac82068`, including BBR fixes `a4e7b970` and `d99e8531` and Apple UDP fix `60025625`. `denseonly` adds `5e7a5a3e`. `packed` adds `c87005b0`. Comparisons against the original build include the correctness fixes. The isolated change from denseonly to packed is the record layout.
+* The macOS diagnostic `peer` used the original code and a cloned socket handle on each side. Each process connected the socket to the sole remote address immediately after the QUIC handshake. For 1,452 B bulk this changed combined CPU from 5.997 to 3.153, primarily in system CPU. The dedicated benchmark below tests connection before registration, with destination checks.
+* To repeat the revision comparisons, save each locked release binary under its arm name. Pass `--variant NAME ./NAME 0 default --controller NAME v1` for each arm to `python3 -B bench/transport_matrix.py` with `--rounds 7 --mtu 1280 1452 8192`. LinuxKit used four guest CPUs with `--udp-buffer-mib NAME 1` on each arm. macOS used `--features fast-apple-datapath` and default buffers. The exact additional runner flags are below.
+
+<details>
+<summary>LinuxKit screening</summary>
+
+`--mib 256 --loss-mib 32 --seed 1269`
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | prewalk | 1442.49 | 1.199 | 0.526 / 0.084 | 0.467 / 0.140 | — | — | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | denseonly | 1491.09 | 1.178 | 0.517 / 0.082 | 0.444 / 0.131 | +11.41% / -2.15% | 6/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | packed | 1532.17 | 1.220 | 0.529 / 0.094 | 0.461 / 0.135 | +6.43% / -1.19% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | loss | prewalk | 471.91 | 2.595 | 0.770 / 0.464 | 0.775 / 0.484 | — | — | 5203 | 12.13 / 12.13 | — | — | — |
+| 1280 | loss | denseonly | 509.79 | 2.633 | 0.794 / 0.521 | 0.861 / 0.409 | +4.82% / -1.99% | 4/7 | 4201 | 12.13 / 12.13 | — | — | — |
+| 1280 | loss | packed | 493.84 | 2.563 | 0.846 / 0.500 | 0.831 / 0.462 | +5.21% / -7.13% | 4/7 | 5001 | 12.13 / 12.13 | — | — | — |
+| 1280 | mixed | prewalk | 1445.72 | 1.182 | 0.503 / 0.108 | 0.453 / 0.147 | — | — | 0 | 12.13 / 12.13 | 0.782 / 2.267 | — | 85 / 1 |
+| 1280 | mixed | denseonly | 1326.66 | 1.224 | 0.534 / 0.104 | 0.477 / 0.133 | -8.24% / +0.23% | 3/7 | 0 | 12.13 / 12.13 | 0.738 / 1.928 | -14.96% | 96 / 0 |
+| 1280 | mixed | packed | 1295.56 | 1.207 | 0.507 / 0.099 | 0.485 / 0.116 | -12.78% / +2.13% | 2/7 | 0 | 12.13 / 12.13 | 0.943 / 2.777 | +38.81% | 88 / 4 |
+| 1452 | bulk | prewalk | 1558.37 | 1.107 | 0.475 / 0.090 | 0.426 / 0.123 | — | — | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | bulk | denseonly | 1424.77 | 1.118 | 0.483 / 0.093 | 0.428 / 0.115 | -2.37% / -1.26% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | bulk | packed | 1276.37 | 1.144 | 0.483 / 0.090 | 0.440 / 0.122 | -0.75% / +3.47% | 1/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | loss | prewalk | 543.41 | 2.365 | 0.786 / 0.453 | 0.769 / 0.399 | — | — | 4125 | 12.13 / 12.13 | — | — | — |
+| 1452 | loss | denseonly | 513.87 | 2.432 | 0.798 / 0.557 | 0.664 / 0.520 | -3.21% / +2.80% | 3/7 | 4381 | 12.13 / 12.13 | — | — | — |
+| 1452 | loss | packed | 574.66 | 2.506 | 0.733 / 0.574 | 0.749 / 0.393 | +7.03% / +4.62% | 2/7 | 3379 | 12.13 / 12.13 | — | — | — |
+| 1452 | mixed | prewalk | 1683.85 | 1.104 | 0.500 / 0.079 | 0.440 / 0.108 | — | — | 0 | 12.13 / 12.13 | 0.801 / 1.570 | — | 75 / 0 |
+| 1452 | mixed | denseonly | 1443.17 | 1.112 | 0.478 / 0.095 | 0.412 / 0.136 | -5.14% / -0.05% | 4/7 | 0 | 12.13 / 12.13 | 1.041 / 2.102 | +36.42% | 85 / 1 |
+| 1452 | mixed | packed | 1597.57 | 1.161 | 0.497 / 0.100 | 0.431 / 0.129 | -4.81% / +0.53% | 2/7 | 0 | 12.13 / 12.13 | 0.919 / 1.870 | +46.78% | 79 / 0 |
+| 8192 | bulk | prewalk | 1913.93 | 0.564 | 0.230 / 0.077 | 0.212 / 0.044 | — | — | 0 | 20.98 / 12.13 | — | — | — |
+| 8192 | bulk | denseonly | 1897.14 | 0.570 | 0.219 / 0.094 | 0.207 / 0.063 | -7.81% / +1.79% | 2/7 | 0 | 20.84 / 12.13 | — | — | — |
+| 8192 | bulk | packed | 1827.63 | 0.591 | 0.222 / 0.101 | 0.206 / 0.064 | -2.35% / +1.27% | 2/7 | 0 | 20.88 / 12.13 | — | — | — |
+| 8192 | loss | prewalk | 1290.55 | 1.215 | 0.403 / 0.227 | 0.419 / 0.174 | — | — | 894 | 19.10 / 12.13 | — | — | — |
+| 8192 | loss | denseonly | 1211.79 | 1.261 | 0.318 / 0.305 | 0.371 / 0.177 | -1.16% / -0.41% | 4/7 | 779 | 20.74 / 12.13 | — | — | — |
+| 8192 | loss | packed | 1139.86 | 1.255 | 0.317 / 0.356 | 0.378 / 0.245 | -10.28% / +5.24% | 3/7 | 802 | 20.70 / 12.13 | — | — | — |
+| 8192 | mixed | prewalk | 1873.58 | 0.589 | 0.222 / 0.085 | 0.215 / 0.051 | — | — | 0 | 20.99 / 12.13 | 1.088 / 2.184 | — | 65 / 1 |
+| 8192 | mixed | denseonly | 1919.19 | 0.572 | 0.222 / 0.081 | 0.218 / 0.063 | +2.43% / -1.14% | 5/7 | 0 | 20.75 / 12.13 | 1.346 / 2.138 | +19.52% | 64 / 2 |
+| 8192 | mixed | packed | 1822.14 | 0.594 | 0.233 / 0.089 | 0.211 / 0.066 | -0.84% / +0.81% | 3/7 | 0 | 21.07 / 12.13 | 1.337 / 2.089 | +26.46% | 68 / 1 |
+
+</details>
+
+<details>
+<summary>LinuxKit longer transfers</summary>
+
+`--mib 1024 --scenario mixed bulk --seed 2269`
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | prewalk | 1394.80 | 1.168 | 0.514 / 0.076 | 0.467 / 0.122 | — | — | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | correct | 1257.82 | 1.183 | 0.496 / 0.097 | 0.447 / 0.144 | +9.93% / -0.49% | 4/7 | 0 | 12.00 / 12.00 | — | — | — |
+| 1280 | bulk | denseonly | 1431.34 | 1.146 | 0.507 / 0.079 | 0.441 / 0.117 | +3.26% / -1.84% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | bulk | packed | 1423.50 | 1.155 | 0.503 / 0.077 | 0.463 / 0.117 | -1.34% / +1.07% | 3/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1280 | mixed | prewalk | 1303.62 | 1.178 | 0.525 / 0.079 | 0.462 / 0.122 | — | — | 0 | 12.00 / 12.00 | 0.978 / 2.241 | — | 381 / 10 |
+| 1280 | mixed | correct | 1581.24 | 1.138 | 0.501 / 0.079 | 0.451 / 0.124 | +23.60% / -1.99% | 4/7 | 0 | 12.13 / 12.13 | 0.692 / 2.026 | -14.20% | 318 / 5 |
+| 1280 | mixed | denseonly | 1490.06 | 1.147 | 0.505 / 0.074 | 0.452 / 0.116 | +13.23% / -1.72% | 5/7 | 0 | 12.00 / 12.00 | 0.720 / 1.888 | -24.84% | 338 / 2 |
+| 1280 | mixed | packed | 1355.97 | 1.192 | 0.522 / 0.082 | 0.471 / 0.125 | -0.79% / +1.22% | 2/7 | 0 | 12.13 / 12.13 | 1.084 / 2.238 | -8.37% | 362 / 8 |
+| 1452 | bulk | prewalk | 1526.94 | 1.073 | 0.476 / 0.078 | 0.415 / 0.113 | — | — | 0 | 12.00 / 12.00 | — | — | — |
+| 1452 | bulk | correct | 1495.66 | 1.071 | 0.468 / 0.078 | 0.437 / 0.099 | -5.25% / +0.88% | 3/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | bulk | denseonly | 1451.03 | 1.084 | 0.465 / 0.084 | 0.426 / 0.115 | -8.18% / +2.30% | 2/7 | 0 | 12.00 / 12.00 | — | — | — |
+| 1452 | bulk | packed | 1479.80 | 1.077 | 0.477 / 0.081 | 0.418 / 0.106 | -1.16% / -0.47% | 4/7 | 0 | 12.13 / 12.13 | — | — | — |
+| 1452 | mixed | prewalk | 1253.55 | 1.141 | 0.507 / 0.083 | 0.432 / 0.119 | — | — | 0 | 12.00 / 12.00 | 0.922 / 2.354 | — | 383 / 13 |
+| 1452 | mixed | correct | 1246.80 | 1.134 | 0.505 / 0.088 | 0.439 / 0.109 | -7.12% / +2.84% | 3/7 | 0 | 12.13 / 12.13 | 0.849 / 2.167 | +0.20% | 406 / 5 |
+| 1452 | mixed | denseonly | 1464.35 | 1.078 | 0.477 / 0.080 | 0.422 / 0.111 | -1.26% / -0.33% | 4/7 | 0 | 12.13 / 12.00 | 1.048 / 2.252 | +6.40% | 343 / 6 |
+| 1452 | mixed | packed | 1347.68 | 1.097 | 0.490 / 0.083 | 0.429 / 0.111 | +10.65% / -1.74% | 4/7 | 0 | 12.00 / 12.00 | 1.040 / 2.320 | -1.42% | 353 / 8 |
+| 8192 | bulk | prewalk | 1851.27 | 0.565 | 0.221 / 0.077 | 0.204 / 0.051 | — | — | 0 | 21.05 / 12.13 | — | — | — |
+| 8192 | bulk | correct | 1961.93 | 0.529 | 0.218 / 0.065 | 0.206 / 0.046 | +4.02% / -0.25% | 4/7 | 0 | 21.20 / 12.13 | — | — | — |
+| 8192 | bulk | denseonly | 1926.27 | 0.538 | 0.216 / 0.066 | 0.205 / 0.049 | +1.62% / -1.21% | 4/7 | 0 | 20.91 / 13.43 | — | — | — |
+| 8192 | bulk | packed | 1878.57 | 0.556 | 0.223 / 0.064 | 0.207 / 0.046 | +3.77% / -0.69% | 4/7 | 0 | 20.92 / 12.13 | — | — | — |
+| 8192 | mixed | prewalk | 1913.95 | 0.547 | 0.216 / 0.075 | 0.209 / 0.056 | — | — | 0 | 21.68 / 13.45 | 0.863 / 1.843 | — | 267 / 2 |
+| 8192 | mixed | correct | 1978.40 | 0.532 | 0.212 / 0.069 | 0.203 / 0.049 | +4.31% / -4.70% | 6/7 | 0 | 21.24 / 12.13 | 1.049 / 1.689 | -3.89% | 257 / 1 |
+| 8192 | mixed | denseonly | 2048.31 | 0.528 | 0.220 / 0.059 | 0.210 / 0.049 | +8.50% / -6.08% | 6/7 | 0 | 21.70 / 12.13 | 1.317 / 2.024 | +11.10% | 245 / 3 |
+| 8192 | mixed | packed | 1924.76 | 0.542 | 0.218 / 0.075 | 0.208 / 0.046 | +3.28% / -1.48% | 4/7 | 0 | 21.22 / 12.13 | 1.341 / 1.958 | +6.32% | 262 / 2 |
+
+</details>
+
+<details>
+<summary>macOS verified executables</summary>
+
+`--mib 192 --loss-mib 24 --seed 2269`
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | base | 285.20 | 6.858 | 0.686 / 2.683 | 0.480 / 3.008 | — | — | 0 | 10.31 / 9.89 | — | — | — |
+| 1280 | bulk | correct | 274.58 | 7.084 | 0.710 / 2.763 | 0.493 / 3.117 | -4.37% / +3.42% | 1/7 | 0 | 10.34 / 9.91 | — | — | — |
+| 1280 | bulk | packed | 287.52 | 6.826 | 0.687 / 2.663 | 0.467 / 3.009 | +1.72% / -1.33% | 4/7 | 0 | 10.30 / 9.89 | — | — | — |
+| 1280 | bulk | peer | 554.71 | 3.341 | 0.700 / 0.853 | 0.454 / 1.339 | +89.97% / -49.84% | 7/7 | 0 | 10.00 / 10.08 | — | — | — |
+| 1280 | loss | base | 110.26 | 15.297 | 1.583 / 6.700 | 1.329 / 5.584 | — | — | 203 | 8.97 / 9.62 | — | — | — |
+| 1280 | loss | correct | 89.71 | 17.272 | 1.800 / 7.444 | 1.420 / 6.519 | -16.05% / +12.66% | 2/7 | 203 | 9.09 / 9.69 | — | — | — |
+| 1280 | loss | packed | 106.90 | 15.316 | 1.583 / 6.737 | 1.310 / 5.793 | -1.78% / +1.96% | 3/7 | 203 | 9.03 / 9.64 | — | — | — |
+| 1280 | loss | peer | 137.83 | 8.873 | 1.968 / 2.825 | 1.355 / 2.725 | +27.94% / -42.25% | 7/7 | 203 | 8.86 / 9.61 | — | — | — |
+| 1280 | mixed | base | 288.49 | 6.788 | 0.689 / 2.646 | 0.483 / 2.970 | — | — | 0 | 10.25 / 9.97 | 1.366 / 2.940 | — | 286 / 57 |
+| 1280 | mixed | correct | 282.42 | 6.844 | 0.705 / 2.634 | 0.493 / 3.011 | -3.04% / +2.01% | 2/7 | 0 | 10.36 / 10.02 | 1.023 / 2.445 | +8.23% | 317 / 22 |
+| 1280 | mixed | packed | 272.39 | 7.137 | 0.707 / 2.769 | 0.490 / 3.155 | -7.49% / +4.95% | 2/7 | 0 | 10.52 / 10.00 | 1.141 / 2.675 | -11.48% | 326 / 30 |
+| 1280 | mixed | peer | 551.51 | 3.388 | 0.711 / 0.873 | 0.459 / 1.362 | +95.87% / -51.19% | 7/7 | 0 | 10.45 / 9.94 | 1.072 / 1.931 | -34.34% | 173 / 1 |
+| 1452 | bulk | base | 327.88 | 5.997 | 0.622 / 2.336 | 0.445 / 2.613 | — | — | 0 | 10.39 / 9.88 | — | — | — |
+| 1452 | bulk | correct | 318.05 | 6.111 | 0.645 / 2.367 | 0.450 / 2.669 | -1.00% / +0.47% | 3/7 | 0 | 10.41 / 9.88 | — | — | — |
+| 1452 | bulk | packed | 321.26 | 6.086 | 0.624 / 2.357 | 0.438 / 2.655 | -1.24% / +0.58% | 3/7 | 0 | 10.36 / 9.88 | — | — | — |
+| 1452 | bulk | peer | 592.49 | 3.153 | 0.667 / 0.805 | 0.429 / 1.252 | +84.96% / -48.82% | 7/7 | 0 | 10.34 / 9.86 | — | — | — |
+| 1452 | loss | base | 121.63 | 13.491 | 1.431 / 5.902 | 1.225 / 4.984 | — | — | 179 | 9.12 / 9.62 | — | — | — |
+| 1452 | loss | correct | 133.44 | 12.995 | 1.354 / 5.681 | 1.192 / 4.723 | +10.86% / -4.90% | 6/7 | 179 | 9.08 / 9.69 | — | — | — |
+| 1452 | loss | packed | 126.52 | 13.296 | 1.407 / 5.852 | 1.190 / 4.854 | +3.64% / -2.37% | 6/7 | 179 | 9.06 / 9.64 | — | — | — |
+| 1452 | loss | peer | 162.76 | 7.686 | 1.759 / 2.393 | 1.205 / 2.269 | +27.27% / -41.72% | 7/7 | 179 | 9.00 / 9.61 | — | — | — |
+| 1452 | mixed | base | 310.21 | 6.228 | 0.657 / 2.392 | 0.467 / 2.712 | — | — | 0 | 10.70 / 9.95 | 1.076 / 2.719 | — | 276 / 35 |
+| 1452 | mixed | correct | 328.54 | 5.974 | 0.622 / 2.310 | 0.444 / 2.599 | +2.83% / -2.13% | 4/7 | 0 | 10.44 / 9.97 | 1.252 / 2.586 | +4.10% | 258 / 39 |
+| 1452 | mixed | packed | 309.78 | 6.301 | 0.645 / 2.448 | 0.458 / 2.762 | -0.14% / +1.17% | 3/7 | 0 | 10.58 / 9.94 | 1.021 / 2.776 | -1.69% | 283 / 34 |
+| 1452 | mixed | peer | 639.94 | 2.955 | 0.621 / 0.754 | 0.419 / 1.167 | +94.68% / -49.99% | 7/7 | 0 | 10.28 / 9.94 | 0.948 / 1.895 | -33.73% | 148 / 1 |
+| 8192 | bulk | base | 1307.42 | 1.510 | 0.257 / 0.485 | 0.230 / 0.538 | — | — | 0 | 12.25 / 9.94 | — | — | — |
+| 8192 | bulk | correct | 1390.12 | 1.425 | 0.248 / 0.454 | 0.221 / 0.502 | -0.07% / -0.59% | 5/7 | 0 | 11.50 / 9.97 | — | — | — |
+| 8192 | bulk | packed | 1271.04 | 1.524 | 0.254 / 0.494 | 0.224 / 0.555 | +2.62% / -0.58% | 4/7 | 0 | 12.11 / 9.97 | — | — | — |
+| 8192 | bulk | peer | 2262.49 | 0.891 | 0.254 / 0.173 | 0.225 / 0.243 | +68.00% / -39.72% | 7/7 | 0 | 11.52 / 9.84 | — | — | — |
+| 8192 | loss | base | 681.42 | 3.064 | 0.476 / 1.144 | 0.465 / 0.984 | — | — | 31 | 10.64 / 9.75 | — | — | — |
+| 8192 | loss | correct | 673.75 | 3.162 | 0.477 / 1.165 | 0.488 / 1.023 | +2.09% / +2.48% | 3/7 | 31 | 10.22 / 9.75 | — | — | — |
+| 8192 | loss | packed | 629.54 | 3.330 | 0.511 / 1.218 | 0.489 / 1.083 | -2.76% / +4.56% | 2/7 | 31 | 10.75 / 9.78 | — | — | — |
+| 8192 | loss | peer | 792.43 | 2.287 | 0.572 / 0.610 | 0.484 / 0.577 | +10.25% / -26.06% | 7/7 | 31 | 10.11 / 9.72 | — | — | — |
+| 8192 | mixed | base | 1368.36 | 1.456 | 0.252 / 0.466 | 0.226 / 0.513 | — | — | 0 | 11.80 / 9.94 | 0.779 / 1.212 | — | 69 / 0 |
+| 8192 | mixed | correct | 1402.12 | 1.445 | 0.252 / 0.463 | 0.224 / 0.506 | -2.42% / +3.13% | 3/7 | 0 | 12.16 / 9.98 | 0.891 / 1.657 | -2.63% | 68 / 0 |
+| 8192 | mixed | packed | 1428.63 | 1.429 | 0.247 / 0.459 | 0.220 / 0.504 | +0.92% / -1.81% | 5/7 | 0 | 11.55 / 9.97 | 1.027 / 1.534 | +26.89% | 66 / 0 |
+| 8192 | mixed | peer | 2256.85 | 0.897 | 0.254 / 0.180 | 0.223 / 0.245 | +58.29% / -36.98% | 7/7 | 0 | 11.30 / 9.86 | 0.889 / 1.156 | -9.67% | 42 / 0 |
+
+</details>
+
+#### LinuxKit controlled loss
+
+The [seeded loss runner](docs/congestion.md#replaying-a-loss-distribution-across-revisions) ran 64 MiB per transfer on isolated loopback, MTU 1,500, 40 ms netem delay per direction and 1% random loss with offloads disabled. The four binaries used the same netem seed within each block. Of 32 trials, four with seed 569 were warm-ups. The 28 remaining trials with seeds 570–576 recorded 479–546 queue drops and zero receive overruns. The common seed controls the random sequence but does not select identical packets. No arm demonstrated a consistent lossy WAN gain. The retained correctness changes were 2.29% slower and used 2.03% more CPU paired in this sample, with median client peak RSS down 2.10 MiB. These changes address specific state and packet-handling errors.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1452 | 1% | prewalk | 25.61 | 6.176 | 1.468 / 1.563 | 1.603 / 1.559 | — | — | 490 | 22.42 / 12.73 | — | — | — |
+| 1452 | 1% | correct | 25.35 | 6.301 | 1.604 / 1.604 | 1.631 / 1.529 | -2.29% / +2.03% | 3/7 | 487 | 20.32 / 12.73 | — | — | — |
+| 1452 | 1% | denseonly | 25.47 | 6.240 | 1.606 / 1.621 | 1.559 / 1.523 | -0.48% / +1.71% | 2/7 | 485 | 19.67 / 12.73 | — | — | — |
+| 1452 | 1% | packed | 25.46 | 6.299 | 1.634 / 1.587 | 1.630 / 1.547 | -0.96% / +2.64% | 2/7 | 491 | 22.29 / 12.73 | — | — | — |
+
+### macOS connected UDP on a fixed peer
+
+**The two-ended configuration halved ordinary-MTU bulk CPU.** At 1,452 B, median throughput went from 314.80 to 613.72 MiB/s, CPU from 6.241 to 3.076 ms/MiB and mixed p99 from 2.699 to 1.433 ms. Client system CPU fell from 2.426 to 0.791 and server system CPU from 2.725 to 1.212 ms/MiB. User CPU barely changed. The connected pair used less CPU in all 63 matched comparisons across all sizes and workloads. At 8,192 B, bulk reached 2,094.64 MiB/s at 0.919 ms/MiB. This was below the 1.19 ms/MiB reference on jumbo loopback only. No simultaneous TCP comparison or physical WAN transfer was run.
+
+* The fast Apple feature uses private OS APIs. [XNU has a separate packet-list send path for connected datagram sockets](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c#L1896-L1965). The measured intervention was connecting sockets. These trials do not isolate individual kernel functions.
+* The benchmark at `349d0d8f` connects the selected socket **before** Quinn registration. This option only applies to a dedicated endpoint with one fixed peer. Do not connect a shared listener or a socket that must support rebinding or peer migration. Quinn does not connect sockets automatically. `88076c0e` reproduced a successful transmit result for a different destination on an already connected Apple socket. `e352debe` rejects that mismatch using the address captured at initialization. Do not reconnect a socket behind its UDP state.
+* Connecting only the sending server regressed paired mixed p99 by 37.40% at 1,280 B and 17.64% at 1,452 B. Client-only reduced 1,452 B bulk CPU by 16.16% paired, but relay throughput dropped 22.05% and mixed throughput dropped 7.50%. These results do not justify enabling either one-sided configuration by default.
+* Both-connected median client peak RSS rose by 0.57 MiB for 8,192 B bulk and 0.24 MiB for jumbo mixed. Process peak RSS does not establish persistent memory retention. The jumbo mixed transfers also had fewer than 100 probes per median run, so individual p99 estimates are noisy.
+
+[Reproduction command](docs/congestion.md#dedicated-macos-udp-sockets) with seed 3269, 192 MiB bulk and mixed, 24 MiB relay. All 252 timed rows used the same locked release executable, SHA-256 `f5c77ed72048160db33c6a73176dca31b69d580b0254567b377e422339d2b781`. The receiving client and sending server were separate processes on the same Mac. The base arm leaves both sockets unconnected. Paired percentages and units follow the conventions above.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | base | 278.45 | 7.012 | 0.696 / 2.741 | 0.481 / 3.101 | — | — | 0 | 10.53 / 9.92 | — | — | — |
+| 1280 | bulk | client | 296.43 | 5.898 | 1.040 / 1.503 | 0.518 / 2.838 | +6.46% / -15.88% | 7/7 | 0 | 9.55 / 9.81 | — | — | — |
+| 1280 | bulk | server | 494.78 | 3.848 | 0.544 / 1.405 | 0.459 / 1.440 | +91.65% / -47.46% | 7/7 | 0 | 12.72 / 10.39 | — | — | — |
+| 1280 | bulk | both | 554.15 | 3.393 | 0.703 / 0.884 | 0.457 / 1.349 | +90.03% / -49.97% | 7/7 | 0 | 10.33 / 10.11 | — | — | — |
+| 1280 | loss | base | 105.37 | 15.362 | 1.594 / 6.705 | 1.275 / 5.808 | — | — | 203 | 9.12 / 9.67 | — | — | — |
+| 1280 | loss | client | 98.05 | 13.899 | 2.410 / 3.670 | 1.448 / 6.374 | +0.36% / -16.60% | 6/7 | 203 | 8.95 / 9.69 | — | — | — |
+| 1280 | loss | server | 132.62 | 10.188 | 1.316 / 5.438 | 1.136 / 2.322 | +23.15% / -32.58% | 7/7 | 203 | 9.28 / 9.72 | — | — | — |
+| 1280 | loss | both | 140.79 | 8.604 | 1.970 / 2.770 | 1.387 / 2.608 | +28.55% / -42.60% | 7/7 | 203 | 9.00 / 9.69 | — | — | — |
+| 1280 | mixed | base | 284.03 | 6.909 | 0.700 / 2.691 | 0.491 / 3.027 | — | — | 0 | 10.50 / 10.03 | 1.061 / 2.886 | — | 322 / 46 |
+| 1280 | mixed | client | 306.72 | 5.776 | 1.028 / 1.476 | 0.524 / 2.753 | +7.99% / -16.40% | 7/7 | 0 | 9.58 / 9.84 | 0.636 / 1.614 | -46.03% | 312 / 0 |
+| 1280 | mixed | server | 554.38 | 3.492 | 0.518 / 1.255 | 0.441 / 1.281 | +106.81% / -51.69% | 7/7 | 0 | 12.08 / 10.27 | 1.828 / 3.955 | +37.40% | 127 / 52 |
+| 1280 | mixed | both | 505.22 | 3.612 | 0.727 / 0.948 | 0.473 / 1.464 | +87.92% / -49.70% | 7/7 | 0 | 10.56 / 10.14 | 0.988 / 1.947 | -27.15% | 184 / 2 |
+| 1452 | bulk | base | 314.80 | 6.241 | 0.632 / 2.426 | 0.444 / 2.725 | — | — | 0 | 10.55 / 9.89 | — | — | — |
+| 1452 | bulk | client | 344.56 | 5.123 | 0.921 / 1.296 | 0.471 / 2.422 | +7.04% / -16.16% | 7/7 | 0 | 9.52 / 9.77 | — | — | — |
+| 1452 | bulk | server | 628.16 | 3.034 | 0.464 / 1.083 | 0.410 / 1.082 | +91.58% / -49.10% | 7/7 | 0 | 11.95 / 10.27 | — | — | — |
+| 1452 | bulk | both | 613.72 | 3.076 | 0.641 / 0.791 | 0.432 / 1.212 | +90.79% / -49.94% | 7/7 | 0 | 10.50 / 9.94 | — | — | — |
+| 1452 | loss | base | 129.19 | 13.207 | 1.369 / 5.771 | 1.158 / 4.877 | — | — | 179 | 9.17 / 9.67 | — | — | — |
+| 1452 | loss | client | 100.57 | 13.314 | 2.324 / 3.515 | 1.357 / 6.117 | -22.05% / +0.81% | 3/7 | 179 | 9.03 / 9.69 | — | — | — |
+| 1452 | loss | server | 118.85 | 10.466 | 1.392 / 5.382 | 1.157 / 2.520 | -5.63% / -20.83% | 6/7 | 179 | 9.58 / 9.75 | — | — | — |
+| 1452 | loss | both | 150.83 | 8.131 | 1.820 / 2.610 | 1.278 / 2.495 | +14.48% / -37.39% | 7/7 | 179 | 9.03 / 9.69 | — | — | — |
+| 1452 | mixed | base | 332.63 | 5.910 | 0.612 / 2.285 | 0.440 / 2.571 | — | — | 0 | 10.23 / 9.97 | 0.963 / 2.699 | — | 276 / 29 |
+| 1452 | mixed | client | 307.70 | 5.690 | 0.995 / 1.457 | 0.513 / 2.726 | -7.50% / -3.92% | 6/7 | 0 | 9.62 / 9.88 | 0.793 / 1.711 | -36.43% | 311 / 1 |
+| 1452 | mixed | server | 594.78 | 3.196 | 0.478 / 1.161 | 0.418 / 1.139 | +79.97% / -45.49% | 7/7 | 0 | 11.95 / 10.23 | 1.381 / 2.637 | +17.64% | 139 / 25 |
+| 1452 | mixed | both | 608.81 | 3.061 | 0.640 / 0.781 | 0.433 / 1.207 | +93.70% / -50.68% | 7/7 | 0 | 10.30 / 10.00 | 0.643 / 1.433 | -43.80% | 157 / 0 |
+| 8192 | bulk | base | 1404.39 | 1.438 | 0.247 / 0.464 | 0.225 / 0.504 | — | — | 0 | 12.05 / 9.98 | — | — | — |
+| 8192 | bulk | client | 1443.79 | 1.272 | 0.295 / 0.269 | 0.230 / 0.478 | +5.14% / -12.18% | 7/7 | 0 | 11.06 / 10.00 | — | — | — |
+| 8192 | bulk | server | 2064.10 | 0.905 | 0.229 / 0.234 | 0.226 / 0.222 | +54.47% / -39.91% | 7/7 | 0 | 11.52 / 9.88 | — | — | — |
+| 8192 | bulk | both | 2094.64 | 0.919 | 0.252 / 0.182 | 0.221 / 0.254 | +59.28% / -38.68% | 7/7 | 0 | 12.62 / 9.98 | — | — | — |
+| 8192 | loss | base | 536.71 | 3.497 | 0.523 / 1.301 | 0.482 / 1.191 | — | — | 31 | 10.95 / 9.81 | — | — | — |
+| 8192 | loss | client | 733.88 | 2.560 | 0.565 / 0.608 | 0.467 / 0.940 | +14.91% / -14.74% | 7/7 | 31 | 9.98 / 9.78 | — | — | — |
+| 8192 | loss | server | 768.79 | 2.513 | 0.465 / 1.017 | 0.467 / 0.518 | +21.89% / -21.35% | 7/7 | 31 | 10.97 / 9.83 | — | — | — |
+| 8192 | loss | both | 748.75 | 2.346 | 0.574 / 0.659 | 0.489 / 0.592 | +32.97% / -33.77% | 7/7 | 31 | 10.41 / 9.80 | — | — | — |
+| 8192 | mixed | base | 1249.86 | 1.567 | 0.261 / 0.508 | 0.233 / 0.559 | — | — | 0 | 12.31 / 10.03 | 1.025 / 1.961 | — | 74 / 0 |
+| 8192 | mixed | client | 1400.27 | 1.317 | 0.305 / 0.282 | 0.236 / 0.494 | +7.84% / -13.77% | 5/7 | 0 | 11.42 / 10.00 | 0.707 / 1.301 | -39.22% | 68 / 0 |
+| 8192 | mixed | server | 2005.13 | 0.909 | 0.223 / 0.249 | 0.217 / 0.224 | +44.38% / -36.31% | 7/7 | 0 | 11.39 / 9.91 | 0.897 / 1.287 | -28.17% | 47 / 0 |
+| 8192 | mixed | both | 1968.93 | 0.965 | 0.261 / 0.196 | 0.224 / 0.284 | +48.09% / -34.69% | 7/7 | 0 | 12.55 / 10.03 | 0.787 / 1.102 | -43.80% | 48 / 0 |
+
+#### Checking jumbo outliers
+
+There were no sender-declared losses in the unrelayed 1,280 and 1,452 B trials. At 8,192 B in round six, both-connected bulk declared 164 lost packets and client-only mixed declared three. Those losses are absent from the medians above. A separate 1 GiB jumbo run compared the default UDP buffers with a 4 MiB request at each peer. Use the dedicated command above with arms `base`, `both`, `base4`, `both4`, request `--udp-buffer-mib NAME 4` on both suffixed arms and `--connect-udp NAME both` on both connected arms. Set `--mtu 8192 --scenario bulk mixed --mib 1024 --seed 4269`.
+
+At default sizes the unconnected arm declared 38 lost packets in one mixed trial. Both-connected declared 158 and 13 in two bulk trials. All 28 trials requesting 4 MiB had zero sender-declared losses. This sample is consistent with buffering sensitivity but does not identify the drop location. The 4 MiB request changes both send and receive sizes. It is a benchmark parameter, with no change to library defaults.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8192 | bulk | base | 1505.81 | 1.294 | 0.224 / 0.415 | 0.196 / 0.460 | — | — | 0 | 12.39 / 9.98 | — | — | — |
+| 8192 | bulk | both | 2341.55 | 0.780 | 0.226 / 0.146 | 0.195 / 0.213 | +66.62% / -41.62% | 7/7 | 0 | 13.08 / 9.98 | — | — | — |
+| 8192 | bulk | base4 | 1372.09 | 1.393 | 0.235 / 0.451 | 0.204 / 0.504 | -2.15% / +1.20% | 2/7 | 0 | 13.91 / 10.00 | — | — | — |
+| 8192 | bulk | both4 | 2554.02 | 0.743 | 0.221 / 0.135 | 0.193 / 0.193 | +71.64% / -43.02% | 7/7 | 0 | 11.97 / 9.98 | — | — | — |
+| 8192 | mixed | base | 1454.43 | 1.338 | 0.228 / 0.431 | 0.201 / 0.477 | — | — | 0 | 13.41 / 10.08 | 1.101 / 2.023 | — | 347 / 4 |
+| 8192 | mixed | both | 2463.28 | 0.761 | 0.224 / 0.140 | 0.193 / 0.205 | +73.62% / -42.89% | 7/7 | 0 | 12.91 / 10.00 | 0.817 / 1.265 | -29.02% | 206 / 0 |
+| 8192 | mixed | base4 | 1516.47 | 1.296 | 0.225 / 0.415 | 0.197 / 0.459 | +2.42% / -2.04% | 6/7 | 0 | 12.39 / 10.02 | 1.187 / 1.596 | -12.17% | 337 / 0 |
+| 8192 | mixed | both4 | 2471.92 | 0.756 | 0.222 / 0.139 | 0.195 / 0.199 | +71.73% / -43.56% | 7/7 | 0 | 13.14 / 10.03 | 0.788 / 1.133 | -37.00% | 206 / 0 |
+
+#### Checking the same buffer request at ordinary sizes
+
+Use the same four arms, seed 5269, 192 MiB bulk and mixed, 24 MiB relay, and 1,280 and 1,452 B payload limits. All paired columns use the unconnected default-buffer reference. To isolate a buffer change, compare `both4` against `both` within a block.
+
+Connecting both ends with default buffers again cut paired bulk CPU at 1,452 B, by 53.94% in this run. Absolute speeds were lower in this block across the baseline and connected arms. Compare within each run. Changing only the connected sockets to 4 MiB raised paired bulk CPU by 5.36% and reduced throughput by 5.86% at 1,452 B. At 1,280 B, it reduced bulk CPU by 2.03% but increased mixed CPU by 3.86% and relay CPU by 6.82%. All 112 ordinary-MTU bulk and mixed trials in this buffer comparison had zero sender-declared losses. At jumbo, the same buffer change reduced paired bulk CPU by 3.16% and mixed p99 by 10.39%. Leave buffer defaults unchanged and evaluate larger buffers on known jumbo paths.
+
+| MTU | Case | Arm | MiB/s | CPU | Client U/S | Server U/S | Paired speed / CPU | CPU wins | Lost | RSS C/S | p50 / p99 | Paired p99 | Probes / missed |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280 | bulk | base | 205.76 | 9.200 | 0.844 / 3.588 | 0.546 / 4.222 | — | — | 0 | 10.88 / 9.95 | — | — | — |
+| 1280 | bulk | both | 391.95 | 4.651 | 0.838 / 1.236 | 0.519 / 2.017 | +110.33% / -53.86% | 7/7 | 0 | 11.17 / 10.03 | — | — | — |
+| 1280 | bulk | base4 | 180.22 | 10.336 | 0.907 / 4.012 | 0.570 / 4.851 | -4.24% / +3.34% | 2/7 | 0 | 11.31 / 9.92 | — | — | — |
+| 1280 | bulk | both4 | 429.83 | 4.246 | 0.783 / 1.168 | 0.494 / 1.802 | +116.78% / -54.80% | 7/7 | 0 | 11.05 / 10.25 | — | — | — |
+| 1280 | loss | base | 73.64 | 20.184 | 2.061 / 8.637 | 1.540 / 7.849 | — | — | 203 | 9.38 / 9.75 | — | — | — |
+| 1280 | loss | both | 87.98 | 10.937 | 2.315 / 3.662 | 1.465 / 3.610 | +29.87% / -46.69% | 7/7 | 203 | 9.14 / 9.73 | — | — | — |
+| 1280 | loss | base4 | 73.65 | 20.134 | 2.000 / 8.702 | 1.511 / 7.988 | +0.32% / +1.87% | 3/7 | 203 | 9.36 / 9.73 | — | — | — |
+| 1280 | loss | both4 | 85.00 | 11.647 | 2.540 / 3.945 | 1.560 / 3.696 | +18.64% / -42.31% | 7/7 | 203 | 9.22 / 9.73 | — | — | — |
+| 1280 | mixed | base | 191.46 | 9.901 | 0.908 / 3.863 | 0.596 / 4.534 | — | — | 0 | 11.14 / 10.06 | 1.281 / 3.651 | — | 398 / 102 |
+| 1280 | mixed | both | 434.60 | 4.241 | 0.795 / 1.153 | 0.497 / 1.788 | +137.37% / -59.02% | 7/7 | 0 | 10.94 / 10.34 | 1.075 / 2.435 | -35.55% | 213 / 11 |
+| 1280 | mixed | base4 | 208.18 | 9.005 | 0.852 / 3.503 | 0.547 / 4.122 | +4.32% / -4.39% | 5/7 | 0 | 11.09 / 10.08 | 1.465 / 3.594 | +2.20% | 359 / 105 |
+| 1280 | mixed | both4 | 409.51 | 4.339 | 0.797 / 1.150 | 0.517 / 1.876 | +107.17% / -54.40% | 7/7 | 0 | 11.44 / 10.06 | 0.692 / 2.195 | -37.42% | 226 / 8 |
+| 1452 | bulk | base | 228.94 | 8.260 | 0.763 / 3.208 | 0.517 / 3.749 | — | — | 0 | 11.08 / 9.91 | — | — | — |
+| 1452 | bulk | both | 468.74 | 3.858 | 0.714 / 1.034 | 0.458 / 1.652 | +112.24% / -53.94% | 7/7 | 0 | 11.03 / 9.95 | — | — | — |
+| 1452 | bulk | base4 | 199.34 | 9.395 | 0.867 / 3.637 | 0.592 / 4.281 | -11.19% / +10.75% | 2/7 | 0 | 11.50 / 9.89 | — | — | — |
+| 1452 | bulk | both4 | 441.29 | 4.168 | 0.732 / 1.122 | 0.463 / 1.786 | +105.38% / -52.55% | 7/7 | 0 | 11.19 / 9.98 | — | — | — |
+| 1452 | loss | base | 84.48 | 17.547 | 1.743 / 7.526 | 1.287 / 6.991 | — | — | 179 | 9.61 / 9.72 | — | — | — |
+| 1452 | loss | both | 98.80 | 10.511 | 2.240 / 3.447 | 1.398 / 3.403 | +20.38% / -42.35% | 7/7 | 179 | 9.27 / 9.75 | — | — | — |
+| 1452 | loss | base4 | 85.36 | 18.009 | 1.843 / 7.740 | 1.396 / 6.951 | +0.25% / +2.63% | 3/7 | 179 | 9.45 / 9.72 | — | — | — |
+| 1452 | loss | both4 | 107.79 | 10.088 | 2.175 / 3.293 | 1.373 / 3.219 | +24.88% / -43.16% | 7/7 | 179 | 9.17 / 9.73 | — | — | — |
+| 1452 | mixed | base | 220.94 | 8.530 | 0.806 / 3.326 | 0.540 / 3.846 | — | — | 0 | 11.41 / 9.97 | 1.302 / 3.969 | — | 332 / 81 |
+| 1452 | mixed | both | 446.06 | 4.005 | 0.746 / 1.063 | 0.476 / 1.720 | +102.74% / -53.91% | 7/7 | 0 | 11.22 / 10.05 | 1.135 / 2.366 | -31.99% | 194 / 10 |
+| 1452 | mixed | base4 | 212.36 | 8.842 | 0.825 / 3.409 | 0.549 / 4.057 | +2.25% / -1.75% | 4/7 | 0 | 10.94 / 10.00 | 1.322 / 3.285 | -9.93% | 376 / 70 |
+| 1452 | mixed | both4 | 463.63 | 3.860 | 0.727 / 1.025 | 0.484 / 1.623 | +123.74% / -56.35% | 7/7 | 0 | 11.02 / 10.00 | 1.264 / 2.295 | -39.60% | 201 / 7 |
+
+### Final verification
+
+After the cache reverts and connected-socket guard, locked workspace tests passed 489 on macOS (seven ignored) and 495 on LinuxKit (six ignored). The packed-layout-only test was removed with the optimization. Apple fast UDP passed 21 with one ignored. The protocol library passed 421 with two ignored under `PROPTEST_CASES=4096`. Formatting and strict all-target Clippy passed on both hosts, including separate fuzz checks, plus macOS Apple-feature bench and UDP, and Windows GNU excluding fuzz. There was no new Windows runtime test.
+
+Five Python report tests passed. The variant report validated all six loopback matrices, including the one-sided socket configurations. A separate functional smoke test verified the recorded digest against the binary. Digest recording was added after the performance runs. The comparison above used separate hash checks and the same executable for all socket arms. For new runs the matrix runner hashes binaries once before warm-up.
+
+## 2026-12-13 — Separate the TCP comparison from loopback, protect coalesced receives
+
+### Windows UDP boundaries
+
+- The local `quiche` repository is Google's C++ QUICHE at `0687d645`. Its [standalone Windows socket implementation](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/core/quic_udp_socket_win.inc#L114-L206) loops over single-message receives and returns the byte count. It does not request UDP receive coalescing or parse a coalescing stride. There is no comparable URO repair to port there. Embedders can supply their own sockets.
+- [Quinn #2041](https://github.com/quinn-rs/quinn/issues/2041) reports sizes such as 2,540 and 3,810 B. These are exact multiples of 1,270 B. [Winsock](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-udp-socket-options) permits a short final UDP datagram when a coalescing stride is provided. [MsQuic](https://github.com/microsoft/msquic/blob/main/src/platform/datapath_winuser.c#L3229-L3280) uses that stride and clips the last delivery to the remaining bytes. Quinn already handles this case.
+- Test `6d956462` failed when an unmarked 2,540 B receive fit an aggregate buffer despite the endpoint advertising only 1,472 B. Fix `c49a6455` validates the actual individual datagram size, nonzero stride and backing capacity before copying. Nine cases include both reported sizes, marked batches, a short tail, an allowed jumbo, malformed metadata, and the adjacent valid buffer. No new unsafe code. No packet splitting by guessed MTU.
+- Scope is the Quinn endpoint. It discards an unusable receive and prevents invalid input from reaching QUIC parsing. It cannot reconstruct missing boundaries or detect an unmarked aggregate within the configured limit. No change to Windows URO defaults or standalone quinn-udp. This is a synthetic reproduction of the input shape. [Loopback can pass on affected Windows hosts](https://github.com/quinn-rs/quinn/issues/2041#issuecomment-3062026859). A physical affected adapter still needs verification.
+
+### macOS regression control
+
+The original 3,609.90 MiB/s at 0.568 ms/MiB was TCP with userspace TLS on the Mac's loopback interface. Repeated on this M5 Max with both paths in the same randomized blocks. QUIC used connected dedicated sockets on both ends, 4 MiB buffers, model BBR v1 and the fast Apple feature. This setup is only for a known single peer. TCP used normal host segmentation. Its runner label 8192 is a placeholder. Both used TLS 1.3 AES-128-GCM with ring. The QUIC receiver consumes chunks and TCP reads into 64 KiB buffers.
+
+`f02bc0e6` lets the benchmark request up to 16,356 B for a 16,384 B IPv4 loopback MTU. Old was `354127be` with just this CLI range change. New includes the receive validation. A preliminary 512 MiB sweep timed out in round six at 1,452 B after 26 rows with a six-second deadline. Excluded that sweep. The fresh 256 MiB matrix completed all 49 timed trials under a 20 s deadline. At 8,192 B the paired median CPU change was +1.55% with three wins in seven, despite slightly lower absolute median CPU. At 1,452 and 16,356 B paired CPU changed by −4.82% and −6.31%. No consistent evidence of a speedup from validation.
+
+```sh
+python3 -B bench/transport_matrix.py --variant old "$old" 0 default --controller old v1 \
+  --connect-udp old both --udp-buffer-mib old 4 --variant new "$new" 0 default \
+  --controller new v1 --connect-udp new both --udp-buffer-mib new 4 --tcp "$new" \
+  --scenario bulk --mtu 1452 8192 16356 --mib 256 --seed 7269 --rounds 7 --timeout 20 --keep-going
+```
+
+| Peer configuration | MiB/s | CPU ms/MiB | Client user / system | Server user / system | Client / server RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| new 1452 bulk | 633.38 | 2.935 | 0.617 / 0.744 | 0.414 / 1.160 | 10.11 / 9.94 |
+| old 1452 bulk | 593.75 | 3.086 | 0.638 / 0.789 | 0.423 / 1.236 | 10.47 / 9.94 |
+| new 8192 bulk | 2225.12 | 0.868 | 0.241 / 0.174 | 0.214 / 0.244 | 12.22 / 10.00 |
+| old 8192 bulk | 2198.48 | 0.872 | 0.243 / 0.171 | 0.215 / 0.241 | 12.33 / 10.00 |
+| new 16356 bulk | 2953.90 | 0.651 | 0.205 / 0.110 | 0.191 / 0.145 | 14.05 / 10.09 |
+| old 16356 bulk | 2651.70 | 0.692 | 0.212 / 0.119 | 0.195 / 0.166 | 13.98 / 10.11 |
+| TCP/TLS | 3667.14 | 0.574 | 0.188 / 0.095 | 0.161 / 0.128 | 7.61 / 7.67 |
+
+### Linux virtual Ethernet comparison
+
+`bench/veth_matrix.py` at `f6798ffb` runs the same locked Linux arm64 release `transport` binary at `f02bc0e6` in two disposable network namespaces, each with a two-CPU quota on the four-vCPU LinuxKit guest. It checks interface type, link MTU, transfer length and reported QUIC MTU. IPv4, one bulk stream per fresh connection, ring TLS 1.3 AES-128-GCM, current-thread Quinn, 4 MiB requested UDP buffers, 8 MiB stream credit unless specified. Kernel TCP CUBIC with Nagle disabled. V1 means model BBR v1. QUIC CUBIC and v1 have equal initial windows at a given payload size. A TCP row runs once per round per link, using its own MSS. All timings reserved all 18 physical-host slots. Each matrix uses a shuffled warmup followed by seven shuffled rounds, seed 569. Each table cell is a median of trials unless specified. Per-peer process CPU includes setup and teardown. It excludes the Docker launcher, separate router, and work outside the transport processes. Transfer wall time starts after handshake. Linux RSS is a child high-water mark with an apparent launcher floor around 15.5 MiB. Treat small RSS differences as unresolved.
+
+- Plain uses a 1,500 B link with TSO and UDP segmentation enabled, generic receive offload disabled. GRO enables generic receive offload on both veth peers. These are separate runs. Neither establishes how many packets were actually merged. Both are directly bridged and use 256 MiB. This is a virtual network on the same kernel, with no physical NIC, link rate cap or internet path.
+- On plain, v1 used 1.497 ms/MiB versus TCP's 0.612. The two QUIC userspace components alone were 0.545 and 0.489, already exceeding TCP's total. All seven paired rounds favored TCP on both CPU and throughput, also with GRO. A UDP-only change cannot close the observed CPU gap if userspace work stays fixed.
+- Discarded two exploratory 20 ms runs with delay at sender egress. TCP measured 52.43 MiB/s with default tuning and 31.42 with both autotuning ceilings at 32 MiB. [tc-netem(8)](https://man7.org/linux/man-pages/man8/tc-netem.8.html) warns that TCP Small Queues can distort this arrangement. The retained delayed topology puts netem on the separate forwarding namespace's egress to each receiver, using explicit bidirectional host routes on one isolated bridge. The first two-bridge topology timed out in warmup with zero rows and was discarded. The retained setups verified routes at teardown and rejected sampled QUIC RTTs below 95% of configured delay. No host networking changes.
+- Jumbo uses one 9,000 B link for both payload sizes and TCP. At 8 MiB stream credit the first matrix showed 1,552.51 → 2,367.83 MiB/s and 1.292 → 0.748 ms/MiB for 1,452 → 8,192 B. Paired median CPU fell 42.29% but mixed p99 rose 217.24% and bulk client RSS rose 76.96%. This rules out blindly increasing MTU.
+
+Reproduce with a local image containing Python 3.10+, iproute2, ethtool and the Linux release binary on the host at `$bin`. The image used here was `riser-e2e:local` and the executable SHA-256 was `9b86809e928082dddb754d6a736c4fcd6b4608d8f765889bda9805c80663ffb2`.
+
+```sh
+matrix() { python3 -B bench/veth_matrix.py riser-e2e:local "$bin" "$@"; }
+matrix --mixed
+matrix --gro --mixed
+matrix --gro --link-mtu 9000 --mtu 1452 8192 --arms tcp v1 --mixed
+matrix --gro --delay 10 --tcp-max-mib 32 --mib 64 --arms tcp cubic v1 --mixed
+matrix --gro --link-mtu 9000 --mtu 1452 8192 --arms tcp v1 --stream-window-kib 0 8192 --mixed
+matrix --gro --delay 40 --tcp-max-mib 32 --mib 64 --arms tcp v1 --mixed
+matrix --delay 10 --loss 1 --tcp-max-mib 32 --mib 8 --arms tcp cubic v1 --mixed
+```
+
+In command order the matrices are plain, gro, jumbo, router, win, long and loss. All 259 measured trials completed. Each mixed trial measures a high-priority QUIC echo stream with a 2 ms schedule and one outstanding request. Parentheses count skipped probe slots, including slots skipped when RTT exceeds the interval. p99 is a median of trial percentiles. TCP is bulk only. Loss columns count sender QUIC lost packets or TCP RetransSegs and are different metrics. The receive column is the maximum client UDP RcvbufErrors delta. No injected loss unless stated.
+
+| Matrix | Controller, UDP bytes, workload | MiB/s | CPU ms/MiB | Client user / system | Server user / system | p50 / p99 ms (skips) | Loss median / max | Receive errors | RSS MiB C / S |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| plain | TCP/TLS bulk | 3105.44 | 0.612 | 0.196 / 0.140 | 0.180 / 0.110 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| plain | cubic 1452 bulk | 1277.25 | 1.527 | 0.568 / 0.201 | 0.463 / 0.293 | — | 0 / 0 | 0 | 15.53 / 15.44 |
+| plain | v1 1452 bulk | 1330.62 | 1.497 | 0.545 / 0.189 | 0.489 / 0.268 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| plain | cubic 1452 mixed | 1273.67 | 1.557 | 0.572 / 0.197 | 0.468 / 0.300 | 1.397 / 5.592 (11) | 0 / 0 | 0 | 15.44 / 15.44 |
+| plain | v1 1452 mixed | 1229.84 | 1.552 | 0.566 / 0.182 | 0.497 / 0.307 | 0.659 / 2.158 (1) | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | TCP/TLS bulk | 2919.19 | 0.631 | 0.192 / 0.162 | 0.175 / 0.099 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | cubic 1452 bulk | 1377.04 | 1.447 | 0.539 / 0.172 | 0.462 / 0.263 | — | 0 / 0 | 0 | 15.53 / 15.44 |
+| gro | v1 1452 bulk | 1271.74 | 1.553 | 0.603 / 0.169 | 0.480 / 0.313 | — | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | cubic 1452 mixed | 1361.11 | 1.392 | 0.555 / 0.163 | 0.458 / 0.280 | 1.246 / 5.411 (19) | 0 / 0 | 0 | 15.44 / 15.44 |
+| gro | v1 1452 mixed | 1308.04 | 1.527 | 0.551 / 0.194 | 0.501 / 0.278 | 0.944 / 2.392 (1) | 0 / 0 | 0 | 15.44 / 15.44 |
+| jumbo | TCP/TLS bulk | 3279.67 | 0.574 | 0.189 / 0.138 | 0.165 / 0.080 | — | 0 / 0 | 0 | 15.57 / 15.65 |
+| jumbo | v1 1452 bulk | 1552.51 | 1.292 | 0.501 / 0.134 | 0.421 / 0.236 | — | 0 / 0 | 0 | 15.57 / 15.57 |
+| jumbo | v1 8192 bulk | 2367.83 | 0.748 | 0.235 / 0.168 | 0.235 / 0.098 | — | 0 / 0 | 0 | 27.54 / 15.57 |
+| jumbo | v1 1452 mixed | 1524.19 | 1.311 | 0.498 / 0.137 | 0.438 / 0.238 | 0.908 / 1.440 (0) | 0 / 0 | 0 | 15.57 / 15.57 |
+| jumbo | v1 8192 mixed | 2806.78 | 0.671 | 0.230 / 0.135 | 0.219 / 0.085 | 0.876 / 5.117 (10) | 0 / 0 | 0 | 22.42 / 15.57 |
+| win | TCP/TLS bulk | 3028.79 | 0.622 | 0.206 / 0.150 | 0.186 / 0.126 | — | 0 / 12 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 1452 bulk | 1251.70 | 1.582 | 0.583 / 0.181 | 0.491 / 0.314 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-default 1452 bulk | 1231.26 | 1.599 | 0.581 / 0.209 | 0.527 / 0.297 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 8192 bulk | 2238.42 | 0.818 | 0.271 / 0.182 | 0.248 / 0.138 | — | 0 / 0 | 0 | 28.66 / 15.78 |
+| win | v1-default 8192 bulk | 2238.28 | 0.818 | 0.274 / 0.160 | 0.248 / 0.151 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 1452 mixed | 1241.42 | 1.593 | 0.551 / 0.199 | 0.495 / 0.312 | 0.847 / 2.212 (1) | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-default 1452 mixed | 1173.91 | 1.664 | 0.608 / 0.232 | 0.526 / 0.309 | 0.667 / 1.562 (0) | 0 / 0 | 0 | 15.69 / 15.69 |
+| win | v1-8MiB 8192 mixed | 2092.41 | 0.886 | 0.274 / 0.214 | 0.259 / 0.154 | 2.014 / 4.917 (23) | 0 / 0 | 0 | 28.62 / 15.69 |
+| win | v1-default 8192 mixed | 2245.19 | 0.815 | 0.282 / 0.134 | 0.266 / 0.129 | 0.900 / 1.644 (0) | 0 / 0 | 0 | 15.90 / 15.77 |
+| router | TCP/TLS bulk | 90.99 | 1.025 | 0.325 / 0.162 | 0.269 / 0.213 | — | 0 / 0 | 0 | 15.69 / 15.69 |
+| router | cubic 1452 bulk | 149.49 | 2.726 | 0.792 / 0.542 | 0.713 / 0.682 | — | 33 / 328 | 0 | 15.69 / 15.77 |
+| router | v1 1452 bulk | 155.08 | 2.660 | 0.752 / 0.572 | 0.681 / 0.647 | — | 20 / 186 | 0 | 15.69 / 15.69 |
+| router | cubic 1452 mixed | 151.32 | 2.564 | 0.776 / 0.501 | 0.711 / 0.633 | 22.290 / 31.273 (196) | 40 / 143 | 0 | 15.78 / 15.69 |
+| router | v1 1452 mixed | 151.64 | 2.578 | 0.752 / 0.558 | 0.724 / 0.604 | 22.098 / 25.743 (192) | 80 / 380 | 0 | 15.69 / 15.69 |
+| long | TCP/TLS bulk | 44.85 | 0.952 | 0.271 / 0.208 | 0.199 / 0.209 | — | 4 / 21 | 0 | 15.69 / 15.69 |
+| long | v1 1452 bulk | 42.17 | 3.590 | 1.061 / 0.709 | 0.957 / 0.882 | — | 223 / 631 | 0 | 15.69 / 15.69 |
+| long | v1 1452 mixed | 41.69 | 3.499 | 0.929 / 0.807 | 1.065 / 0.826 | 82.642 / 89.605 (778) | 20 / 240 | 0 | 15.69 / 15.69 |
+| loss | TCP/TLS bulk | 0.75 | 8.284 | 2.536 / 3.593 | 0.579 / 1.849 | — | 58 / 73 | 0 | 15.69 / 15.69 |
+| loss | cubic 1452 bulk | 0.83 | 37.419 | 8.068 / 8.099 | 10.428 / 11.386 | — | 63 / 69 | 0 | 15.69 / 15.69 |
+| loss | v1 1452 bulk | 27.26 | 13.821 | 1.841 / 4.564 | 2.467 / 5.439 | — | 66 / 127 | 0 | 15.69 / 15.69 |
+| loss | cubic 1452 mixed | 0.76 | 48.275 | 11.118 / 11.354 | 13.242 / 12.296 | 30.969 / 53.034 (4942) | 65 / 71 | 0 | 15.69 / 15.69 |
+| loss | v1 1452 mixed | 27.50 | 14.941 | 2.146 / 4.058 | 2.293 / 5.883 | 22.668 / 25.919 (133) | 86 / 197 | 0 | 15.78 / 15.77 |
+
+### What to change in deployment
+
+- **Use a verified path MTU and size the flow-control window independently.** The second jumbo matrix (win) interleaved default credit of 1,250,000 bytes and 8 MiB on each payload size. At 8,192 B, default credit kept bulk throughput almost identical (2,238.28 versus 2,238.42 MiB/s). Mixed p99 was 1.644 versus 4.917 ms and client peak RSS was 15.90 versus 28.62 MiB. Both improved seven times out of seven. Relative to 1,452 B and 8 MiB of credit, 8,192 B with default credit improved paired bulk throughput 76.99% and cut CPU 47.22%, winning all seven rounds on both. Compared with 1,452 B and **default** credit, mixed p99 medians were 1.644 versus 1.562 ms, with five of seven paired p99 wins. Do not assume an unconditional latency improvement. See [deployment notes](docs/congestion.md#controlled-jumbo-networks).
+- **The 1,500 B deficit is real on a virtual link.** At 20 ms added RTT (router), v1 completed 64 MiB faster than TCP in all seven rounds (+73.51% paired median), but used more CPU in all seven. At 80 ms (long), v1 lost six of seven on throughput (−9.27% paired median) and all seven on CPU (+294.80%). These tests used 32 MiB TCP autotuning ceilings on each side. They measure cold 64 MiB transfers, not steady state.
+- **Audit loss declarations before increasing the send budget.** In the 80 ms run with no deliberate loss, one v1 transfer declared 631 packets lost while the final server TX and client RX datagram totals differed by four. Stats are taken at different times. This discrepancy is compatible with late delivery or spurious loss detection, but does not identify which packet numbers arrived or prove a cause. The next measurement should match packet numbers, ACK times and loss thresholds with queue observations.
+- The 20 and 80 ms router qdiscs reported zero drops across warmup and measured runs. TCP ranged from 12.29 to 136.91 MiB/s at 20 ms versus 145.88 to 166.27 for Quinn v1. At 80 ms TCP ranged from 41.94 to 47.50 versus 39.44 to 43.14. No physical WAN or NIC claim.
+- **The lossy throughput advantage depended on the congestion controller.** With 20 ms added RTT, independent 1% random loss in each direction and 8 MiB transfers, v1 reached 27.26 MiB/s versus Quinn CUBIC 0.83 and TCP CUBIC 0.75. Median wall times were 293.46, 9,603.58 and 10,713.43 ms. Paired v1/TCP throughput ratio was 37.88×, while paired CPU increased 78.54%. Mixed v1 p99 was 25.919 ms versus Quinn CUBIC 53.034. The router reported 274,861 packets sent and 2,852 dropped including warmup. The kernel loss sequence was unseeded. Both endpoints disabled TSO, GSO, veth GRO and UDP segmentation. This is a short loss stress test with different offload settings, not a prediction for TCP BBR, long transfers or other networks.
+- **No ordinary-MTU CPU parity.** Keep loopback as a regression check, continue measuring 1,500 B routed paths, and do not change the global MTU, receive credit, controller or Windows offload defaults based on these experiments.
+
+### Verification for the receive guard
+
+Locked workspace tests passed on macOS (490 passed, seven ignored) and LinuxKit (496 passed, six ignored). Strict Clippy passed for macOS, Linux and Windows GNU workspace targets with fuzz checked separately on the native platforms. The Apple fast UDP suite passed 21 with one ignored and its Clippy checks passed, including the transport benchmark. The protocol library suite with 4,096 proptest cases passed 421 with two ignored. All five Python congestion-report tests passed. Native Windows hardware was not exercised for this guard.
+
+## 2026-12-13 — Packet-level loss attribution and a paired regression check
+
+**The receiver discarded authenticated arrivals on the routed path.** In seven instrumented LinuxKit trials with 64 MiB, 80 ms added RTT, 1,452 B payloads and no injected loss, two trials declared 270 and 290 server packet numbers lost. The remaining five declared none. All 560 were accounted for by joining packet numbers within each transfer, direction and packet number space. The sender later acknowledged 168 as spurious losses. The receiver had classified the remaining 392 as possible duplicates. The forwarding qdisc reported zero drops including warmup. The largest observed reorder distance was 309. This explains these trials, not every loss on a WAN. No claim about the source of the reordering.
+
+- `74a2700b` counts previously lost in-flight packets acknowledged before their records expire and losses meeting the packet count threshold before the time threshold. Existing loss and congestion counters keep their meanings. `c66901cb` exports the counts. The simulated late data and ACK-only tests check the distinction.
+- `67ce8d8b` and `ebb2fe50` trace packet IDs on demand. The trace used the earlier expiry candidate but the original 129-number duplicate window. The first transfer declared 270 losses, with 89 later ACKs and 181 receiver rejections. The second had 79 later ACKs and 211 rejections. No overlap or unmatched numbers. Tracing affects timing and is excluded from all performance comparisons.
+- `b96bb098` replays 11,524 → 11,834 → 11,525. The original implementation rejected 11,525 even though it had never seen it. `f3c2398d` uses eight 64-bit words indexed by packet number modulo 512. It leaves the sender's loss thresholds unchanged. An in-order receive sets one bit. Gaps clear only skipped slots, or the entire fixed array on a large jump. The bit storage costs 48 additional bytes per number space. Tests cover wrap, the 62-bit limit, late duplicates, and the earliest missing number against a set oracle.
+
+### Which changes survived measurement
+
+The `pa` trials paired `c66901cb` (baseline) with `f287fd11` (candidate). The candidate stopped scanning loss history after the first live send. In the deliberately failing work test at `c79ee6a1`, the old implementation inspected 24,895 / 98,943 / 394,495 records for 256 / 512 / 1,024 steps. The shortcut inspected 383 / 767 / 1,535, matching the full scan in 4,096 generated sequences. **Withdrawn in `b0eb2cd8`.** Despite the work reduction, paired mixed loss p99 rose 24.31% and client RSS rose 15.08%. A second run (re1) again flagged p99 (+69.03%) and RSS (+10.73%). The random loss sequences differ and these runs do not establish causality. The full-scan oracle and reproduction are available at the cited commits.
+
+The `st` trials held the expiry shortcut constant and skipped requesting Linux SO_TIMESTAMPNS in the Tokio adapter only, as the endpoint reads its own monotonic clock. Isolated experiment from `b50712ed`, candidate SHA-256 `5cc95a0cc9185624ea665a709ba5450280ae2af64616a273415d15ec62e28818`. Direct bulk CPU −0.67% and 80 ms bulk −4.89%, but 1% loss bulk throughput −5.12% and CPU +7.87%. Kept out of production. The direct-link CPU gap remains.
+
+### Matched trials
+
+`d4de7302` interleaves two executables on the same network. `b50712ed` checks complete blocks, stable identities and workload settings, pairs by round and flags regressions per metric. The reporter defaults to zero tolerance. A 5% screen here is a review aid, not a statistical test. CI runs deterministic report tests. Real timings run on the reserved host.
+
+All rows are model BBR v1 in the LinuxKit veth topology above. Seven measured shuffled rounds after one discarded block, one file per test. The suffix 0 means direct 256 MiB with GRO, 80 means routed 64 MiB with 40 ms delay each way and GRO, and 1 means routed 32 MiB with 10 ms delay each way, 1% random loss each way and segmentation offloads disabled. Kernel loss draws are independent of the trial seed. The `pa` seed was 7713. The `re1` and `st` seed was 9019. The `rx` seed was 13131. `rx` compares the original receiver (`b96bb098`) with the ring (`f3c2398d`, built before removing an unused import). The expiry shortcut is absent on both sides of `rx`.
+
+Single-column metrics are medians. Loss counts are **sums** over all seven trials of server declared losses / subsequently acknowledged / packet-threshold-only. Late ACKs give a lower bound on spurious loss, and more late ACKs can indicate better acceptance of reordering. Mixed latency is p50 / p99 with skipped probe slots in parentheses. Changes are median paired percentages for throughput / CPU / mixed p99. They can differ in sign from ratios of separate medians.
+
+| Run | Cell | MiB/s | ms/MiB | Client user / system | Server user / system | Latency ms (skips) | RSS MiB C / S | Lost / late / threshold | Paired changes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| pa0 | bulk baseline | 1168.60 | 1.680 | 0.621 / 0.204 | 0.516 / 0.334 | — | 15.81 / 15.81 | 0 / 0 / 0 | — |
+| pa0 | bulk candidate | 1173.57 | 1.656 | 0.604 / 0.212 | 0.534 / 0.315 | — | 15.82 / 15.82 | 0 / 0 / 0 | -0.52% / -0.28% |
+| pa0 | mixed baseline | 1202.12 | 1.646 | 0.616 / 0.207 | 0.516 / 0.341 | 1.440 / 2.330 (7) | 15.81 / 15.82 | 0 / 0 / 0 | — |
+| pa0 | mixed candidate | 1165.41 | 1.672 | 0.605 / 0.229 | 0.526 / 0.329 | 1.169 / 2.182 (3) | 15.82 / 15.80 | 0 / 0 / 0 | +0.36% / +0.83% / +5.62% |
+| pa80 | bulk baseline | 41.61 | 4.118 | 1.207 / 0.761 | 1.163 / 0.937 | — | 15.82 / 15.80 | 245 / 154 / 245 | — |
+| pa80 | bulk candidate | 42.32 | 4.008 | 1.114 / 0.743 | 1.277 / 0.918 | — | 15.81 / 15.82 | 880 / 287 / 880 | -1.26% / +0.40% |
+| pa80 | mixed baseline | 42.68 | 4.006 | 1.255 / 0.699 | 1.223 / 0.915 | 82.526 / 89.120 (745) | 15.81 / 15.81 | 1250 / 335 / 1250 | — |
+| pa80 | mixed candidate | 42.71 | 3.878 | 1.153 / 0.725 | 1.121 / 0.974 | 82.692 / 90.781 (746) | 15.82 / 15.82 | 470 / 358 / 470 | +0.09% / -4.69% / +2.66% |
+| pa1 | bulk baseline | 69.36 | 8.306 | 1.331 / 2.123 | 1.285 / 3.567 | — | 20.11 / 15.81 | 2904 / 1058 / 2898 | — |
+| pa1 | bulk candidate | 70.91 | 8.486 | 1.254 / 2.179 | 1.357 / 3.547 | — | 19.73 / 15.82 | 2478 / 730 / 2466 | +3.49% / -0.50% |
+| pa1 | mixed baseline | 68.81 | 8.124 | 1.378 / 2.111 | 1.316 / 3.476 | 22.770 / 28.043 (219) | 17.20 / 15.80 | 2249 / 580 / 2237 | — |
+| pa1 | mixed candidate | 71.15 | 8.577 | 1.374 / 2.148 | 1.359 / 3.746 | 22.547 / 42.307 (209) | 20.00 / 15.81 | 2972 / 989 / 2961 | +3.40% / +2.54% / +24.31% |
+| re1 | bulk baseline | 70.77 | 7.522 | 1.180 / 1.994 | 1.123 / 3.073 | — | 21.86 / 15.82 | 2445 / 642 / 2438 | — |
+| re1 | bulk candidate | 70.90 | 7.832 | 1.300 / 2.021 | 1.196 / 3.194 | — | 19.82 / 15.82 | 3835 / 1234 / 3828 | -0.23% / +5.88% |
+| re1 | mixed baseline | 70.00 | 8.297 | 1.315 / 2.117 | 1.139 / 3.572 | 23.246 / 27.522 (213) | 19.26 / 15.82 | 3708 / 1206 / 3696 | — |
+| re1 | mixed candidate | 69.53 | 7.296 | 1.222 / 1.774 | 1.278 / 3.056 | 22.876 / 46.825 (213) | 21.88 / 15.82 | 4034 / 986 / 4027 | +0.24% / -5.48% / +69.03% |
+| st0 | bulk baseline | 1573.89 | 1.271 | 0.481 / 0.128 | 0.422 / 0.204 | — | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| st0 | bulk candidate | 1633.56 | 1.241 | 0.485 / 0.112 | 0.419 / 0.202 | — | 15.81 / 15.82 | 0 / 0 / 0 | +2.41% / -0.67% |
+| st0 | mixed baseline | 1649.31 | 1.212 | 0.490 / 0.106 | 0.410 / 0.207 | 0.790 / 1.596 (0) | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| st0 | mixed candidate | 1636.02 | 1.231 | 0.505 / 0.121 | 0.410 / 0.220 | 0.757 / 1.371 (0) | 15.82 / 15.82 | 0 / 0 / 0 | -0.24% / -0.48% / -2.43% |
+| st80 | bulk baseline | 42.23 | 4.257 | 1.175 / 0.797 | 1.278 / 0.946 | — | 15.82 / 15.82 | 446 / 232 / 446 | — |
+| st80 | bulk candidate | 41.73 | 4.011 | 1.163 / 0.707 | 1.186 / 0.953 | — | 15.82 / 15.82 | 681 / 327 / 681 | -1.48% / -4.89% |
+| st80 | mixed baseline | 40.62 | 4.199 | 1.143 / 0.808 | 1.359 / 0.946 | 82.917 / 92.363 (779) | 15.82 / 15.82 | 972 / 428 / 972 | — |
+| st80 | mixed candidate | 41.09 | 4.191 | 1.184 / 0.684 | 1.349 / 0.872 | 83.202 / 89.901 (787) | 15.82 / 15.82 | 723 / 310 / 723 | +0.77% / -0.56% / -2.24% |
+| st1 | bulk baseline | 69.25 | 6.931 | 1.042 / 1.911 | 0.987 / 3.102 | — | 19.50 / 15.82 | 4088 / 1354 / 4079 | — |
+| st1 | bulk candidate | 68.10 | 7.329 | 1.212 / 1.862 | 1.248 / 3.118 | — | 17.39 / 15.82 | 4019 / 1207 / 4012 | -5.12% / +7.87% |
+| st1 | mixed baseline | 69.00 | 7.843 | 1.224 / 2.090 | 1.291 / 3.244 | 22.338 / 28.366 (214) | 20.29 / 15.82 | 3504 / 671 / 3497 | — |
+| st1 | mixed candidate | 67.30 | 7.468 | 1.142 / 2.056 | 1.297 / 3.212 | 22.685 / 46.467 (217) | 20.25 / 15.82 | 3065 / 1196 / 3045 | -2.06% / -4.72% / -2.95% |
+| rx0 | bulk baseline | 1541.19 | 1.292 | 0.495 / 0.150 | 0.419 / 0.231 | — | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| rx0 | bulk candidate | 1606.85 | 1.247 | 0.491 / 0.123 | 0.400 / 0.237 | — | 15.82 / 15.82 | 0 / 0 / 0 | +4.80% / -3.31% |
+| rx0 | mixed baseline | 1539.88 | 1.293 | 0.491 / 0.154 | 0.418 / 0.217 | 1.070 / 2.139 (1) | 15.82 / 15.82 | 0 / 0 / 0 | — |
+| rx0 | mixed candidate | 1638.00 | 1.231 | 0.496 / 0.125 | 0.408 / 0.204 | 0.740 / 1.379 (0) | 15.82 / 15.82 | 0 / 0 / 0 | +8.11% / -7.86% / -41.75% |
+| rx80 | bulk baseline | 41.55 | 4.250 | 1.234 / 0.733 | 1.280 / 0.959 | — | 15.82 / 15.90 | 404 / 242 / 404 | — |
+| rx80 | bulk candidate | 41.90 | 4.204 | 1.221 / 0.744 | 1.346 / 0.920 | — | 15.82 / 15.82 | 500 / 500 / 500 | +1.02% / -1.64% |
+| rx80 | mixed baseline | 41.28 | 4.239 | 1.136 / 0.904 | 1.283 / 0.956 | 82.236 / 89.874 (777) | 15.82 / 15.82 | 1120 / 410 / 1120 | — |
+| rx80 | mixed candidate | 41.75 | 4.263 | 1.282 / 0.737 | 1.310 / 0.949 | 82.701 / 110.086 (775) | 15.82 / 15.82 | 814 / 814 / 814 | +0.27% / +2.06% / +20.82% |
+| rx1 | bulk baseline | 72.16 | 6.990 | 1.249 / 1.847 | 1.164 / 2.971 | — | 22.30 / 15.82 | 2317 / 557 / 2306 | — |
+| rx1 | bulk candidate | 72.92 | 7.058 | 0.994 / 2.020 | 1.007 / 2.894 | — | 21.81 / 15.82 | 2368 / 669 / 2354 | +0.75% / -2.58% |
+| rx1 | mixed baseline | 74.57 | 7.009 | 1.133 / 1.914 | 1.104 / 2.945 | 22.326 / 25.891 (202) | 22.93 / 15.84 | 2151 / 450 / 2142 | — |
+| rx1 | mixed candidate | 73.86 | 7.480 | 1.206 / 1.960 | 1.204 / 3.062 | 22.392 / 26.570 (203) | 22.34 / 15.82 | 2356 / 727 / 2349 | -1.71% / +1.49% / -0.88% |
+| mx80 | mixed baseline | 79.88 | 3.432 | 1.074 / 0.560 | 1.058 / 0.706 | 82.099 / 91.505 (3919) | 17.01 / 15.82 | 4501 / 1832 / 4501 | — |
+| mx80 | mixed candidate | 80.58 | 3.398 | 1.070 / 0.543 | 1.021 / 0.690 | 82.225 / 105.012 (3908) | 15.82 / 15.82 | 2847 / 2829 / 2847 | +0.58% / -2.40% / -3.12% |
+| mx1 | mixed baseline | 120.04 | 9.454 | 1.514 / 2.263 | 1.336 / 4.299 | 23.333 / 45.932 (745) | 27.50 / 15.82 | 11336 / 1045 / 11315 | — |
+| mx1 | mixed candidate | 121.17 | 9.627 | 1.623 / 2.247 | 1.325 / 4.501 | 23.166 / 49.153 (737) | 25.58 / 15.82 | 12788 / 2626 / 12754 | -1.26% / +3.64% / +6.91% |
+| tail80 | mixed baseline | 83.15 | 3.061 | 1.001 / 0.441 | 0.980 / 0.651 | 82.025 / 93.323 (6036) | 16.70 / 15.82 | 5532 / 2617 / 5532 | — |
+| tail80 | mixed candidate | 83.19 | 3.159 | 1.028 / 0.516 | 0.997 / 0.641 | 81.821 / 113.490 (6036) | 15.82 / 15.91 | 3696 / 3696 / 3696 | +0.76% / +4.18% / +2.64% |
+| tail1 | mixed baseline | 130.21 | 9.508 | 1.539 / 2.218 | 1.346 / 4.322 | 23.349 / 48.409 (1819) | 28.25 / 15.82 | 30230 / 2437 / 30158 | — |
+| tail1 | mixed candidate | 130.37 | 9.621 | 1.586 / 2.254 | 1.365 / 4.395 | 23.653 / 51.126 (1815) | 30.27 / 15.82 | 32511 / 5247 / 32447 | +0.49% / +3.82% / +2.18% |
+
+### Reproduction and interpretation
+
+Build the indicated pair with `cargo build --locked --release -p bench --bin transport` for the guest. Preserve each executable. Use the current script for both. The executable hashes and build order are included in each JSONL record. Replace `$base`, `$candidate` and `$seed` for each pair.
+
+```sh
+paired() {
+  python3 -B bench/veth_matrix.py riser-e2e:local "$base" --candidate "$candidate" \
+    --arms v1 --rounds 7 --seed "$seed" "$@"
+}
+paired --mixed --gro --mib 256 > direct.jsonl
+paired --mixed --gro --delay 40 --tcp-max-mib 32 --mib 64 > routed.jsonl
+paired --mixed --delay 10 --loss 1 --tcp-max-mib 32 --mib 32 > lossy.jsonl
+python3 -B bench/veth_report.py routed.jsonl --tolerance-percent 5
+seed=15159
+paired --mixed-only --delay 40 --gro --tcp-max-mib 32 --mib 640 > sustained.jsonl
+paired --mixed-only --delay 10 --loss 1 --tcp-max-mib 32 --mib 192 > sustained-loss.jsonl
+seed=19171
+paired --mixed-only --delay 40 --gro --tcp-max-mib 32 --mib 1024 > tail80.jsonl
+paired --mixed-only --delay 10 --loss 1 --tcp-max-mib 32 --mib 512 > tail1.jsonl
+python3 -B bench/veth_report.py tail80.jsonl --min-probes 100 --tolerance-percent 5
+python3 -B bench/veth_report.py tail1.jsonl --min-probes 100 --tolerance-percent 5
+python3 -B bench/veth_matrix.py riser-e2e:local "$candidate" --trace-loss --arms v1 \
+  --delay 40 --gro --tcp-max-mib 32 --mib 64 > trace.jsonl
+python3 -B bench/loss_report.py trace.jsonl
+```
+
+The candidate diagnostic run had 402 declarations, all later acknowledged, with zero receiver rejections. The two diagnostic series used different traffic realizations. The matched `rx80` series is stronger evidence. All 1,314 declared losses in the ring arm were subsequently acknowledged, compared with 652 of 1,524 in the original arm. Both 80 ms qdiscs reported zero drops. This resolves the measured receiver discard pattern within 511 packets of the high-water mark. It does not prevent an early loss decision at the sender.
+
+The `rx0` bulk paired CPU change was −3.31% with an interquartile range of −4.18% to +0.79%. Mixed CPU changed −7.86% with an interquartile range of −9.83% to +4.31%. The short `rx80` mixed trial flagged a +20.82% paired p99 change, with only 18–19 echo samples per trial. The reported p99 is therefore the maximum in every one of those trials. The `mx` follow-up used 640 MiB at 80 ms and 192 MiB at 20 ms with 1% loss, mixed only. The longer 80 ms trials still yielded only 94–99 samples, so the sample-count check correctly rejected this series for tail analysis. The final tail confirmation used the larger transfers in the commands above.
+
+**Decision at `62b7a385` — keep the original receiver window.** Across seven 1 GiB pairs the 80 ms trials delivered 146–149 probes each. The ring used more CPU in six rounds (+4.18%, IQR +2.08 to +5.45%) and had worse p99 in five (+2.64%, IQR −4.60 to +15.51%). All 3,696 server losses in that arm received later acknowledgments, versus 2,617 of 5,532 on the baseline. Netem reported zero drops. The observed improvement in late delivery is real, yet does not offset the CPU and latency results for this deployment.
+
+At 20 ms RTT with 1% injected loss, 512 MiB pairs completed 150–167 probes each. The ring used more CPU in five rounds (+3.82%, IQR −0.77 to +4.64%) and had worse p99 in five (+2.18%, IQR −2.11 to +11.41%). Server loss declarations rose 5.61% paired. The qdisc dropped 74,979 packets across both directions and all arms including warmup. No peer reported UDP receive-buffer errors in any of the 336 timed trials. Both final reports completed with regression flags. The IQR is descriptive and does not establish causality.
+
+The production path still drops arrivals beyond the 129-number tracking window. The new counters, trace, replay and report checks remain. The failed reproducer and alternative implementation are independently available at `b96bb098` and `f3c2398d`. The measurements point to a sender-side question for future work. How much data was already scheduled for retransmission before the late ACKs arrived? Avoid raising the sender's packet loss threshold globally without a matched true-loss control.
+
+### Final checks at 62b7a385
+
+The final locked workspace suites passed 493 tests on macOS (seven ignored) and 499 on LinuxKit (six ignored). The protocol library passed 424 tests with two ignored at `PROPTEST_CASES=4096`. Apple fast UDP passed 21 with one ignored. All 19 Python report tests passed, including the new trace-matching and partial-block cases. Formatting and strict Clippy passed on macOS, Linux and Windows GNU, with native fuzz targets checked separately. Windows was cross-compiled only. The CI workflow runs the deterministic Python checks on its configured triggers. Timed network runs remain a separate reserved-host step.
+
+## 2026-12-13 — Retest loss-history early exit on Boat
+
+The earlier laptop runs are separate experiments. No laptop or local VM was used for this round of compilation, tests or timing. The default Boat VM had four AMD EPYC vCPUs, 8 GB RAM, x86_64 Ubuntu 24.04.4, Linux 7.0.0-44-generic, Rust 1.97.1 and Docker 29.7.0. Both endpoints and the forwarding hop shared this VM. There is no physical WAN or cross-architecture claim.
+
+- Full uses the tree at `5dd958dd`. Prefix (`7ed121c3`) uses exactly the same tree with the original two-file loss-history diff from `c66901cb` to `f287fd11`. Both use the original 129-number receiver window. The prefix walk removes expired packets in packet-number order until the first live send. Send time is nondecreasing by packet number within one space, even when the loss discovery order differs. Entries exactly two probe timeouts old remain. The bound applies to expiration checks. Tree removal still has a cost.
+- Locked release builds on the same VM, four jobs, no sccache installed. Binary SHA-256 full `8a2d3c4062ae62a1648577352cce0fd41293be771a344210881230b5c4dc02dc` and prefix `d7de1aac79b62bf2509cc08625b97bfe9182290878ba4b44f83e05e3bf7ed9e6`.
+- Same 1,500 B isolated veth harness, 1,452 B UDP payloads, model BBR v1, one warmup block and seven measured blocks per matrix (14 for pinned). Each endpoint has a two-vCPU quota and an 8 MiB stream window. Each mixed trial has a high-priority 2 ms echo schedule. The report requires at least 100 echo samples per mixed trial. Its 5% review threshold was fixed before timing. The shuffle seed does not seed kernel loss. The image was made from the VM's Ubuntu Python 3.12, iproute2, ethtool, sleep, cat and their runtime libraries.
+- Direct, control and pinned use 512 MiB and GRO. Control repeats direct with a second seed. Pinned also fixes server and client affinity at vCPUs 1 and 2 respectively. WAN uses 1 GiB with GRO and 40 ms added per direction. Loss and repeat use 512 MiB with 10 ms added each way, 1% random loss and segmentation offloads disabled. As above, CPU is the sum for both peer processes. Triples are paired median changes in throughput / CPU / p99. A negative CPU or p99 change is favorable. Absolute columns are independent medians. Loss counts are sender declarations / later acknowledged packets per trial.
+
+| Path | Expiry | MiB/s | ms/MiB | Client user / sys | Server user / sys | p50 / p99 ms | Probes | RSS MiB C / S | Lost / late | Paired changes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| loss mixed | Full | 80.63 | 17.332 | 2.284 / 3.204 | 2.270 / 9.590 | 27.984 / 52.515 | 210–227 | 22.02 / 21.88 | 4827 / 973 | — |
+| loss mixed | Prefix | 83.16 | 16.737 | 2.217 / 3.058 | 2.243 / 9.361 | 27.404 / 54.136 | 203–224 | 21.98 / 21.99 | 4981 / 1133 | +2.50% / -5.90% / -1.81% |
+| repeat mixed | Full | 85.61 | 16.396 | 2.225 / 3.017 | 2.163 / 8.955 | 27.083 / 48.792 | 207–219 | 22.03 / 21.93 | 4977 / 1178 | — |
+| repeat mixed | Prefix | 84.12 | 16.519 | 2.128 / 2.979 | 2.083 / 9.261 | 27.791 / 48.280 | 204–220 | 21.86 / 21.96 | 5026 / 1263 | -1.26% / +0.75% / -3.73% |
+| wan mixed | Full | 84.32 | 5.846 | 1.812 / 1.252 | 1.687 / 1.157 | 82.075 / 92.141 | 143–148 | 22.02 / 22.02 | 84 / 84 | — |
+| wan mixed | Prefix | 84.62 | 5.956 | 1.825 / 1.257 | 1.680 / 1.102 | 81.824 / 116.840 | 143–148 | 21.98 / 21.82 | 155 / 144 | +0.56% / -0.83% / -0.11% |
+| direct bulk | Full | 506.46 | 3.794 | 1.294 / 0.422 | 1.116 / 0.772 | — | — | 22.19 / 21.98 | 0 / 0 | — |
+| direct bulk | Prefix | 535.53 | 3.514 | 1.245 / 0.438 | 1.023 / 0.732 | — | — | 22.20 / 22.08 | 0 / 0 | +12.55% / -11.83% |
+| direct mixed | Full | 578.81 | 3.318 | 1.191 / 0.411 | 0.927 / 0.687 | 1.123 / 4.588 | 302–578 | 22.05 / 21.96 | 0 / 0 | — |
+| direct mixed | Prefix | 539.30 | 3.432 | 1.253 / 0.438 | 1.045 / 0.682 | 1.030 / 4.726 | 330–456 | 22.08 / 21.83 | 0 / 0 | +4.22% / -3.43% / +8.61% |
+| control bulk | Full | 666.37 | 2.863 | 1.087 / 0.356 | 0.836 / 0.621 | — | — | 22.09 / 21.96 | 0 / 0 | — |
+| control bulk | Prefix | 524.10 | 3.536 | 1.135 / 0.542 | 0.839 / 0.956 | — | — | 22.10 / 22.02 | 0 / 0 | -8.32% / +7.94% |
+| control mixed | Full | 678.67 | 2.843 | 1.064 / 0.329 | 0.805 / 0.614 | 0.878 / 4.590 | 326–540 | 21.91 / 22.02 | 0 / 0 | — |
+| control mixed | Prefix | 657.07 | 2.940 | 1.061 / 0.360 | 0.876 / 0.631 | 0.885 / 2.924 | 278–498 | 22.08 / 21.93 | 0 / 0 | +0.24% / +0.21% / -38.14% |
+| pinned bulk | Full | 578.52 | 3.328 | 1.042 / 0.507 | 0.898 / 0.887 | — | — | 21.99 / 21.96 | 0 / 0 | — |
+| pinned bulk | Prefix | 656.72 | 2.903 | 1.016 / 0.375 | 0.887 / 0.643 | — | — | 21.96 / 21.85 | 0 / 0 | -0.77% / +0.43% |
+| pinned mixed | Full | 616.52 | 3.052 | 1.053 / 0.385 | 0.916 / 0.655 | 1.191 / 3.100 | 251–549 | 22.02 / 21.98 | 0 / 0 | — |
+| pinned mixed | Prefix | 660.15 | 2.873 | 1.030 / 0.366 | 0.863 / 0.642 | 0.971 / 2.550 | 349–579 | 21.84 / 21.89 | 0 / 0 | +1.59% / -1.27% / -4.21% |
+
+- The two loss runs had 14 matched pairs. Median paired changes were +1.77% throughput, −2.53% CPU (9 wins, IQR −5.96 to +1.06%) and −2.77% p99 (8 wins, IQR −9.86 to +6.48%). CPU changed sign in the repeat. The first run flagged late ACKs/MiB (+7.44%), the repeat did not. Across both runs, loss declarations changed −1.38%, late ACKs −1.61% and client/server RSS −0.36% / +0.31%. These longer transfers did not reproduce the earlier LinuxKit tail or RSS spikes. This doesn't rule them out on that platform.
+- The 80 ms run had no report flags. Independent p99 medians increased from 92.141 to 116.840 ms, while matched p99 moved −0.11% (IQR −1.17 to +17.85%). Those statistics answer different questions. The large upper tail limits what can be inferred from seven pairs.
+- Direct flagged mixed p99 (+8.61%). Control flagged bulk throughput (−8.32%), bulk CPU (+7.94%) and mixed p50 (+7.95%), while mixed p99 moved −38.14%. The 14 pinned pairs for each workload raised no flags. Pinned bulk CPU changed +0.43%, mixed CPU −1.27% and mixed p99 −4.21% (7 of 14 better, IQR −16.69 to +42.31%). Neither peer declared losses in any direct trial, so these controls cannot measure savings from skipping live records. All 154 timed trials had zero UDP receive-buffer errors.
+
+**Decision — restore the early exit at `7ed121c3` on the performance branch.** A drain now inspects at most one live record plus those it removes. This resolves the scaling failure at `c79ee6a1` and cuts measured loss-history checks by 93.94% on the diagnostic transfers below. The paired data do not establish a repeatable end-to-end speedup or guarantee p99 parity. The receiver window, ACK scheduling, loss thresholds and congestion control are unchanged.
+
+Linux verification on Boat passed the locked workspace suite (501 passed, six ignored), formatting and strict Clippy. The separate locked protocol library run with `PROPTEST_CASES=4096` passed 426 with two ignored, including the comparison against full retention after randomized insertions, late ACKs and expiration, plus the deterministic scaling test. All 19 Python report tests passed. No new macOS or Windows run. The VM was deleted after archiving results locally under ignored `target/boat-loss/`.
+
+### Boat reproduction
+
+Use a fresh default Ubuntu VM and the guest-local image requirements in [the benchmark guide](docs/congestion.md#compare-against-tcp-away-from-loopback). The Boat workspace copy was verified against Git tree `3e27c6268d8cfbfebb780c87b6e4885c9e48cd82`. Export the patch from the source repository before copying to the sandbox, as the workspace transfer excludes commit history. Start from that tree with the patch outside the checkout and `$image` set to the local Docker image.
+
+```sh
+export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4 RUSTC_WRAPPER="$(command -v sccache || true)"
+cargo build --locked --release -p bench --bin transport
+cp target/release/transport ../base
+# Produced with git diff c66901cb f287fd11 -- quinn-proto/src/connection
+git apply ../expiry.patch
+cargo build --locked --release -p bench --bin transport
+cp target/release/transport ../prefix
+boat_pair() {
+  name=$1
+  shift
+  python3 -B bench/veth_matrix.py "$image" ../base --candidate ../prefix --arms v1 \
+    --rounds 7 --seed "$seed" "$@" > "$name.jsonl" || return
+  python3 -B bench/veth_report.py "$name.jsonl" --min-probes 100 --tolerance-percent 5
+}
+seed=19171
+boat_pair loss --delay 10 --loss 1 --tcp-max-mib 32 --mib 512 --mixed-only
+boat_pair direct --gro --mib 512 --mixed
+boat_pair wan --delay 40 --gro --tcp-max-mib 32 --mib 1024 --mixed-only
+seed=25819
+boat_pair repeat --delay 10 --loss 1 --tcp-max-mib 32 --mib 512 --mixed-only
+boat_pair control --gro --mib 512 --mixed
+# For the scheduling control only, use a disposable harness copy on Ubuntu.
+sed '/^def worker(command):/a\    import os\n    os.sched_setaffinity(0, {1 if command[1]=="server" else 2})' bench/veth_matrix.py >../pinned.py
+python3 -B ../pinned.py "$image" ../base --candidate ../prefix --arms v1 \
+  --rounds 14 --seed 32551 --gro --mib 512 --mixed > pinned.jsonl
+python3 -B bench/veth_report.py pinned.jsonl --rounds 14 --min-probes 100 --tolerance-percent 5
+```
+
+As documented in the guide, the report exits 1 on a metric flag. Check the flagged metrics before interpreting a run. A separate instrumented build counted the map size before each expiration check, counted actual predicate evaluations, and asserted after every drain that no expired record survived. With the same loss settings and three measured transfers (shuffle seed 569), full inspection would have visited 2,580,276 records across both peers. The prefix walk visited 156,349 (−93.94%, 16.50× fewer checks). The three server histories peaked at 61, 94 and 55 entries. The extra assertions and counters were excluded from timed builds.
+
+## 2026-12-13 — HTTP/3 interoperability and Rust stack comparison on Boat
+
+**Scope.** The four clients (Quinn + h3, Cloudflare Tokio, Cloudflare CLI and Google CLI) each downloaded the exact 1,048,613-byte body from all three servers (Quinn + h3, Cloudflare Tokio and Google CLI). All 12 combinations passed. Across the three separate benchmark series, 385 timed transfers and 55 warmups finished. Keep Quinn for now. Cloudflare Tokio is a credible alternative for the sender. Its HTTP/3 advantage at 80 ms was consistent with Cubic, while the direction of the CPU difference changed between the two BBRv2 runs. The standalone Google CLI does not set a speed ceiling.
+
+- Quinn `ad7f3c8e` (tree `cbc91c753201332617d557923a0870f5a1d1098f`) with [Hyperium h3](https://github.com/hyperium/h3/tree/059daa9706a43fed7d2d940b5c64403d0a19eb03) and its adapter pointed at this local Quinn 0.12. [Cloudflare quiche](https://github.com/cloudflare/quiche/tree/5a6e572a79311a957ec18efa2746a3fe0867b710) 0.30.1 and tokio-quiche 0.23.0 match the new `quiche-rs` checkout. [Google QUICHE](https://github.com/google/quiche/tree/0687d6457df802a2f33f9aabc289471421f50e3f) is a different C++ implementation. Both `quiche` and `google-quiche` local checkouts point to Google, at different commits.
+- The application protocol here is HTTP/3. We have no Riser stream benchmark or physical WAN result from this comparison. The numbers cover the complete example stacks, including the TLS provider, event loop, file handling, packet I/O and controllers. Riser would need its own integration with [ApplicationOverQuic](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/tokio-quiche/src/quic/connection/mod.rs#L787) or a lower-level event loop.
+- One default Boat VM, four AMD EPYC vCPUs, 8 GB, Linux 7.0.0-44-generic. Client and server pinned to vCPUs 2 and 1, each in a network namespace connected over 1,500 B veth links through a third namespace. No compiles during timing. Direct is routed with no added delay, 128 MiB. WAN is 64 MiB, 40 ms each way. Loss is 16 MiB, 10 ms and independent 1% netem loss each way, endpoint offloads disabled. Direct and WAN enabled endpoint GRO and UDP segmentation. The router had GRO/GSO/TSO off. Ping checks gave 0.068 / 80.124 / 20.099 ms average RTT respectively. Kernel random loss is not paired by seed.
+- Rust endpoints used release builds, a 1,350 B maximum UDP payload, one connection per GET, no Retry, requested 4 MiB client SO_RCVBUF, initial client stream/connection credit 8/16 MiB. The Quinn client verifies the ephemeral fixture CA. The Cloudflare clients disable certificate verification on the isolated network. Single-threaded Tokio peers use the same file contents and verify status 200, exact byte count, every byte and FIN. Cloudflare's separate CLI was also checked against Quinn in both directions. Smoke body length 1,048,613 B. This checks one GET per connection. It does not certify migration, 0-RTT, datagrams or general interoperability.
+- Each matrix discarded one randomized block and used seven shuffled blocks (Python random seed 569). The client timer runs from connection initiation to verified EOF. CPU and peak RSS use Linux wait4 over the whole peer processes including launch, excluding the harness. RSS includes the server reading the whole file. The duration of server shutdown is excluded from throughput. Per-peer user and system columns are ms/MiB. Independent medians need not add up. Last columns use median within-block percentage changes against Quinn Cubic or Quinn model v2 for BBRv2. Higher throughput and lower CPU are favorable.
+- Arm names give the server. `q` is Quinn, `tq` is Cloudflare Tokio and `cf` is the Cloudflare CLI. The default client is Quinn. A `t:` prefix switches the client to Cloudflare Tokio. `q-v1` and `q-v2` are the fork's model controllers with IW10. [Cloudflare maps bbr and bbr2 to BBRv2](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/quiche/src/recovery/mod.rs#L434-L442).
+- Excluded an earlier pass with 212,992 B default client socket buffers. It finished 72 direct trials, then showed receive-queue drops during the 80 ms warmup. The first Tokio-to-Tokio warmup took 23.21 seconds. We stopped during warmup, increased both clients' receive buffers and added per-trial UDP RcvbufErrors deltas. This was a setup correction. No paired effect size is attributed to the buffer change.
+
+| Path | Arm | MiB/s | ms/MiB | C user | C sys | S user | S sys | C RSS MiB | S RSS MiB | Δ speed | Δ CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| direct | cf-cubic | 277.56 | 6.159 | 1.951 | 0.586 | 1.679 | 1.888 | 10.76 | 146.22 | -14.71% | 21.87% |
+| direct | q-cubic | 337.64 | 4.882 | 1.642 | 0.426 | 1.183 | 1.632 | 16.93 | 146.19 | — | — |
+| direct | q-v1 | 296.98 | 5.624 | 1.844 | 0.495 | 1.320 | 1.982 | 10.76 | 145.13 | — | — |
+| direct | q-v2 | 294.56 | 5.710 | 1.867 | 0.471 | 1.302 | 2.154 | 10.75 | 145.84 | — | — |
+| direct | t:q-cubic | 298.23 | 5.594 | 2.107 | 0.368 | 1.228 | 1.903 | 15.80 | 146.91 | -11.27% | 9.80% |
+| direct | t:tq-bbr2 | 328.13 | 5.281 | 1.882 | 0.352 | 1.528 | 1.361 | 10.76 | 136.07 | 15.00% | -8.97% |
+| direct | t:tq-cubic | 292.19 | 5.935 | 2.048 | 0.401 | 1.446 | 1.890 | 16.66 | 138.35 | -13.28% | 21.56% |
+| direct | tq-bbr2 | 333.62 | 5.048 | 1.836 | 0.334 | 1.745 | 1.328 | 10.76 | 136.05 | 15.11% | -8.62% |
+| direct | tq-cubic | 352.05 | 5.144 | 1.732 | 0.429 | 1.478 | 1.502 | 16.42 | 138.09 | 2.15% | 5.37% |
+| wan | cf-cubic | 33.29 | 5.712 | 1.933 | 0.554 | 1.858 | 1.539 | 10.74 | 83.61 | -5.70% | -14.83% |
+| wan | q-cubic | 35.30 | 7.043 | 2.131 | 0.901 | 1.761 | 2.206 | 10.73 | 81.12 | — | — |
+| wan | q-v1 | 37.29 | 8.152 | 2.438 | 1.060 | 1.884 | 2.739 | 10.74 | 82.01 | — | — |
+| wan | q-v2 | 37.75 | 7.399 | 2.267 | 1.029 | 1.875 | 2.429 | 10.73 | 81.59 | — | — |
+| wan | t:q-cubic | 31.65 | 7.467 | 2.680 | 0.735 | 1.797 | 2.282 | 10.73 | 80.38 | -11.11% | 8.70% |
+| wan | t:tq-bbr2 | 41.72 | 6.789 | 2.354 | 0.660 | 1.893 | 2.033 | 13.09 | 76.70 | 10.56% | -5.25% |
+| wan | t:tq-cubic | 43.65 | 5.619 | 2.174 | 0.546 | 1.570 | 1.554 | 16.09 | 76.65 | 23.74% | -20.37% |
+| wan | tq-bbr2 | 38.98 | 8.370 | 2.308 | 1.082 | 2.394 | 2.352 | 10.74 | 74.20 | 3.99% | 15.91% |
+| wan | tq-cubic | 41.73 | 5.142 | 1.723 | 0.585 | 1.620 | 1.403 | 10.73 | 73.91 | 18.20% | -18.00% |
+| loss | cf-cubic | 1.25 | 21.508 | 6.205 | 3.706 | 5.773 | 5.827 | 10.67 | 30.58 | 67.14% | -59.25% |
+| loss | q-cubic | 0.75 | 58.954 | 17.183 | 11.112 | 16.031 | 14.408 | 10.67 | 31.60 | — | — |
+| loss | q-v1 | 39.75 | 11.250 | 2.486 | 2.266 | 2.303 | 4.156 | 15.38 | 32.34 | — | — |
+| loss | q-v2 | 37.64 | 11.787 | 2.433 | 2.336 | 1.973 | 4.619 | 15.23 | 32.40 | — | — |
+| loss | t:q-cubic | 0.81 | 60.454 | 21.586 | 10.515 | 14.897 | 14.904 | 10.67 | 31.64 | 4.28% | 5.54% |
+| loss | t:tq-bbr2 | 44.11 | 10.889 | 3.376 | 1.837 | 2.455 | 3.264 | 14.12 | 25.47 | 13.33% | -3.68% |
+| loss | t:tq-cubic | 1.13 | 29.532 | 8.971 | 4.419 | 8.284 | 7.555 | 10.67 | 23.91 | 51.67% | -49.10% |
+| loss | tq-bbr2 | 47.70 | 11.242 | 2.429 | 1.923 | 2.650 | 3.676 | 15.63 | 25.06 | 20.87% | -0.55% |
+| loss | tq-cubic | 1.09 | 24.900 | 5.819 | 4.631 | 7.591 | 6.255 | 10.67 | 23.91 | 39.47% | -57.76% |
+
+### Rust results
+
+All 189 measured transfers finished, plus 27 warmups. Cold-start bulk only. Across the seven paired 80 ms samples, switching both peers from Quinn Cubic to Cloudflare Tokio Cubic increased speed 23.74% and reduced CPU 20.37% (seven CPU wins). Switching just the server gave +18.20% and −18.00% (seven CPU wins). Switching just the client gave −11.11% and +8.70%. With the same Quinn client, Cloudflare's CLI and Tokio servers also differed (33.29 versus 41.73 MiB/s). A CLI alone is a poor proxy for the Tokio implementation.
+
+Cloudflare Tokio BBRv2 against Quinn model v2 at both ends gave +10.56% speed and −5.25% CPU at 80 ms (four CPU wins). With the Quinn client held constant, Cloudflare BBRv2 raised CPU 15.91% there (one CPU win). On the 1% path it delivered 47.70 MiB/s to Quinn, the highest independent median, but paired CPU changed only −0.55% (four wins). The complete Cloudflare stack gained 13.33% speed at 3.68% lower CPU on that path. Controller selection greatly outweighed the library difference under loss. The 16 MiB test is shorter than the earlier 64 MiB BBR tests and has a different RTT.
+
+No client reported a receive-buffer drop in this matrix. The Cloudflare Tokio Cubic server reported 2,706 receive-buffer drops across seven direct trials and 68 in one 80 ms trial, excluding warmups. No such errors in the loss matrix. The router reported no drops at 80 ms and 10,224 across both directions in the loss simulation including warmup. Socket drops and netem drops have different causes. The absolute medians and matched effects in the unshaped runs varied between runs. For context, guest CPU steal accounted for about 4.5% of aggregate CPU time in the first sized direct run and 0.4% in the repeat. The Cloudflare Tokio server is a useful baseline for a raw-stream follow-up. This HTTP/3 comparison cannot justify changing Riser's transport or establish mixed-stream p99 or a throughput ceiling.
+
+A platform difference also surfaced in the [Windows Tokio receive code](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/tokio-quiche/src/quic/router/windows.rs#L29-L47). It cites Quinn #2041, accepts short final segments, drops unidentifiable oversized receives and attempts to turn off URO after three such events. Merged packets small enough to fit the single-datagram limit can evade that heuristic. This is source inspection only.
+
+### Repeat with both Rust peer buffers sized and Google included
+
+Both Rust servers now also request a 4 MiB receive buffer. These are new randomized blocks. The second matrix is not paired against the first. All 154 measured transfers completed, plus 22 warmups. Neither peer reported receive-buffer errors. The `g` prefix on a path identifies this repeat. The Google standalone server uses its defaults, a different TLS stack from Quinn, dynamic 1 KiB response chunks instead of a file read, and the [single-packet writer](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/tools/quic_server.cc#L145-L147). We built the standalone binaries using Clang, Bazel 8.2.1 `-c opt --copt=-O1`. Linker selection reverted to the Bazel default after GNU bfd rejected --start-lib. Google client → Quinn, Quinn → Google and Cloudflare Tokio → Google all passed the byte check with 1,048,613 B. Google client verification of the ephemeral certificate was disabled. All Google timing uses the Quinn client. The Google toy server is not representative of Chromium or an optimized production deployment.
+
+- At 80 ms, Cloudflare Tokio Cubic saved CPU against Quinn Cubic in seven of seven paired transfers with either client. A server-only swap gave +17.90% throughput and −16.20% combined CPU, while switching both ends gave +23.56% and −19.05%. Both changes were consistent with the first matrix. On the direct link the full-stack swap instead gave −5.66% speed and +11.09% CPU.
+- At 80 ms the full Cloudflare BBRv2 stack versus Quinn model v2 was 9.77% faster but used 1.68% more CPU. Switching only the sender increased combined CPU by 13.56% in the paired median, with no CPU wins in seven pairs. The corresponding sender-only change on the 1% loss path was +22.29% throughput with −3.66% CPU (four CPU wins). The speed improvement was more consistent than the CPU improvement.
+- Before choosing a library for Riser, separate sender batching, ACK load and pacing using its raw stream protocol. This is a higher priority than switching libraries on the basis of HTTP/3 throughput alone. Neither mixed latency nor TCP was measured in these runs.
+
+| Path | Arm | MiB/s | ms/MiB | C user | C sys | S user | S sys | C RSS MiB | S RSS MiB | Δ speed | Δ CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gdirect | google | 59.62 | 27.382 | 5.562 | 5.044 | 10.738 | 5.743 | 10.75 | 10.75 | -85.59% | 601.40% |
+| gdirect | q-cubic | 403.60 | 3.983 | 1.416 | 0.293 | 1.050 | 1.207 | 17.01 | 145.15 | — | — |
+| gdirect | q-v2 | 394.94 | 4.235 | 1.305 | 0.359 | 1.076 | 1.271 | 10.76 | 145.25 | — | — |
+| gdirect | t:q-cubic | 376.29 | 4.431 | 1.643 | 0.243 | 1.053 | 1.303 | 16.51 | 146.75 | -9.79% | 9.41% |
+| gdirect | t:tq-bbr2 | 372.62 | 4.575 | 1.513 | 0.301 | 1.320 | 1.145 | 10.75 | 136.24 | 3.49% | 1.10% |
+| gdirect | t:tq-cubic | 365.71 | 4.691 | 1.716 | 0.268 | 1.263 | 1.319 | 16.18 | 138.46 | -5.66% | 11.09% |
+| gdirect | tq-bbr2 | 427.18 | 3.965 | 1.408 | 0.296 | 1.305 | 1.076 | 10.75 | 136.08 | 6.02% | -3.92% |
+| gdirect | tq-cubic | 375.02 | 4.727 | 1.515 | 0.331 | 1.261 | 1.364 | 16.79 | 137.92 | -9.82% | 12.20% |
+| gwan | google | 23.16 | 40.785 | 4.590 | 3.752 | 20.004 | 11.020 | 10.75 | 11.27 | -35.33% | 653.44% |
+| gwan | q-cubic | 35.82 | 5.391 | 1.736 | 0.540 | 1.469 | 1.692 | 10.75 | 81.86 | — | — |
+| gwan | q-v1 | 38.26 | 5.360 | 1.736 | 0.599 | 1.312 | 1.738 | 10.75 | 81.86 | — | — |
+| gwan | q-v2 | 38.46 | 5.313 | 1.703 | 0.619 | 1.384 | 1.682 | 10.75 | 82.61 | — | — |
+| gwan | t:tq-bbr2 | 42.28 | 5.391 | 1.756 | 0.511 | 1.600 | 1.574 | 12.05 | 76.81 | 9.77% | 1.68% |
+| gwan | t:tq-cubic | 44.25 | 4.350 | 1.641 | 0.394 | 1.162 | 1.178 | 16.68 | 76.68 | 23.56% | -19.05% |
+| gwan | tq-bbr2 | 39.96 | 5.860 | 1.771 | 0.638 | 1.729 | 1.816 | 10.75 | 74.25 | 3.29% | 13.56% |
+| gwan | tq-cubic | 42.30 | 4.549 | 1.503 | 0.512 | 1.378 | 1.179 | 10.76 | 73.96 | 17.90% | -16.20% |
+| gloss | google | 1.55 | 53.150 | 13.629 | 8.954 | 19.765 | 11.337 | 10.76 | 10.76 | 95.71% | 6.65% |
+| gloss | q-cubic | 0.79 | 51.462 | 15.605 | 7.675 | 12.481 | 12.310 | 10.75 | 31.60 | — | — |
+| gloss | q-v1 | 38.95 | 9.682 | 2.203 | 2.202 | 1.917 | 3.467 | 15.49 | 32.39 | — | — |
+| gloss | q-v2 | 38.34 | 10.344 | 2.330 | 2.128 | 1.943 | 3.777 | 15.36 | 32.34 | — | — |
+| gloss | t:tq-bbr2 | 45.24 | 9.556 | 2.823 | 1.774 | 2.302 | 2.798 | 13.98 | 25.34 | 17.63% | -4.89% |
+| gloss | tq-bbr2 | 45.31 | 9.679 | 2.209 | 1.899 | 2.253 | 3.157 | 17.41 | 25.98 | 22.29% | -3.66% |
+
+### Isolating the Google packet writer
+
+The standalone server has a separate Linux batch writer available in its source tree. In a disposable copy we linked `linux_only_srcs` and `linux_only_hdrs` into the `io_tool_support` Bazel target and switched [CreateWriter](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/tools/quic_server.cc#L145-L147) to [QuicGsoBatchWriter](https://github.com/google/quiche/blob/0687d6457df802a2f33f9aabc289471421f50e3f/quiche/quic/core/batch_writer/quic_gso_batch_writer.cc). We preserved the original binary and used the same client, compiler options and response generation. In the table, `google` is stock and `gso` is this variant. The last two columns compare with Quinn Cubic within each block. The next paragraph instead compares Google directly against itself. No socket drops in 42 timed transfers and six warmups.
+
+| Path | Arm | MiB/s | ms/MiB | C user | C sys | S user | S sys | C RSS MiB | S RSS MiB | Δ speed | Δ CPU |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| xdirect | google | 61.44 | 25.140 | 4.961 | 3.955 | 9.461 | 4.975 | 10.62 | 10.62 | -86.05% | 597.98% |
+| xdirect | gso | 219.35 | 6.759 | 1.652 | 0.425 | 4.049 | 0.461 | 10.62 | 11.29 | -53.75% | 89.06% |
+| xdirect | q-cubic | 450.03 | 3.593 | 1.226 | 0.242 | 0.893 | 1.079 | 17.37 | 146.15 | — | — |
+| xwan | google | 21.15 | 47.098 | 5.838 | 4.492 | 24.708 | 12.069 | 10.75 | 11.34 | -41.05% | 648.19% |
+| xwan | gso | 25.48 | 14.440 | 2.792 | 1.199 | 8.623 | 1.560 | 10.74 | 11.37 | -28.78% | 125.72% |
+| xwan | q-cubic | 35.75 | 6.251 | 2.016 | 0.686 | 1.532 | 1.969 | 10.74 | 81.15 | — | — |
+
+On the direct path GSO increased paired speed 227.34% and reduced paired combined CPU 72.89%. The median number of datagrams **sent by the unchanged Quinn client** fell from 57,372 to 3,874 and its voluntary context switches fell from 58,755 to 3,078. At 80 ms the paired changes were +20.77% speed and −69.41% CPU. Client datagrams fell from 22,133 to 3,123. These counts include more than ACKs. CPU improved in all seven pairs on each path. This isolates a benefit from using Google's batch writer in this application. It cannot predict the effect of increasing Quinn's already enabled GSO batching limit.
+
+### Reproduction and limitations
+
+The local ignored directory `target/quiche-interop/` has replay instructions, generated lockfiles, harness sources and patches, per-trial JSONL, SHA-256 manifests, reports with IQR, and qdisc counters. It contains no TLS keys. The first run used `rust4.sh`, the repeat used `gtest.sh`, and the isolated writer comparison used `fastgso.sh` and `gsotest.sh`. The checks use `matrix4.py` and `gm.py` with independent peer processes. In the Cloudflare Tokio client rows, zero-valued datagram fields are uncollected. The Google CLI parser was corrected to inspect the response rather than the empty request before the final interoperability pass. The Boat VM was deleted. No changes to the local reference checkouts, no laptop compilation or timing, and no production changes in this experiment.

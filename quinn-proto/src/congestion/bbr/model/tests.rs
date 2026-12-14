@@ -1,0 +1,224 @@
+use super::*;
+
+const ALL: [BbrVersion; 3] = [BbrVersion::V1, BbrVersion::V2, BbrVersion::V3];
+fn sender(version: BbrVersion, t: Instant) -> ModelBbr {
+    ModelBbr::new(ModelBbrConfig::new(version).simulation_seed(569), t, 1200)
+}
+fn flight(b: &mut ModelBbr, t: Instant, rtt: Duration, n: u64) {
+    let ids: Vec<_> = (0..n)
+        .map(|i| b.on_packet_sent(t, 1200, i, i * 1200, false).unwrap())
+        .collect();
+    for id in ids.into_iter().rev() {
+        b.on_delivery(id, t);
+        b.on_ack(t + rtt, t, 1200, false, &RttEstimator::new(rtt));
+    }
+    b.on_end_acks(t + rtt, 0, false, None);
+}
+
+#[test]
+fn initial_measurements_use_batch_bytes_and_no_early_probe() {
+    let now = Instant::now();
+    for v in ALL {
+        let mut b = sender(v, now);
+        flight(&mut b, now, Duration::from_millis(10), 10);
+        assert_eq!(b.bandwidth(), 1_200_000);
+        assert_eq!(b.phase(), Startup);
+        assert!(b.rate > 2_400_000);
+        assert_eq!(b.window(), 24000);
+    }
+}
+
+#[test]
+fn sustained_capacity_plateau_reaches_probe_and_cruise() {
+    for v in ALL {
+        let mut now = Instant::now();
+        let mut b = sender(v, now);
+        let mut phases = vec![];
+        for _ in 0..60 {
+            flight(&mut b, now, Duration::from_millis(50), 8);
+            phases.push(b.phase());
+            now += Duration::from_millis(50);
+        }
+        for expected in [Up, Down, Cruise] {
+            assert!(phases.contains(&expected), "{v:?}: {phases:?}");
+        }
+        assert_eq!(phases.contains(&Refill), v != BbrVersion::V1);
+    }
+}
+
+#[test]
+fn persistent_loss_restarts_and_ecn_reduces_the_window() {
+    for v in ALL {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, Duration::from_millis(10), 10);
+        let w = b.window();
+        b.on_congestion_event(t, t, false, true, 0);
+        assert!(b.window() < w);
+        b.on_congestion_event(t, t, true, false, 1200);
+        assert_eq!(b.phase(), Startup);
+        assert_eq!(b.window(), 4800);
+        assert_eq!(b.bandwidth(), 0);
+        b.on_mtu_update(1452);
+        assert_eq!(b.window(), 5808);
+    }
+}
+
+#[test]
+fn probe_rtt_requires_drain_time_and_next_round() {
+    for v in ALL {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        let rtt = Duration::from_millis(50);
+        flight(&mut b, t, rtt, 5);
+        let stale = t + Duration::from_secs(11);
+        flight(&mut b, stale, rtt, 5);
+        assert_eq!(b.phase(), ProbeRtt);
+        flight(&mut b, stale + rtt, rtt, 4);
+        assert_eq!(b.phase(), ProbeRtt);
+        flight(&mut b, stale + Duration::from_millis(210), rtt, 4);
+        assert_ne!(b.phase(), ProbeRtt);
+    }
+}
+
+#[test]
+fn capacity_drop_ages_out_across_probe_cycles() {
+    for v in ALL {
+        let mut t = Instant::now();
+        let mut b = sender(v, t);
+        let rtt = Duration::from_millis(20);
+        for n in [10; 15].into_iter().chain([1; 100]) {
+            flight(&mut b, t, rtt, n);
+            t += rtt;
+        }
+        assert_eq!(b.bandwidth(), 60_000, "{v:?}");
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+proptest::proptest! {
+    #[test]
+    fn feedback_sequences(events in proptest::collection::vec(
+        (1..500u64, 1200..9000u16, 0..10u8, 1..12u64), 1..90
+    )) {
+        for v in ALL {
+            let mut t = Instant::now();
+            let mut b = sender(v, t);
+            for &(ms, mtu, action, count) in &events {
+                let rtt = Duration::from_millis(ms);
+                b.on_mtu_update(mtu);
+                let bytes = u64::from(mtu);
+                let limited = action == 1;
+                let mut ids: Vec<_> = (0..count)
+                    .map(|i| b.on_packet_sent(t, bytes, i, i * bytes, limited).unwrap())
+                    .collect();
+                match action {
+                    0 | 3 => {
+                        ids.pop();
+                        b.on_congestion_event(t + rtt, t, action == 0, false, bytes);
+                    }
+                    2 => b.on_congestion_event(t + rtt, t, false, true, 0),
+                    _ => {}
+                }
+                if action % 2 == 0 {
+                    ids.reverse();
+                }
+                for id in ids {
+                    b.on_delivery(id, t);
+                    b.on_ack(t + rtt, t, bytes, limited, &RttEstimator::new(rtt));
+                }
+                t += rtt;
+                b.on_end_acks(t, 0, limited, None);
+                proptest::prop_assert!(b.window() >= 4 * bytes);
+                proptest::prop_assert!(b.window() <= b.cwnd);
+                proptest::prop_assert!(b.phase() != ProbeRtt || b.window() <= b.probe_window());
+                proptest::prop_assert!(b.bandwidth() == 0 || b.rate > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_term_limits_clear_on_refill() {
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, Duration::from_millis(50), 10);
+        let bw = b.bandwidth();
+        b.enter(t, Cruise);
+        b.on_congestion_event(t, t, false, false, 1200);
+        b.finish_round(t, false, 4800);
+        assert!(b.inflight_limit() < b.cwnd);
+        assert_eq!(b.bandwidth() < bw, v == BbrVersion::V2);
+        b.enter(t, Refill);
+        assert_eq!(b.bandwidth(), bw);
+        assert_eq!(b.inflight_limit(), u64::MAX);
+    }
+}
+
+#[test]
+fn probe_loss_caps_growth_and_exits_up() {
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, Duration::from_millis(50), 10);
+        b.enter(t, Up);
+        let before = b.window();
+        b.on_congestion_event(t, t, false, false, 1200);
+        assert_eq!(b.phase(), Down);
+        assert!(b.window() < before);
+        let cap = b.bounds.inflight_hi;
+        b.enter(t, Refill);
+        assert_eq!(b.inflight_limit(), cap);
+        b.enter(t, Up);
+        b.update_window(t, cap, cap, false);
+        assert!(b.bounds.inflight_hi > cap);
+    }
+}
+
+#[test]
+fn application_pause_does_not_replace_rate_or_force_a_probe() {
+    for v in ALL {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        let rtt = Duration::from_millis(20);
+        flight(&mut b, t, rtt, 10);
+        let bw = b.bandwidth();
+        let next = t + Duration::from_secs(30);
+        let id = b.on_packet_sent(next, 1200, 11, 0, true).unwrap();
+        b.on_delivery(id, next);
+        b.on_ack(next + rtt, next, 1200, true, &RttEstimator::new(rtt));
+        b.on_end_acks(next + rtt, 0, true, None);
+        assert_eq!(b.bandwidth(), bw);
+        assert_eq!(b.phase(), Startup);
+    }
+}
+
+#[test]
+fn probe_rtt_does_not_measure_the_queue_it_is_draining() {
+    let t = Instant::now();
+    let path = Duration::from_millis(30);
+    for v in ALL {
+        let mut b = sender(v, t);
+        flight(&mut b, t, path, 10);
+        let now = t + Duration::from_secs(11);
+        let old = b.on_packet_sent(now, 1200, 10, 0, false).unwrap();
+        let trigger = b.on_packet_sent(now, 1200, 11, 1200, false).unwrap();
+        b.on_delivery(trigger, now);
+        b.on_ack(now + path, now, 1200, false, &RttEstimator::new(path));
+        b.on_end_acks(now + path, 1200, false, None);
+        assert_eq!(b.phase(), ProbeRtt);
+
+        let delayed = Duration::from_millis(140);
+        b.on_delivery(old, now);
+        b.on_ack(now + delayed, now, 1200, false, &RttEstimator::new(delayed));
+        b.on_end_acks(now + delayed, 0, false, None);
+        assert_eq!(b.min_rtt.unwrap().0, path, "{v:?} accepted an old flight");
+
+        // An actual post-drain sample can legitimately raise the estimate.
+        let changed = Duration::from_millis(110);
+        flight(&mut b, now + delayed, changed, 4);
+        assert_eq!(b.min_rtt.unwrap().0, changed);
+        assert_ne!(b.phase(), ProbeRtt);
+    }
+}

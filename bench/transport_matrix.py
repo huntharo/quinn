@@ -2,6 +2,7 @@
 """Run a randomized, paired matrix of separate-process transport benchmarks on Unix."""
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -74,6 +75,7 @@ class Process:
 
 def trial(args, run, directory):
     name, binary, workers, ack, scenario, mtu = run
+    controller = args.controller.get(name) if scenario != "tcp" else None
     bulk = scenario != "loss"
     mib = args.mib if bulk else args.loss_mib
     command = [binary]
@@ -99,13 +101,20 @@ def trial(args, run, directory):
     else:
         if args.bbr:
             options += ["--bbr"]
+        if controller:
+            options += ["--controller", controller]
         if args.no_gso:
             options += ["--no-gso"]
+    connect = args.connect_udp.get(name) if scenario != "tcp" else None
+
+    def peer_options(side):
+        return options + (["--connect-udp"] if connect in (side, "both") else [])
+
     processes = []
     profilers = []
     deadline = time.monotonic() + args.timeout
     try:
-        server = Process(command + ["server", "127.0.0.1:0"] + options, directory / "server")
+        server = Process(command + ["server", "127.0.0.1:0"] + peer_options("server"), directory / "server")
         processes.append(server)
         address = server.address(deadline)
         if not bulk:
@@ -115,7 +124,7 @@ def trial(args, run, directory):
             )
             processes.append(relay)
             address = relay.address(deadline)
-        client = Process(command + ["client", address] + options, directory / "client")
+        client = Process(command + ["client", address] + peer_options("client"), directory / "client")
         processes.append(client)
         if args.sample_dir:
             for role, process in (("client", client), ("server", server)):
@@ -126,9 +135,11 @@ def trial(args, run, directory):
         result = {
             "variant": name, "workers": workers, "ack_threshold": ack,
             "scenario": scenario, "mtu": mtu,
+            "connect_udp": connect,
             "udp_buffer_mib": int(buffer_mib) if buffer_mib else None,
             "stream_window_kib": int(window_kib) if window_kib else None,
-            "quic_bbr": args.bbr and scenario != "tcp",
+            "controller": controller,
+            "quic_bbr": (args.bbr or controller in ("legacy", "v1", "v2", "v3")) and scenario != "tcp",
             "quic_no_gso": args.no_gso and scenario != "tcp",
             "client": client.metrics(deadline), "server": server.metrics(deadline),
             **client.values("transfer", "bytes wall_ns"),
@@ -138,7 +149,7 @@ def trial(args, run, directory):
         if scenario != "tcp":
             for peer, proc in (("client", client), ("server", server)):
                 stats = proc.values("quic", "actual_mtu tx rx tx_ios acks lost congestion")
-                if args.bbr:
+                if args.bbr or controller:
                     stats.update(proc.values("path", "rtt_us cwnd rx_ios"))
                 if discovery:
                     stats.update(proc.values("mtu_probes", "mtu_probes_sent mtu_probes_lost"))
@@ -160,8 +171,12 @@ def main():
                         help="Run a named variant with binary or upper-bound-first MTU discovery")
     parser.add_argument("--udp-buffer-mib", nargs=2, action="append", default=[], metavar=("NAME", "MIB"),
                         help="Request UDP send and receive buffers for both peers of a variant")
+    parser.add_argument("--connect-udp", nargs=2, action="append", default=[], metavar=("NAME", "SIDE"),
+                        help="Connect the client, server or both UDP sockets (macOS fast feature only)")
     parser.add_argument("--stream-window-kib", nargs=2, action="append", default=[], metavar=("NAME", "KIB"),
                         help="Override per-stream receive credit for a QUIC variant")
+    parser.add_argument("--controller", nargs=2, action="append", default=[], metavar=("NAME", "CC"),
+                        help="Use cubic, legacy, v1, v2 or v3 with a common initial window")
     parser.add_argument("--bbr", action="store_true",
                         help="Use Quinn BBR for all QUIC arms. TCP retains the kernel setting.")
     parser.add_argument("--no-gso", action="store_true",
@@ -184,6 +199,13 @@ def main():
         parser.error("at least one --variant or --tcp is required")
     args.discovery = dict(args.discovery)
     names = {name for name, *_ in args.variant or []}
+    args.connect_udp = dict(args.connect_udp)
+    if args.connect_udp.keys() - names or set(args.connect_udp.values()) - {"client", "server", "both"}:
+        parser.error("--connect-udp requires a declared variant and client, server or both")
+    args.controller = dict(args.controller)
+    if args.controller and (args.bbr or args.controller.keys() - names or
+                            set(args.controller.values()) - {"cubic", "legacy", "v1", "v2", "v3"}):
+        parser.error("--controller requires declared variants, known controllers and no --bbr")
     args.stream_window_kib = dict(args.stream_window_kib)
     if args.stream_window_kib.keys() - names or any(
         not v.isdecimal() or not 1 <= int(v) <= 65535 for v in args.stream_window_kib.values()
@@ -206,6 +228,14 @@ def main():
     ]
     if args.tcp:
         matrix.append(("tcp-tls", args.tcp.resolve(), 0, "default", "tcp", 8192))
+    # Hash once before warm-up so saved rows can identify stale or duplicate builds.
+    hashes = {}
+    for binary in {run[1] for run in matrix}:
+        digest = hashlib.sha256()
+        with binary.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        hashes[binary] = digest.hexdigest()
     rng = random.Random(args.seed)
     for number in range(1 - args.warmup_rounds, args.rounds + 1):
         rng.shuffle(matrix)
@@ -230,6 +260,7 @@ def main():
                         "scenario": scenario, "mtu": mtu,
                         "error": str(error), "logs": logs,
                     }
+            result["binary_sha256"] = hashes[run[1]]
             if number > 0 or "error" in result:
                 print(json.dumps({"round": number, "order": order, "seed": args.seed, **result}), flush=True)
 

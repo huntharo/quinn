@@ -15,6 +15,8 @@ use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 
 mod bw_estimation;
 mod min_max;
+mod model;
+pub use model::{BbrPhase, BbrVersion, ModelBbr, ModelBbrConfig};
 mod resume;
 pub use resume::{BbrResume, ResumeOutcome, ResumePhase};
 
@@ -69,6 +71,13 @@ impl Bbr {
     /// Construct a state using the given `config` and current time `now`
     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
         let initial_window = config.initial_window;
+        #[cfg(test)]
+        let random_number_generator = config
+            .test_seed
+            .map(Pcg32::seed_from_u64)
+            .unwrap_or_else(|| Pcg32::from_rng(&mut rand::rng()));
+        #[cfg(not(test))]
+        let random_number_generator = Pcg32::from_rng(&mut rand::rng());
         Self {
             config,
             resume: None,
@@ -106,7 +115,7 @@ impl Bbr {
             bw_at_last_round: 0,
             round_wo_bw_gain: 0,
             ack_aggregation: AckAggregationState::default(),
-            random_number_generator: Pcg32::from_rng(&mut rand::rng()),
+            random_number_generator,
         }
     }
 
@@ -192,17 +201,13 @@ impl Bbr {
         }
 
         if should_advance_gain_cycling {
-            self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
-            self.last_cycle_start = Some(now);
-            // Stay in low gain mode until the target BDP is hit.  Low gain mode
-            // will be exited immediately when the target BDP is achieved.
-            if DRAIN_TO_TARGET
-                && self.pacing_gain < 1.0
-                && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
-                && in_flight > self.get_target_cwnd(1.0)
-            {
+            // Keep the index and gain together. Advancing just the index
+            // can wrap back to a high gain before the queue has drained.
+            if DRAIN_TO_TARGET && self.pacing_gain < 1.0 && in_flight > self.get_target_cwnd(1.0) {
                 return;
             }
+            self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
+            self.last_cycle_start = Some(now);
             self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
         }
     }
@@ -520,6 +525,9 @@ impl Controller for Bbr {
         self.current_mtu = new_mtu as u64;
         self.min_cwnd = calculate_min_window(self.current_mtu);
         self.init_cwnd = self.config.initial_window.max(self.min_cwnd);
+        if self.recovery_window != 0 {
+            self.recovery_window = self.recovery_window.max(self.min_cwnd);
+        }
         self.cwnd = self.cwnd.max(self.min_cwnd);
     }
 
@@ -540,7 +548,7 @@ impl Controller for Bbr {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
+            pacing_rate: Some(self.pacing_rate.saturating_mul(8)),
             bandwidth_estimate: (bandwidth_estimate != 0)
                 .then(|| bandwidth_estimate.saturating_mul(8)),
         }
@@ -562,6 +570,8 @@ impl Controller for Bbr {
 /// Configuration for the [`Bbr`] congestion controller
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
+    #[cfg(test)]
+    pub(crate) test_seed: Option<u64>,
     initial_window: u64,
     saved: Option<BbrResume>,
     observe: bool,
@@ -600,6 +610,8 @@ impl Default for BbrConfig {
     fn default() -> Self {
         Self {
             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+            #[cfg(test)]
+            test_seed: None,
             observe: false,
             saved: None,
             max_jump: 4 * 1024 * 1024,
@@ -630,11 +642,10 @@ impl AckAggregationState {
     ) -> u64 {
         // Compute how many bytes are expected to be delivered, assuming max
         // bandwidth is correct.
-        let expected_bytes_acked = max_bandwidth
+        let expected_bytes_acked = (max_bandwidth as f64
             * now
                 .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
-                .as_micros() as u64
-            / 1_000_000;
+                .as_secs_f64()) as u64;
 
         // Reset the current aggregation epoch as soon as the ack arrival rate is
         // less than or equal to the max bandwidth.
@@ -905,5 +916,79 @@ mod tests {
             .on_ack(start + interval * 3, start + interval, 1200, 0, false);
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
+    }
+
+    #[test]
+    fn gain_cycle_waits_for_drain_even_after_several_rtts() {
+        let t = Instant::now();
+        let mut b = Bbr::new(Default::default(), 1200);
+        b.min_rtt = Duration::from_millis(10);
+        b.enter_probe_bandwidth_mode(t);
+        b.current_cycle_offset = 0;
+        b.pacing_gain = K_PACING_GAIN[0];
+        let target = b.get_target_cwnd(1.0);
+        b.update_gain_cycle_phase(t + b.min_rtt * 2, 0);
+        assert_eq!(b.current_cycle_offset, 0);
+        b.loss_state.lost_bytes = 1200;
+        for i in 1..=10 {
+            b.update_gain_cycle_phase(t + b.min_rtt * (2 * i), target + 1200);
+            assert_eq!(b.current_cycle_offset, 1);
+            assert_eq!(b.pacing_gain, 0.75);
+        }
+        b.update_gain_cycle_phase(t + b.min_rtt * 21, target);
+        assert_eq!(b.current_cycle_offset, 2);
+        assert_eq!(b.pacing_gain, 1.0);
+    }
+
+    #[test]
+    fn limited_rounds_do_not_force_startup_exit() {
+        let mut b = Bbr::new(Default::default(), 1200);
+        b.max_bandwidth.seed(1, 2_000_000);
+        b.check_if_full_bw_reached(false);
+        for _ in 0..20 {
+            b.check_if_full_bw_reached(true);
+        }
+        assert_eq!(b.round_wo_bw_gain, 0);
+        for _ in 0..3 {
+            b.check_if_full_bw_reached(false);
+        }
+        let t = Instant::now();
+        b.maybe_exit_startup_or_drain(t, u64::MAX);
+        assert_eq!(b.mode, Mode::Drain);
+        assert!(b.pacing_gain < 1.0);
+        b.maybe_exit_startup_or_drain(t, 0);
+        assert_eq!(b.mode, Mode::ProbeBw);
+        assert_ne!(b.current_cycle_offset, 1);
+    }
+
+    #[test]
+    fn recovery_conserves_then_releases_acked_bytes() {
+        let mut b = Bbr::new(Default::default(), 1200);
+        b.mode = Mode::ProbeBw;
+        b.recovery_state = RecoveryState::Conservation;
+        b.calculate_recovery_window(1200, 1200, 8400);
+        assert_eq!(b.window(), 9600);
+        b.calculate_recovery_window(1200, 1200, 0);
+        assert_eq!(b.window(), 8400);
+        b.recovery_state = RecoveryState::Growth;
+        b.calculate_recovery_window(1200, 0, 0);
+        assert_eq!(b.window(), 9600);
+        b.calculate_recovery_window(1200, 24000, 0);
+        assert_eq!(b.window(), 4800);
+        b.on_mtu_update(1452);
+        assert!(b.window() >= 5808);
+    }
+
+    #[test]
+    fn ack_bursts_reset_after_silence() {
+        let mut a = AckAggregationState::default();
+        let t = Instant::now();
+        assert_eq!(a.update_ack_aggregation_bytes(1200, t, 0, 120_000), 0);
+        assert_eq!(a.update_ack_aggregation_bytes(2400, t, 0, 120_000), 3600);
+        assert_eq!(
+            a.update_ack_aggregation_bytes(1200, t + Duration::from_secs(1), 1, 120_000),
+            0
+        );
+        assert_eq!(a.aggregation_epoch_bytes, 1200);
     }
 }

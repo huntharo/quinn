@@ -9,7 +9,10 @@ mod bbr;
 mod cubic;
 mod new_reno;
 
-pub use bbr::{Bbr, BbrConfig, BbrResume, ResumeOutcome, ResumePhase};
+pub use bbr::{
+    Bbr, BbrConfig, BbrPhase, BbrResume, BbrVersion, ModelBbr, ModelBbrConfig, ResumeOutcome,
+    ResumePhase,
+};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
@@ -25,6 +28,30 @@ pub trait Controller: Send + Sync {
     /// Access the built-in BBR controller for optional transport feedback.
     #[doc(hidden)]
     fn bbr_mut(&mut self) -> Option<&mut Bbr> {
+        None
+    }
+
+    /// Called once per tracked ACK-eliciting packet, even within a GSO batch.
+    /// The returned opaque token is echoed on delivery on this path. Packets
+    /// can be discarded without an ACK, so controllers must bound their history.
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        packet_number: u64,
+        _prior_in_flight: u64,
+        _app_limited: bool,
+    ) -> Option<std::num::NonZeroU64> {
+        self.on_sent(now, bytes, packet_number);
+        None
+    }
+
+    /// Packet identity for the immediately following `on_ack` callback.
+    fn on_delivery(&mut self, _token: std::num::NonZeroU64, _sent: Instant) {}
+
+    /// Direct pacing request in bytes per second, subject to the configured
+    /// path rate limit. None retains the generic window-based token bucket.
+    fn pacing_bytes_per_second(&self) -> Option<std::num::NonZeroU64> {
         None
     }
 

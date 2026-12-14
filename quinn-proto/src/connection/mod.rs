@@ -28,7 +28,6 @@ use crate::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet,
         PacketNumber, PartialDecode, SpaceId,
     },
-    range_set::ArrayRangeSet,
     shared::{
         ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint,
         EndpointEvent, EndpointEventInner,
@@ -671,13 +670,22 @@ impl Connection {
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
-                        now,
-                    ) {
+                    let delay = match self.path.congestion.pacing_bytes_per_second() {
+                        Some(rate) => self.path.pacing.delay_at_rate(
+                            rate.get(),
+                            bytes_to_send,
+                            self.path.current_mtu(),
+                            now,
+                        ),
+                        None => self.path.pacing.delay(
+                            smoothed_rtt,
+                            bytes_to_send,
+                            self.path.current_mtu(),
+                            self.path.congestion.window(),
+                            now,
+                        ),
+                    };
+                    if let Some(delay) = delay {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -985,11 +993,7 @@ impl Connection {
                 builder.pad_to(segment_size as u16);
             }
 
-            let last_packet_number = builder.exact_number;
             builder.finish_and_track(now, self, sent_frames, buf);
-            self.path
-                .congestion
-                .on_sent(now, buf.len() as u64, last_packet_number);
 
             self.config.qlog_sink.emit_recovery_metrics(
                 self.pto_count,
@@ -1556,12 +1560,10 @@ impl Connection {
         }
 
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
-        let mut newly_acked = ArrayRangeSet::new();
+        let mut newly_acked = sent_packets::Acked::default();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            for (pn, _) in self.spaces[space].sent_packets.range(range) {
-                newly_acked.insert_one(pn);
-            }
+            newly_acked.add(&self.spaces[space].sent_packets, range);
         }
 
         if newly_acked.is_empty() {
@@ -1569,8 +1571,12 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        // ECN counters count packets, even when a single range covers many.
+        let mut acked_packets = 0;
         let mut delivered = 0u64;
-        for packet in newly_acked.elts() {
+        // Keep delivery callbacks in ascending order.
+        for packet in newly_acked.iter() {
+            acked_packets += 1;
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
@@ -1642,7 +1648,7 @@ impl Connection {
                 // reordering.
                 if new_largest {
                     let sent = self.spaces[space].largest_acked_packet_sent;
-                    self.process_ecn(now, space, newly_acked.len() as u64, ecn, sent);
+                    self.process_ecn(now, space, acked_packets, ecn, sent);
                 }
             } else {
                 // We always start out sending ECN, so any ack that doesn't acknowledge it disables it.
@@ -1698,6 +1704,8 @@ impl Connection {
 
             for pn in spurious_losses {
                 lost_packets.remove(&pn);
+                self.stats.path.spurious_lost_packets += 1;
+                trace!(target: "quinn_proto::loss", ?space, pn, "late_ack");
             }
         }
 
@@ -1716,7 +1724,9 @@ impl Connection {
         let two_pto = 2 * self.path.rtt.pto_base();
 
         let lost_packets = &mut self.spaces[space].lost_packets;
-        lost_packets.retain(|_pn, info| now.saturating_duration_since(info.time_sent) <= two_pto);
+        spaces::drain_expired(lost_packets, |sent| {
+            now.saturating_duration_since(sent) > two_pto
+        });
     }
 
     /// Process a new ECN block from an in-order ACK
@@ -1750,7 +1760,13 @@ impl Connection {
     // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
         self.remove_in_flight(&info);
-        if info.ack_eliciting && self.path.challenge.is_none() {
+        if info.ack_eliciting
+            && self.path.challenge.is_none()
+            && info.path_generation == self.path.generation()
+        {
+            if let Some(token) = info.delivery {
+                self.path.congestion.on_delivery(token, info.time_sent);
+            }
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
             self.path.congestion.on_ack(
@@ -1867,6 +1883,7 @@ impl Connection {
                     // trigger a congestion control response
                     lost_mtu_probe = in_flight_mtu_probe;
                 } else {
+                    self.stats.path.packet_threshold_only_losses += u64::from(!packet_too_old);
                     lost_packets.push(packet);
                     size_of_lost_packets += info.size as u64;
                     if info.ack_eliciting && due_to_ack {
@@ -1919,6 +1936,8 @@ impl Connection {
                 lost_packets, size_of_lost_packets
             );
 
+            trace!(target: "quinn_proto::loss", space = ?pn_space, largest_acked_packet,
+                   packets = ?lost_packets, "declared");
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
                 self.config.qlog_sink.emit_packet_lost(
@@ -2520,8 +2539,12 @@ impl Connection {
                 };
                 let _guard = span.enter();
 
-                let is_duplicate = |n| self.spaces[packet.header.space()].dedup.insert(n);
-                if number.is_some_and(is_duplicate) {
+                if let Some(pn) = number
+                    && self.spaces[packet.header.space()].dedup.insert(pn)
+                {
+                    trace!(target: "quinn_proto::loss", space = ?packet.header.space(), pn,
+                        behind = self.spaces[packet.header.space()].dedup.highest() - pn,
+                        "possible_duplicate");
                     debug!("discarding possible duplicate packet");
                     return;
                 } else if self.state.is_handshake() && packet.header.is_short() {

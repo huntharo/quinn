@@ -18,11 +18,38 @@ pub(crate) fn send(
     io: SockRef<'_>,
     transmit: &Transmit<'_>,
 ) -> io::Result<()> {
-    if state.is_apple_fast_path_enabled() {
-        send_via_sendmsg_x(state, io, transmit)
-    } else {
-        send_single(state, io, transmit)
+    if state
+        .apple_peer
+        .is_some_and(|peer| peer != transmit.destination)
+        || transmit.segment_size == Some(0)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
+    if state.is_apple_fast_path_enabled()
+        && let Some(sendmsg_x) = state.resolve_apple_fast_fn(sendmsg_x_fn)
+        && !transmit.contents.is_empty()
+    {
+        return send_via_sendmsg_x(state, io, transmit, sendmsg_x);
+    }
+
+    // A queued batch can outlive the fast path, including when the very
+    // first symbol lookup fails. sendmsg has no UDP segmentation on Apple.
+    let Some(size) = transmit.effective_segment_size() else {
+        return send_single(state, io, transmit);
+    };
+    let mut chunks = transmit.contents.chunks(size);
+    if chunks.len() > BATCH_SIZE {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    send_batch(chunks.len(), |_| {
+        let packet = Transmit {
+            contents: chunks.next().unwrap(),
+            segment_size: None,
+            ..*transmit
+        };
+        send_single(state, SockRef::from(&*io), &packet)?;
+        Ok(1)
+    })
 }
 
 /// Send using the fast `sendmsg_x` API
@@ -30,68 +57,111 @@ fn send_via_sendmsg_x(
     state: &UdpSocketState,
     io: SockRef<'_>,
     transmit: &Transmit<'_>,
+    sendmsg_x: SendmsgXFn,
 ) -> io::Result<()> {
-    let mut hdrs = unsafe { mem::zeroed::<[msghdr_x; BATCH_SIZE]>() };
-    let mut iovs = unsafe { mem::zeroed::<[libc::iovec; BATCH_SIZE]>() };
-    let mut ctrls = [cmsg::Aligned([0u8; cmsg::LEN]); BATCH_SIZE];
-    let addr = socket2::SockAddr::from(transmit.destination);
-    let segment_size = transmit.segment_size.unwrap_or(transmit.contents.len());
-    let mut cnt = 0;
-    debug_assert!(transmit.contents.len().div_ceil(segment_size) <= BATCH_SIZE);
-    for (i, chunk) in transmit
-        .contents
-        .chunks(segment_size)
-        .enumerate()
-        .take(BATCH_SIZE)
-    {
-        prepare_msg_x(
-            &Transmit {
-                destination: transmit.destination,
-                ecn: transmit.ecn,
-                contents: chunk,
-                segment_size: Some(chunk.len()),
-                src_ip: transmit.src_ip,
-            },
-            &addr,
-            &mut hdrs[i],
-            &mut iovs[i],
-            &mut ctrls[i],
-            true,
-            state.sendmsg_einval(),
-        );
-        hdrs[i].msg_datalen = chunk.len();
-        state.check_send_buffer_limit(chunk.len(), &hdrs[i])?;
-        cnt += 1;
+    let size = transmit.segment_size.unwrap_or(transmit.contents.len());
+    let chunks = transmit.contents.chunks(size);
+    let count = chunks.len();
+    if count > BATCH_SIZE {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    let Some(sendmsg_x) = state.resolve_apple_fast_fn(sendmsg_x_fn) else {
-        return send_single(state, io, transmit);
+
+    // Destination, traffic class and source address are common to all
+    // segments. The kernel only reads their storage on send.
+    let addr = socket2::SockAddr::from(transmit.destination);
+    let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
+    let mut template = msghdr_x {
+        msg_name: addr.as_ptr() as *mut _,
+        msg_namelen: addr.len(),
+        msg_iov: std::ptr::null_mut(),
+        msg_iovlen: 1,
+        msg_control: std::ptr::null_mut(),
+        msg_controllen: 0,
+        msg_flags: 0,
+        msg_datalen: 0,
     };
-    retry_if_interrupted(|| unsafe { sendmsg_x(io.as_raw_fd(), hdrs.as_ptr(), cnt as u32, 0) })?;
+    prepare_control(transmit, &mut template, &mut ctrl, state.sendmsg_einval());
+    state.check_send_buffer_limit(size.min(transmit.contents.len()), &template)?;
+
+    let mut hdrs = [template; BATCH_SIZE];
+    let mut iovs = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; BATCH_SIZE];
+    for (i, chunk) in chunks.enumerate() {
+        iovs[i].iov_base = chunk.as_ptr() as *mut _;
+        iovs[i].iov_len = chunk.len();
+        hdrs[i].msg_iov = &mut iovs[i];
+        hdrs[i].msg_datalen = chunk.len();
+    }
+    send_batch(count, |sent| {
+        let rest = &hdrs[sent..count];
+        // SAFETY: each descriptor references a live iovec and payload.
+        // addr and the shared control bytes stay live and immutable for
+        // every synchronous call, including interrupted retries.
+        retry_if_interrupted(|| unsafe {
+            sendmsg_x(io.as_raw_fd(), rest.as_ptr(), rest.len() as u32, 0)
+        })
+        .map(|n| n as usize)
+    })
+}
+
+// A short sendmsg_x result counts datagrams, not bytes. Retry only the
+// suffix. WouldBlock is a request to replay the entire Transmit, so once
+// any datagram has escaped report a partial write instead of duplicating it.
+fn send_batch(count: usize, mut send: impl FnMut(usize) -> io::Result<usize>) -> io::Result<()> {
+    let mut sent = 0;
+    while sent < count {
+        match send(sent) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) if n <= count - sent => sent += n,
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if sent != 0 && e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
-/// Prepares an `msghdr_x` for use with `sendmsg_x`
-fn prepare_msg_x(
+#[test]
+fn short_send_retries_only_unsent_datagrams() {
+    use io::ErrorKind::{WouldBlock, WriteZero};
+    let mut calls = Vec::new();
+    send_batch(5, |offset| {
+        calls.push(offset);
+        Ok((5 - offset).min(2))
+    })
+    .unwrap();
+    assert_eq!(calls, [0, 2, 4]);
+    assert_eq!(
+        send_batch(1, |_| Err(WouldBlock.into()))
+            .unwrap_err()
+            .kind(),
+        WouldBlock
+    );
+    let err = send_batch(2, |offset| {
+        if offset == 0 {
+            Ok(1)
+        } else {
+            Err(WouldBlock.into())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), WriteZero);
+    assert_eq!(send_batch(1, |_| Ok(0)).unwrap_err().kind(), WriteZero);
+}
+
+fn prepare_control(
     transmit: &Transmit<'_>,
-    dst_addr: &socket2::SockAddr,
     hdr: &mut msghdr_x,
-    iov: &mut libc::iovec,
     ctrl: &mut cmsg::Aligned<[u8; cmsg::LEN]>,
-    #[allow(unused_variables)] encode_src_ip: bool,
     sendmsg_einval: bool,
 ) {
-    iov.iov_base = transmit.contents.as_ptr() as *const _ as *mut _;
-    iov.iov_len = transmit.contents.len();
-
-    let name = dst_addr.as_ptr() as *mut libc::c_void;
-    let namelen = dst_addr.len();
-    hdr.msg_name = name as *mut _;
-    hdr.msg_namelen = namelen;
-    hdr.msg_iov = iov;
-    hdr.msg_iovlen = 1;
-
-    hdr.msg_control = ctrl.0.as_mut_ptr() as _;
+    hdr.msg_control = ctrl.0.as_mut_ptr().cast();
     hdr.msg_controllen = cmsg::LEN as _;
+    // SAFETY: ctrl provides aligned, exclusive storage of exactly msg_controllen bytes.
     let mut encoder = unsafe { cmsg::Encoder::new(hdr) };
     let ecn = transmit.ecn.map_or(0, |x| x as libc::c_int);
     let is_ipv4 = transmit.destination.is_ipv4()
@@ -221,6 +291,7 @@ fn resolve_symbol(lock: &std::sync::OnceLock<usize>, name: &std::ffi::CStr) -> O
 
 // Adapted from https://github.com/apple-oss-distributions/xnu/blob/8d741a5de7ff4191bf97d57b9f54c2f6d4a15585/bsd/sys/socket_private.h
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(non_camel_case_types)]
 pub(crate) struct msghdr_x {
     pub msg_name: *mut libc::c_void,

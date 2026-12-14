@@ -289,6 +289,8 @@ impl IndexMut<SpaceId> for [PacketSpace; SpaceId::VALUES.len()] {
 /// Represents one or more packets subject to retransmission
 #[derive(Debug, Clone)]
 pub(super) struct SentPacket {
+    /// Congestion controller delivery history key, local to this path.
+    pub(super) delivery: Option<std::num::NonZeroU64>,
     /// [`PathData::generation`](super::PathData::generation) of the path on which this packet was sent
     pub(super) path_generation: u64,
     /// The time the packet was sent.
@@ -316,6 +318,22 @@ pub(super) struct SentPacket {
 pub(super) struct LostPacket {
     /// The time the packet was sent.
     pub(super) time_sent: Instant,
+}
+
+/// Remove expired loss records from one packet number space.
+pub(super) fn drain_expired(
+    history: &mut BTreeMap<u64, LostPacket>,
+    mut expired: impl FnMut(Instant) -> bool,
+) {
+    // Connection time is monotonic and packet numbers increase on send.
+    // The map is ordered by packet number, not when loss was detected, so
+    // the first unexpired send bounds every remaining record.
+    while let Some(first) = history.first_entry() {
+        if !expired(first.get().time_sent) {
+            break;
+        }
+        first.remove();
+    }
 }
 
 /// Retransmittable data queue
@@ -498,7 +516,7 @@ impl Dedup {
     }
 
     /// Highest packet number authenticated.
-    fn highest(&self) -> u64 {
+    pub(super) fn highest(&self) -> u64 {
         self.next - 1
     }
 
@@ -946,6 +964,63 @@ mod test {
     use super::*;
 
     #[test]
+    fn reordering_at_tracking_boundary() {
+        // The routed trace delivered 11,525 after 11,834. Replay that
+        // distance and the exact boundary of the configured history.
+        for distance in [309, WINDOW_SIZE, WINDOW_SIZE - 1, 1] {
+            let mut dedup = Dedup::new();
+            let high = 11_834;
+            let late = high - distance;
+            assert!(!dedup.insert(late - 1));
+            assert!(!dedup.insert(high));
+            assert_eq!(dedup.insert(late), distance >= WINDOW_SIZE);
+            assert!(dedup.insert(late));
+            assert!(dedup.insert(high));
+        }
+    }
+
+    #[test]
+    fn never_reaccept_old_packets_after_a_large_gap() {
+        let mut dedup = Dedup::new();
+        let last = (1u64 << 62) - 1;
+        for pn in [0, 1, 63, 64, 511, 512, 513, 1023, 1025, last] {
+            assert!(!dedup.insert(pn));
+            assert!(dedup.insert(pn));
+        }
+        let oldest = last - (WINDOW_SIZE - 1);
+        assert!(dedup.insert(oldest - 1));
+        assert!(!dedup.insert(oldest));
+        assert!(dedup.insert(oldest));
+        assert_eq!(
+            dedup.smallest_missing_in_interval(0, last),
+            Some(oldest + 1)
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn dedup_matches_received_set(
+            ops in proptest::collection::vec((-600i32..700, 0u64..700, 0u64..700), 1..96)
+        ) {
+            let mut dedup = Dedup::new();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut high = 0u64;
+            for (step, a, b) in ops {
+                let pn = high.saturating_add_signed(i64::from(step));
+                high = high.max(pn);
+                let floor = high.saturating_sub(WINDOW_SIZE - 1);
+                let duplicate = pn < floor || !seen.insert(pn);
+                proptest::prop_assert_eq!(dedup.insert(pn), duplicate);
+                proptest::prop_assert_eq!(dedup.highest(), high);
+                let lo = high.saturating_sub(a.max(b));
+                let hi = high.saturating_sub(a.min(b));
+                let first = ((lo + 1).max(floor)..hi).find(|n| !seen.contains(n));
+                proptest::prop_assert_eq!(dedup.smallest_missing_in_interval(lo, hi), first);
+            }
+        }
+    }
+
+    #[test]
     fn sanity() {
         let mut dedup = Dedup::new();
         assert!(!dedup.insert(0));
@@ -1135,5 +1210,69 @@ mod test {
         // The tracking state of sent packets should be minimal, and not grow
         // over time.
         assert!(size_of::<SentPacket>() <= 128);
+    }
+}
+
+#[cfg(test)]
+mod loss_history_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn expiry_work_is_bounded_by_removals_and_checks() {
+        let start = Instant::now();
+        let mut counts = Vec::new();
+        for n in [256_u64, 512, 1024] {
+            let mut history = BTreeMap::new();
+            let mut visits = 0;
+            for pn in 0..n {
+                let time_sent = start + Duration::from_millis(pn);
+                history.insert(pn, LostPacket { time_sent });
+                drain_expired(&mut history, |sent| {
+                    visits += 1;
+                    time_sent.saturating_duration_since(sent) > Duration::from_millis(n / 2)
+                });
+            }
+            let removed = n - history.len() as u64;
+            assert_eq!(removed, n / 2 - 1);
+            eprintln!("history size {n}, inspected {visits}");
+            counts.push((n, removed, visits));
+        }
+        for (n, removed, visits) in counts {
+            assert!(visits <= n + removed, "size {n}, inspected {visits}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn loss_history_matches_full_scan(
+            ops in prop::collection::vec((0u8..4, any::<u8>(), 0u8..80), 1..160)
+        ) {
+            let start = Instant::now();
+            let mut history = BTreeMap::new();
+            let mut oracle = BTreeMap::new();
+            for (op, pn, cutoff) in ops {
+                // Send times increase with packet number, even when losses are
+                // discovered in another order. Four packets share each tick.
+                let pn = u64::from(pn);
+                match op {
+                    0 | 1 => {
+                        let time_sent = start + Duration::from_millis(pn / 4);
+                        history.insert(pn, LostPacket { time_sent });
+                        oracle.insert(pn, time_sent);
+                    }
+                    2 => {
+                        history.remove(&pn);
+                        oracle.remove(&pn);
+                    }
+                    _ => {
+                        let deadline = start + Duration::from_millis(u64::from(cutoff));
+                        oracle.retain(|_, sent| *sent >= deadline);
+                        drain_expired(&mut history, |sent| sent < deadline);
+                    }
+                }
+                prop_assert!(history.iter().map(|(n, p)| (n, &p.time_sent)).eq(oracle.iter()));
+            }
+        }
     }
 }

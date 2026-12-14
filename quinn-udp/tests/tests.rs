@@ -936,3 +936,114 @@ fn draining_error_queue_before_send_prevents_absorption() {
         .expect("packet was not delivered after draining the error queue");
     assert_eq!(&buf[..n], b"connection close");
 }
+
+#[cfg(apple_fast)]
+#[test]
+fn apple_segment_boundaries_and_ecn_survive_fallback() {
+    // A batch can be queued before fast-path symbol resolution disables batching.
+    for (fast, connected) in [(false, false), (true, false), (true, true)] {
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let send = UdpSocket::bind((ip, 0)).unwrap();
+            let recv = UdpSocket::bind((ip, 0)).unwrap();
+            if connected {
+                send.connect(recv.local_addr().unwrap()).unwrap();
+                recv.connect(send.local_addr().unwrap()).unwrap();
+            }
+            let tx = UdpSocketState::new((&send).into()).unwrap();
+            let rx = UdpSocketState::new((&recv).into()).unwrap();
+            if fast {
+                // SAFETY: same macOS test host requirement as apple_fast_datapath.
+                unsafe { tx.set_apple_fast_path() };
+            }
+            recv.set_nonblocking(false).unwrap();
+            recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let contents = b"firstotherend";
+            let packet = Transmit {
+                destination: recv.local_addr().unwrap(),
+                ecn: Some(EcnCodepoint::Ect0),
+                contents,
+                segment_size: Some(5),
+                src_ip: Some(ip),
+            };
+            tx.try_send((&send).into(), &packet).unwrap();
+            for expected in contents.chunks(5) {
+                let mut data = [0; 64];
+                let mut meta = [RecvMeta::default()];
+                let n = rx
+                    .recv((&recv).into(), &mut [IoSliceMut::new(&mut data)], &mut meta)
+                    .unwrap();
+                assert_eq!(n, 1);
+                assert_eq!(&data[..meta[0].len], expected);
+                assert_eq!(meta[0].ecn, packet.ecn);
+                assert_eq!(meta[0].addr, send.local_addr().unwrap());
+            }
+        }
+    }
+}
+
+#[cfg(apple_fast)]
+#[test]
+fn apple_empty_datagram_and_invalid_batches() {
+    let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let tx = UdpSocketState::new((&send).into()).unwrap();
+    // SAFETY: same macOS test host requirement as apple_fast_datapath.
+    unsafe { tx.set_apple_fast_path() };
+    let mut packet = Transmit {
+        destination: recv.local_addr().unwrap(),
+        ecn: None,
+        contents: &[],
+        segment_size: None,
+        src_ip: None,
+    };
+    recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    tx.try_send((&send).into(), &packet).unwrap();
+    assert_eq!(recv.recv_from(&mut [0; 1]).unwrap().0, 0);
+
+    packet.contents = &[0; quinn_udp::BATCH_SIZE + 1];
+    for size in [0, 1] {
+        packet.segment_size = Some(size);
+        assert_eq!(
+            tx.try_send((&send).into(), &packet).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    recv.set_nonblocking(true).unwrap();
+    assert_eq!(
+        recv.recv_from(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(apple_fast)]
+#[test]
+fn apple_connected_socket_rejects_a_different_destination() {
+    let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    send.connect(peer.local_addr().unwrap()).unwrap();
+    let state = UdpSocketState::new((&send).into()).unwrap();
+    // SAFETY: same macOS test host requirement as apple_fast_datapath.
+    unsafe { state.set_apple_fast_path() };
+    let packet = Transmit {
+        destination: other.local_addr().unwrap(),
+        ecn: None,
+        contents: b"wrong address",
+        segment_size: Some(5),
+        src_ip: None,
+    };
+    let result = state.try_send((&send).into(), &packet);
+    for socket in [&peer, &other] {
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.recv_from(&mut [0; 32]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}

@@ -20,6 +20,15 @@ enum Role {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum Controller {
+    Cubic,
+    Legacy,
+    V1,
+    V2,
+    V3,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum MtuSearch {
     Binary,
     UpperBoundFirst,
@@ -36,7 +45,7 @@ struct Args {
     #[arg(long, default_value_t = 256)]
     mib: u32,
     /// UDP payload size, excluding the IP and UDP headers.
-    #[arg(long, default_value_t = 1452, value_parser = clap::value_parser!(u16).range(1200..=8192))]
+    #[arg(long, default_value_t = 1452, value_parser = clap::value_parser!(u16).range(1200..=16356))]
     mtu: u16,
     /// Discover the path MTU from 1200 bytes, up to the limit given by --mtu.
     #[arg(long)]
@@ -63,6 +72,9 @@ struct Args {
     /// Use Quinn's BBR controller for both QUIC peers.
     #[arg(long, conflicts_with = "tcp")]
     bbr: bool,
+    /// Compare congestion controllers with a common initial window.
+    #[arg(long, value_enum, conflicts_with_all = ["tcp", "bbr"])]
+    controller: Option<Controller>,
     /// Observe a cold BBR transfer for a later Careful Resume run.
     #[arg(long, requires = "bbr", conflicts_with = "resume_rtt_us")]
     observe_bbr: bool,
@@ -75,16 +87,31 @@ struct Args {
     /// Submit individual datagrams so netem can drop packets independently.
     #[arg(long, conflicts_with = "tcp")]
     no_gso: bool,
+    /// Connect this dedicated loopback UDP socket to its sole peer before registration.
+    #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
+    #[arg(long, conflicts_with = "tcp")]
+    connect_udp: bool,
     /// Send every Nth server-to-client UDP datagram to the loss counter instead.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(2..))]
     drop_every: u32,
     /// Compare bulk transfer over TCP with TLS 1.3 and AES-128-GCM.
     #[arg(long)]
     tcp: bool,
+    /// Emit packet numbers for loss diagnosis on stderr. Exclude from timing.
+    #[arg(long, conflicts_with = "tcp")]
+    trace_loss: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.trace_loss {
+        tracing_subscriber::fmt()
+            .with_env_filter("quinn_proto::loss=trace")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .init();
+    }
     ensure!(args.mib != 0, "transfer size must be positive");
     if matches!(args.role, Role::Relay) {
         return relay(&args);
@@ -147,12 +174,50 @@ fn ready(address: SocketAddr) -> Result<()> {
 
 async fn quic(args: &Args) -> Result<()> {
     let server = matches!(args.role, Role::Server);
+    #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
+    let connect_udp = args.connect_udp;
+    #[cfg(not(all(target_os = "macos", feature = "fast-apple-datapath")))]
+    let connect_udp = false;
+    if connect_udp {
+        ensure!(
+            args.address.ip().is_loopback(),
+            "connected UDP requires loopback"
+        );
+    }
     let mut config = EndpointConfig::default();
     config.max_udp_payload_size(args.mtu)?;
     let mut transport = TransportConfig::default();
     transport.enable_segmentation_offload(!args.no_gso);
     if let Some(kib) = args.stream_window_kib {
         transport.stream_receive_window((u32::from(kib) * 1024).into());
+    }
+    if let Some(controller) = args.controller {
+        use quinn::congestion::{BbrConfig, BbrVersion, CubicConfig, ModelBbrConfig};
+        let mtu = u64::from(args.mtu);
+        let iw = (10 * mtu).min(14720u64.max(2 * mtu)).max(4 * mtu);
+        match controller {
+            Controller::Cubic => {
+                let mut config = CubicConfig::default();
+                config.initial_window(iw);
+                transport.congestion_controller_factory(Arc::new(config));
+            }
+            Controller::Legacy => {
+                let mut config = BbrConfig::default();
+                config.initial_window(iw);
+                transport.congestion_controller_factory(Arc::new(config));
+            }
+            other => {
+                let version = match other {
+                    Controller::V1 => BbrVersion::V1,
+                    Controller::V2 => BbrVersion::V2,
+                    Controller::V3 => BbrVersion::V3,
+                    _ => unreachable!(),
+                };
+                let mut config = ModelBbrConfig::new(version);
+                config.initial_window(iw);
+                transport.congestion_controller_factory(Arc::new(config));
+            }
+        }
     }
     if args.bbr {
         let mut bbr = quinn::congestion::BbrConfig::default();
@@ -196,6 +261,9 @@ async fn quic(args: &Args) -> Result<()> {
     let server_config = if server {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls(args)?)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        if connect_udp {
+            config.migration(false);
+        }
         config.transport = transport.clone();
         Some(config)
     } else {
@@ -209,6 +277,22 @@ async fn quic(args: &Args) -> Result<()> {
         "[::]:0".parse()?
     };
     let socket = UdpSocket::bind(bind)?;
+    // A connected server needs the peer address before socket registration.
+    // Only the single-peer loopback benchmark can use the first datagram
+    // for this purpose. Leave it in the queue for the QUIC handshake.
+    if connect_udp {
+        let remote = if server {
+            ready(socket.local_addr()?)?;
+            socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let (_, peer) = socket.peek_from(&mut [0; 1])?;
+            socket.set_read_timeout(None)?;
+            ensure!(peer.ip().is_loopback(), "unexpected UDP peer");
+            peer
+        } else {
+            args.address
+        };
+        socket.connect(remote)?;
+    }
     let runtime = Arc::new(TokioRuntime);
     #[cfg(all(target_os = "macos", feature = "fast-apple-datapath"))]
     {
@@ -247,7 +331,9 @@ async fn quic(args: &Args) -> Result<()> {
 
     let bytes = u64::from(args.mib) * 1024 * 1024;
     if server {
-        ready(endpoint.local_addr()?)?;
+        if !connect_udp {
+            ready(endpoint.local_addr()?)?;
+        }
         let connection = endpoint.accept().await.context("endpoint closed")?.await?;
         quic_server(&connection, args.probe_ms != 0, bytes).await?;
         print_stats(&connection);
@@ -410,6 +496,12 @@ fn print_stats(connection: &Connection) {
         stats.frame_tx.acks,
         stats.path.lost_packets,
         stats.path.congestion_events,
+    );
+    println!(
+        "loss_detail {} {} {}",
+        stats.path.spurious_lost_packets,
+        stats.path.packet_threshold_only_losses,
+        stats.path.spurious_congestion_events,
     );
     println!(
         "mtu_probes {} {}",

@@ -42,6 +42,7 @@ impl Clone for ArrayRangeSet {
 }
 
 impl ArrayRangeSet {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Default::default()
     }
@@ -50,6 +51,7 @@ impl ArrayRangeSet {
         self.0.iter().cloned()
     }
 
+    #[cfg(test)]
     pub(crate) fn elts(&self) -> impl Iterator<Item = u64> + '_ {
         self.iter().flatten()
     }

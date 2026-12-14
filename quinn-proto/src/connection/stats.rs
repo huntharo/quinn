@@ -148,7 +148,15 @@ pub struct PathStats {
     pub congestion_events: u64,
     /// Spurious congestion events on the connection
     pub spurious_congestion_events: u64,
-    /// The amount of packets lost on this path
+    /// Previously lost in-flight packets subsequently acknowledged while still tracked.
+    ///
+    /// Each packet is counted once. Acknowledgments after loss history expires are
+    /// omitted. This is a lower bound and does not reduce [`Self::lost_packets`].
+    pub spurious_lost_packets: u64,
+    /// Loss declarations that met the packet threshold before the time threshold.
+    /// Excludes MTU probes, as does [`Self::lost_packets`].
+    pub packet_threshold_only_losses: u64,
+    /// The number of packets declared lost on this path
     pub lost_packets: u64,
     /// The amount of bytes lost on this path
     pub lost_bytes: u64,

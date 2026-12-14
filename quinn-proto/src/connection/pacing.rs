@@ -52,6 +52,48 @@ impl Pacer {
         self.tokens = self.tokens.saturating_sub(packet_length.into())
     }
 
+    /// Pace directly at the model's rate. Refill even when tokens remain,
+    /// so idle time can buy at most one burst. A pending coalesced datagram
+    /// may need another MTU before its predecessor has been charged.
+    pub(super) fn delay_at_rate(
+        &mut self,
+        requested: u64,
+        bytes: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Instant> {
+        let rate = requested
+            .min(self.max_bytes_per_second.unwrap_or(u64::MAX))
+            .max(1);
+        let quantum = (rate / 1000)
+            .clamp(u64::from(mtu), MAX_BURST_SIZE * u64::from(mtu))
+            .max(bytes);
+        let elapsed = now.saturating_duration_since(self.prev);
+        let refill = (elapsed.as_secs_f64() * rate as f64) as u64;
+        // A 1 ms timer can fire a tick late. Capping credit at the requested
+        // quantum would turn that delay into a lower delivery-rate sample,
+        // which then lowers the requested rate again on every filter rotation.
+        // Allow bounded catch-up while active. Bootstrap and long idle periods
+        // still start with one quantum. Invalidate the window-based cache.
+        let capacity = if self.last_window != 0 || refill > 5 * quantum {
+            quantum
+        } else {
+            (4 * quantum)
+                .min(MAX_BURST_SIZE * u64::from(mtu))
+                .max(bytes)
+        };
+        self.last_window = 0;
+        self.tokens = self.tokens.saturating_add(refill).min(capacity);
+        if refill > 0 {
+            self.prev = now;
+        }
+        if self.tokens >= bytes {
+            return None;
+        }
+        let ns = (u128::from(quantum - self.tokens) * 1_000_000_000).div_ceil(u128::from(rate));
+        Some(now + Duration::from_nanos(ns as u64))
+    }
+
     /// Return how long we need to wait before sending `bytes_to_send`
     ///
     /// If we can send a packet right away, this returns `None`. Otherwise, returns `Some(d)`,
@@ -390,5 +432,62 @@ mod tests {
         // Should be able to send after a while
         let now = old_instant + expected_delay / 2;
         assert_eq!(pacer.delay(rtt, 500, mtu, window, now), None);
+    }
+}
+
+#[cfg(test)]
+mod controller_rate_tests {
+    use super::*;
+
+    #[test]
+    fn model_rate_respects_path_limit_and_caps_idle_credit() {
+        let t = Instant::now();
+        let mut pacer = Pacer::new(Duration::from_millis(100), 120_000, 1200, Some(120_000), t);
+        assert_eq!(pacer.delay_at_rate(1_000_000, 1200, 1200, t), None);
+        pacer.on_transmit(1200);
+        assert_eq!(
+            pacer.delay_at_rate(1_000_000, 1200, 1200, t),
+            Some(t + Duration::from_millis(10))
+        );
+        let later = t + Duration::from_secs(100);
+        assert_eq!(pacer.delay_at_rate(60_000, 1200, 1200, later), None);
+        pacer.on_transmit(1200);
+        assert_eq!(
+            pacer.delay_at_rate(60_000, 1200, 1200, later),
+            Some(later + Duration::from_millis(20))
+        );
+    }
+
+    #[test]
+    fn model_rate_obeys_path_cap_and_bounds_idle_burst() {
+        let t = Instant::now();
+        let mut p = Pacer::new(Duration::from_millis(80), 24000, 1200, Some(120000), t);
+        assert_eq!(p.delay_at_rate(9_000_000, 1200, 1200, t), None);
+        p.on_transmit(1200);
+        assert_eq!(
+            p.delay_at_rate(9_000_000, 1200, 1200, t),
+            Some(t + Duration::from_millis(10))
+        );
+        let idle = t + Duration::from_secs(90);
+        assert_eq!(p.delay_at_rate(9_000_000, 1200, 1200, idle), None);
+        p.on_transmit(1200);
+        assert!(p.delay_at_rate(9_000_000, 1200, 1200, idle).is_some());
+    }
+
+    #[test]
+    fn model_pacer_keeps_credit_when_timer_wakes_late() {
+        let t = Instant::now();
+        let mut p = Pacer::new(Duration::from_millis(80), 24000, 1200, None, t);
+        // A 1 ms refill serviced every 2 ms must still deliver two packets.
+        let mut sent = 0;
+        for tick in 0..=50 {
+            let now = t + Duration::from_millis(2 * tick);
+            while p.delay_at_rate(1_200_000, 1200, 1200, now).is_none() {
+                p.on_transmit(1200);
+                sent += 1;
+                assert!(sent <= 101);
+            }
+        }
+        assert_eq!(sent, 101);
     }
 }

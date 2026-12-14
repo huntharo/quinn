@@ -18,23 +18,26 @@ def udp():
     return dict(zip(keys, map(int, values), strict=True))
 
 
-def netem(delay, loss, rate, operation="replace"):
+def netem(delay, loss, rate, operation="replace", *, loss_seed=None):
+    seed = ["seed", str(loss_seed)] if loss_seed is not None else []
     limit = ["rate", f"{rate}mbit"] if rate else []
     subprocess.run(["tc", "qdisc", operation, "dev", "lo", "root", "netem",
-                    "limit", "50000", "delay", f"{delay}ms", "loss", "random", f"{loss}%", *limit],
+                    "limit", "50000", "delay", f"{delay}ms", "loss", "random", f"{loss}%", *limit, *seed],
                    check=True)
 
 
-def trial(binary, directory, case, size, arm, saved, rate):
+def trial(binary, directory, case, size, arm, saved, rate, *, equal_window=False, loss_seed=None):
     delay = 70 if case == "high" else 40
     if case != "loop":
-        netem(delay, 1 if case in ("loss", "high") else 0, rate)
+        netem(delay, 1 if case in ("loss", "high") else 0, rate, loss_seed=loss_seed)
     peers = []
     options = ["--cert", directory / "cert.der", "--mib", str(size), "--mtu", "1452",
                "--workers", "0", "--udp-buffer-mib", "1" if case == "loop" else "4"]
     if case != "loop":
         options.extend(["--stream-window-kib", "8192", "--no-gso"])
-    if arm != "cubic":
+    if equal_window:
+        options.extend(["--controller", arm])
+    elif arm != "cubic":
         options.append("--bbr")
     extra = []
     if arm == "observe":
@@ -65,6 +68,14 @@ def trial(binary, directory, case, size, arm, saved, rate):
             _, phase, outcome, jump, rtt, cwnd = line.split()
             result.update(phase=phase, outcome=outcome, jump=int(jump), snapshot=[int(rtt), int(cwnd)])
         result["overruns"] = udp()["RcvbufErrors"] - start["RcvbufErrors"]
+        if loss_seed is not None:
+            # Seeding the shared qdisc fixes the random stream, while the
+            # ordering of forward and reverse packets can still vary.
+            qdiscs = json.loads(subprocess.check_output(["tc", "-s", "-j", "qdisc", "show", "dev", "lo"]))
+            qdisc, = (q for q in qdiscs if q["kind"] == "netem" and q.get("root"))
+            if qdisc["options"].get("seed") != loss_seed:
+                raise RuntimeError("netem did not confirm the requested loss seed")
+            result.update(loss_seed=loss_seed, qdisc_drops=qdisc["drops"])
         return result
     except Exception:
         for proc in peers:

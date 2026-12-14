@@ -868,6 +868,28 @@ struct RecvState {
     recv_limiter: WorkLimiter,
 }
 
+fn stage_batch(
+    datagrams: &mut BytesMut,
+    metas: &mut [RecvMeta],
+    bufs: &[IoSliceMut<'_>],
+    max_payload: usize,
+) {
+    let mut batch_len = 0;
+    for (meta, buf) in metas.iter_mut().zip(bufs) {
+        // Coalescing increases buffer capacity, not the negotiated size of
+        // an individual datagram. Without a usable stride we cannot infer
+        // packet boundaries from the aggregate length (see #2041).
+        if meta.len > buf.len() || meta.stride == 0 || meta.stride.min(meta.len) > max_payload {
+            meta.len = 0;
+        }
+        batch_len += meta.len;
+    }
+    datagrams.reserve(batch_len);
+    for (meta, buf) in metas.iter().zip(bufs) {
+        datagrams.extend_from_slice(&buf[..meta.len]);
+    }
+}
+
 impl RecvState {
     fn new(
         sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
@@ -926,11 +948,12 @@ impl RecvState {
                     // envelope before every poll and reallocating it whenever a prior datagram
                     // is still in flight. `recv_buf` stays an allocate-once scratch buffer, and
                     // we reserve only the bytes actually received.
-                    let batch_len = metas.iter().take(msgs).map(|meta| meta.len).sum();
-                    self.datagrams.reserve(batch_len);
-                    for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
-                        self.datagrams.extend_from_slice(&buf[..meta.len]);
-                    }
+                    stage_batch(
+                        &mut self.datagrams,
+                        &mut metas[..msgs.min(BATCH_SIZE)],
+                        &iovs,
+                        endpoint.config().get_max_udp_payload_size() as usize,
+                    );
                     for meta in metas.iter().take(msgs) {
                         let mut data = self.datagrams.split_to(meta.len);
                         while !data.is_empty() {
@@ -1039,6 +1062,37 @@ mod tests {
 
     use super::*;
     use crate::{Instant, runtime::TokioRuntime};
+
+    #[test]
+    fn coalesced_receives_require_boundaries_within_the_payload_limit() {
+        // 2,540 and 3,810 bytes without a stride were reported in #2041.
+        // A legitimate 1,270-byte stride can have a shorter final datagram.
+        for (len, stride, limit, expected) in [
+            (2540, 2540, 1472, 0),
+            (3810, 3810, 1472, 0),
+            (2540, 1270, 1472, 2540),
+            (3810, 1270, 1472, 3810),
+            (2600, 1270, 1472, 2600),
+            (2540, 2540, 8192, 2540),
+            (1472, 1472, 1472, 1472),
+            (1270, 0, 1472, 0),
+            (4097, 1270, 1472, 0),
+        ] {
+            let mut data = BytesMut::new();
+            let mut metas = [RecvMeta::default(); 2];
+            metas[0].len = len;
+            metas[0].stride = stride;
+            metas[1].len = 1;
+            metas[1].stride = 1;
+            let mut first = [1; 4096];
+            let mut next = [2];
+            let bufs = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut next)];
+            stage_batch(&mut data, &mut metas, &bufs, limit);
+            assert_eq!(metas[0].len, expected, "len={len} stride={stride}");
+            assert_eq!(data.split_to(metas[0].len).as_ref(), &first[..expected]);
+            assert_eq!(data.as_ref(), [2]);
+        }
+    }
 
     #[test]
     fn endpoint_driver_panic_does_not_abort() {
