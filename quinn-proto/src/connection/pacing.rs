@@ -485,6 +485,28 @@ mod controller_rate_tests {
     }
 
     #[test]
+    fn high_rate_batches_respect_the_requested_rate_and_idle_bound() {
+        let now = Instant::now();
+        let mtu = 1200;
+        for (rate, limit, expected) in [
+            (10_800_000, None, 9),
+            (12_000_000, None, 20),
+            (12_000_000, Some(12_000_000), 10),
+            (1_200_000_000, None, 256),
+        ] {
+            let mut p = Pacer::new(Duration::from_millis(80), 1_200_000, mtu, limit, now);
+            let idle = now + Duration::from_secs(1);
+            for _ in 0..expected {
+                assert_eq!(p.delay_at_rate(rate, mtu.into(), mtu, idle), None);
+                p.on_transmit(mtu);
+            }
+            let next = p.delay_at_rate(rate, mtu.into(), mtu, idle).unwrap();
+            assert!(next > idle);
+            assert!(next <= idle + Duration::from_millis(2));
+        }
+    }
+
+    #[test]
     fn model_pacer_keeps_credit_when_timer_wakes_late() {
         let t = Instant::now();
         let mut p = Pacer::new(Duration::from_millis(80), 24000, 1200, None, t);

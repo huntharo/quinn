@@ -1592,3 +1592,18 @@ fn linux_batch_limit(platform: usize, mtu: u16, min_rtt: std::time::Duration) ->
         .min(cap)
         .min((MAX_KERNEL_GSO_PAYLOAD / usize::from(mtu)).max(1))
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[test]
+fn linux_batch_bounds() {
+    let wan = Duration::from_millis(80);
+    assert_eq!(linux_batch_limit(64, 1350, Duration::from_millis(1)), 10);
+    assert_eq!(linux_batch_limit(64, 1350, wan), 48);
+    assert_eq!(linux_batch_limit(8, 1350, wan), 8);
+    assert_eq!(linux_batch_limit(64, 8192, wan), 7);
+    for mtu in 1200..=65_507 {
+        let n = linux_batch_limit(64, mtu, wan);
+        assert!((1..=48).contains(&n));
+        assert!(n * usize::from(mtu) <= MAX_KERNEL_GSO_PAYLOAD);
+    }
+}
