@@ -4,6 +4,8 @@ use super::*;
 use congestion::{BbrConfig, BbrVersion, ControllerFactory, CubicConfig, ModelBbrConfig};
 use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg32;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use wasm_bindgen_test::wasm_bindgen_test as test;
 
 const IW: u64 = 14_520;
 const SEED: u64 = 569;
