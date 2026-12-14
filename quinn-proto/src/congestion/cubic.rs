@@ -340,6 +340,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pace_initial_slow_start_at_two_windows_per_rtt() {
+        let now = Instant::now();
+        let mut c = Cubic::new(Arc::new(CubicConfig::default()), now, 1200);
+        let rtt = Duration::from_millis(80);
+        assert_eq!(c.pacing_bytes_per_second(), None);
+        c.on_ack(now + rtt, now, 1200, false, &RttEstimator::new(rtt));
+        assert_eq!(c.pacing_bytes_per_second().unwrap().get(), 25 * c.window());
+        c.on_congestion_event(now + rtt, now, false, false, 1200);
+        assert_eq!(c.pacing_bytes_per_second(), None);
+        c.on_ack(now + 3 * rtt, now + 2 * rtt, 1200, false, &RttEstimator::new(rtt));
+        assert_eq!(c.pacing_bytes_per_second(), None);
+    }
+
+    #[test]
     fn fast_convergence_reduces_w_max_without_double_reducing_window() {
         let now = Instant::now();
         let config = Arc::new(CubicConfig::default());
