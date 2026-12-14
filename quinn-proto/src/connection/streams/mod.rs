@@ -242,7 +242,14 @@ impl<'a> SendStream<'a> {
     /// Returns the number of bytes successfully written.
     pub fn write(&mut self, data: &[u8]) -> Result<usize, WriteError> {
         let prefix_len = self.write_limit_or_mark_blocked()?.min(data.len());
-        self.write_immediate(Bytes::copy_from_slice(&data[..prefix_len]));
+        // A partial ACK cannot release the allocation at the front of a
+        // stream. A single multi-MiB allocation can therefore pin almost the
+        // entire send window for a round trip. Use independent allocations for
+        // large copies. Slicing a single Bytes would still retain its storage.
+        const BLOCK: usize = 256 * 1024;
+        for block in data[..prefix_len].chunks(BLOCK) {
+            self.write_immediate(Bytes::copy_from_slice(block));
+        }
         Ok(prefix_len)
     }
 

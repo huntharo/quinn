@@ -1088,20 +1088,27 @@ mod tests {
             pending: &mut pending,
             conn_state: &state,
         };
-        assert_eq!(stream.write(&vec![42; size as usize + 1]), Ok(size as usize));
+        assert_eq!(
+            stream.write(&vec![42; size as usize + 1]),
+            Ok(size as usize)
+        );
         assert_eq!(stream.write(&[1]), Err(WriteError::Blocked));
         let send = server.send.get_mut(&id).unwrap().as_mut().unwrap();
         assert_eq!(send.pending.poll_transmit(size as usize).0, 0..size);
-        for (offsets, expected) in [
-            (1..size / 2, 0),
-            (0..1, size / 2),
-            (0..size / 2, size / 2),
-        ] {
-            server.received_ack_of(frame::StreamMeta { id, offsets, fin: false });
+        for (offsets, expected) in [(1..size / 2, 0), (0..1, size / 2), (0..size / 2, size / 2)] {
+            server.received_ack_of(frame::StreamMeta {
+                id,
+                offsets,
+                fin: false,
+            });
             assert_eq!(server.write_limit(), expected);
         }
         assert!(matches!(server.poll(), Some(StreamEvent::Writable { id: s }) if s == id));
-        server.received_ack_of(frame::StreamMeta { id, offsets: size / 2..size, fin: false });
+        server.received_ack_of(frame::StreamMeta {
+            id,
+            offsets: size / 2..size,
+            fin: false,
+        });
         assert_eq!(server.write_limit(), size);
     }
 
