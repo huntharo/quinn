@@ -453,6 +453,58 @@ mod controller_rate_tests {
     use super::*;
 
     #[test]
+    fn late_rate_wake_preserves_earned_credit() {
+        // 24 ms path, observed Windows Startup rate and two coarse wake intervals.
+        let t = Instant::now();
+        let rtt = Duration::from_micros(25_312);
+        let rate = 2_054_431;
+        let mtu = 1452;
+        let mut p = Pacer::new(rtt, 47_847, mtu, None, t);
+        let mut now = t;
+        let mut counts = Vec::new();
+        for us in [0, 7937, 15_625] {
+            now += Duration::from_micros(us);
+            let mut sent = 0;
+            while p.delay_at_rate(rate, mtu.into(), mtu, rtt, now).is_none() {
+                p.on_transmit(mtu);
+                sent += 1;
+                assert!(sent <= 18);
+            }
+            counts.push(sent);
+        }
+        // One quantum at bootstrap, then elapsed credit, capped at half an RTT.
+        assert_eq!(counts, [1, 11, 17]);
+    }
+
+    #[test]
+    fn coarse_wake_credit_requires_an_active_wait() {
+        let t = Instant::now();
+        for (ms, wait, cap, elapsed, packets) in [
+            (80, false, None, 16, 1),
+            (80, true, None, 16, 16),
+            (80, true, None, 35, 16),
+            (24, true, None, 16, 12),
+            (24, true, None, 25, 1),
+            (80, true, Some(1_200_000), 16, 1),
+            (80, true, None, 1000, 1),
+        ] {
+            let rtt = Duration::from_millis(ms);
+            let mut p = Pacer::new(rtt, 100_000, 1200, cap, t);
+            assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t), None);
+            p.on_transmit(1200);
+            if wait {
+                assert!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, t).is_some());
+            }
+            let now = t + Duration::from_millis(elapsed);
+            for _ in 0..packets {
+                assert_eq!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, now), None);
+                p.on_transmit(1200);
+            }
+            assert!(p.delay_at_rate(1_200_000, 1200, 1200, rtt, now).is_some());
+        }
+    }
+
+    #[test]
     fn model_rate_respects_path_limit_and_caps_idle_credit() {
         let t = Instant::now();
         let mut pacer = Pacer::new(Duration::from_millis(100), 120_000, 1200, Some(120_000), t);
