@@ -49,21 +49,24 @@ fn sustained_capacity_plateau_reaches_probe_and_cruise() {
 #[test]
 fn v2_startup_only_returns_delivery_credit_after_small_losses() {
     let t = Instant::now();
-    for (version, lost_packets, ecn, grow) in [
-        (BbrVersion::V2, 1, false, true),
-        (BbrVersion::V2, 4, false, false),
-        (BbrVersion::V2, 1, true, false),
-        (BbrVersion::V1, 1, false, false),
-        (BbrVersion::V3, 1, false, false),
+    for (version, lost_packets, ecn, ms, grow) in [
+        (BbrVersion::V2, 1, false, 25, true),
+        (BbrVersion::V2, 1, false, 26, false),
+        (BbrVersion::V2, 1, false, 0, false),
+        (BbrVersion::V2, 4, false, 20, false),
+        (BbrVersion::V2, 1, true, 20, false),
+        (BbrVersion::V1, 1, false, 20, false),
+        (BbrVersion::V3, 1, false, 20, false),
     ] {
         let mut b = sender(version, t);
         b.cwnd = 100 * b.mtu;
+        b.min_rtt = Some((Duration::from_millis(20), t));
         b.on_congestion_event(t, t, false, ecn, lost_packets * b.mtu);
         let reduced = b.window();
-        b.update_window(t, 1200, 0, false);
+        b.update_window(t, 1200, 0, false, Duration::from_millis(ms));
         assert_eq!(b.window(), reduced + if grow { 1200 } else { 0 });
         assert!(b.window() <= b.cwnd);
-        b.update_window(t, 0, 0, false);
+        b.update_window(t, 0, 0, false, Duration::from_millis(ms));
         assert_eq!(b.window(), reduced + if grow { 1200 } else { 0 });
     }
 }
@@ -193,7 +196,7 @@ fn probe_loss_caps_growth_and_exits_up() {
         b.enter(t, Refill);
         assert_eq!(b.inflight_limit(), cap);
         b.enter(t, Up);
-        b.update_window(t, cap, cap, false);
+        b.update_window(t, cap, cap, false, Duration::from_millis(20));
         assert!(b.bounds.inflight_hi > cap);
     }
 }
