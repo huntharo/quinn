@@ -15,9 +15,20 @@ transport.congestion_controller_factory(Arc::new(ModelBbrConfig::new(BbrVersion:
 * Each ACK-eliciting QUIC packet gets a send callback with its own byte count and prior bytes in flight. A default method forwards to existing controllers. Custom controllers relying on the old aggregate send callback frequency should review this change.
 * Every tracked packet carries an optional 64-bit delivery token. The model keeps a separate capped deque of 65,536 records per sender, with 64 entries of reordering history behind the latest ACK. Evicted packets contribute delivered bytes but cannot anchor a rate sample. Deque capacity can remain allocated after the path slows. Cloning a controller copies this history.
 * An ACK batch samples the newest eligible send. The divisor is the longer of the send and ACK intervals. The sender discards zero or sub-minimum-RTT intervals and suppresses downward app-limited updates. Packet rounds use the sender's token sequence across QUIC packet number spaces.
-* The model requests pacing in bytes per second. Quinn's pacer bounds the burst and applies the configured path rate cap. The generic pacer still handles bootstrap, CUBIC and legacy BBR.
+* The model requests pacing in bytes per second. CUBIC requests two windows per smoothed RTT during initial growth after an eligible ACK. The generic pacer handles bootstrap, CUBIC after congestion and legacy BBR. A rate request still respects the configured path rate cap.
+* Model V2 can restore up to one byte of recovery window per byte delivered in Startup when current-round losses are at most 2% of cwnd, there is no current-round CE signal and the latest positive delivery RTT is within 25% of the path minimum. Congestion window, loss debits and model limits still apply. Persistent congestion resets the model.
 * V1 uses a ten-round bandwidth filter, a high/low gain pair and six nominal neutral RTTs. V2 and V3 use Down, Cruise, Refill and Up, a two-cycle maximum, inflight limits and headroom. V2 also cuts the short-term bandwidth bound. V3 changes startup and drain gains, loss exit thresholds and the probe plateau test.
 * These are independent experimental implementations. The [BBR draft](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/) and Google QUICHE informed the design. The loss callback reports aggregate bytes and events, so the sender approximates the flight at loss. ECN is a boolean signal. Recovery, idle handling, ACK aggregation and probe scheduling are simplified. Version names describe algorithm families. No equivalence with Linux, QUICHE or the complete draft has been established.
+
+## Feeding a long path
+
+Check both peers' flow-control settings and the application's write size before changing controllers. An 8 MiB stream window across 80 ms gives a theoretical ceiling of 100 MiB/s, even before accounting for the handshake, slow start and time spent returning credit. The connection window and local send budget can impose lower limits.
+
+* Slice writes, including `AsyncWrite`, copy into independent blocks of at most 256 KiB. Each fully acknowledged block can release send credit as the acknowledged prefix advances.
+* `write_chunk` and `write_chunks` retain the supplied storage. Prefer bounded application buffers to a single multi-MiB allocation. A slice can still keep its entire backing allocation alive. Raising `send_window` increases the per-connection memory budget.
+* On Linux and Android the async driver may send up to 48 eligible segments per GSO operation at a minimum RTT of 20 ms or more. Platform, MTU and UDP payload limits still apply. At high direct pacing rates the pacer can batch two milliseconds of traffic on these longer paths. No extra application buffering is required.
+
+See the [fixed-receiver comparison](../PERF_LEDGER.md#2026-12-13--isolating-the-cloudflare-sender-advantage) for the separate HTTP/3, raw and mixed workloads.
 
 ## Tests
 
