@@ -47,6 +47,28 @@ fn sustained_capacity_plateau_reaches_probe_and_cruise() {
 }
 
 #[test]
+fn v2_startup_only_returns_delivery_credit_after_small_losses() {
+    let t = Instant::now();
+    for (version, lost_packets, ecn, grow) in [
+        (BbrVersion::V2, 1, false, true),
+        (BbrVersion::V2, 4, false, false),
+        (BbrVersion::V2, 1, true, false),
+        (BbrVersion::V1, 1, false, false),
+        (BbrVersion::V3, 1, false, false),
+    ] {
+        let mut b = sender(version, t);
+        b.cwnd = 100 * b.mtu;
+        b.on_congestion_event(t, t, false, ecn, lost_packets * b.mtu);
+        let reduced = b.window();
+        b.update_window(t, 1200, 0, false);
+        assert_eq!(b.window(), reduced + if grow { 1200 } else { 0 });
+        assert!(b.window() <= b.cwnd);
+        b.update_window(t, 0, 0, false);
+        assert_eq!(b.window(), reduced + if grow { 1200 } else { 0 });
+    }
+}
+
+#[test]
 fn persistent_loss_restarts_and_ecn_reduces_the_window() {
     for v in ALL {
         let t = Instant::now();

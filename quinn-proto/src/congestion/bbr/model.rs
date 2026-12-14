@@ -473,6 +473,17 @@ impl ModelBbr {
         }
         self.cwnd = self.cwnd.clamp(self.floor(), self.inflight_limit());
         if self.recovery.is_some() {
+            // A single lost packet otherwise freezes Startup growth for a
+            // whole flight even as delivery accelerates. In V2, return at
+            // most one byte of window for each newly delivered byte while
+            // losses are small. The model window remains the hard limit.
+            if self.version == BbrVersion::V2
+                && self.phase == Startup
+                && !self.round.ce
+                && self.round.lost <= self.cwnd / 50
+            {
+                self.recovery_window = self.recovery_window.saturating_add(acked).min(self.cwnd);
+            }
             self.recovery_window = self.recovery_window.max(inflight.saturating_add(acked));
         }
     }
