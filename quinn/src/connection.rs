@@ -1251,10 +1251,15 @@ impl State {
         let now = self.runtime.now();
         let mut transmits = 0;
 
-        let max_datagrams = sender.max_transmit_segments().min(MAX_TRANSMIT_SEGMENTS);
+        let max_datagrams = sender.max_transmit_segments();
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let max_datagrams = max_datagrams
-            .min((MAX_KERNEL_GSO_PAYLOAD / usize::from(self.inner.current_mtu())).max(1));
+        let max_datagrams = linux_batch_limit(
+            max_datagrams,
+            self.inner.current_mtu(),
+            self.inner.min_rtt(),
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let max_datagrams = max_datagrams.min(MAX_TRANSMIT_SEGMENTS);
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -1556,7 +1561,7 @@ pub enum SendDatagramError {
     ConnectionLost(#[from] ConnectionError),
 }
 
-/// The maximum amount of datagrams which will be produced in a single `drive_transmit` call
+/// Yield after this many datagrams, completing the current GSO batch first.
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
@@ -1572,3 +1577,18 @@ const MAX_TRANSMIT_SEGMENTS: usize = 10;
 /// The Linux UDP segmentation syscall accepts a single aggregate UDP payload.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MAX_KERNEL_GSO_PAYLOAD: usize = 65_507;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn linux_batch_limit(platform: usize, mtu: u16, min_rtt: std::time::Duration) -> usize {
+    // Pack already eligible packets into one syscall on longer paths. Do
+    // not wait to fill the batch or increase the congestion/pacing budget.
+    // Use the minimum RTT so a transient queue cannot enable larger bursts.
+    let cap = if min_rtt >= std::time::Duration::from_millis(20) {
+        48
+    } else {
+        MAX_TRANSMIT_SEGMENTS
+    };
+    platform
+        .min(cap)
+        .min((MAX_KERNEL_GSO_PAYLOAD / usize::from(mtu)).max(1))
+}

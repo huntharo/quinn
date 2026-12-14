@@ -65,7 +65,17 @@ impl Pacer {
         let rate = requested
             .min(self.max_bytes_per_second.unwrap_or(u64::MAX))
             .max(1);
-        let quantum = (rate / 1000)
+        // Coalesce a second timer tick only at rates high enough to send
+        // a full batch every millisecond. Keep small windows and explicit
+        // rate limits on their original schedule.
+        let per_ms = rate / 1000;
+        let batch =
+            if self.max_bytes_per_second.is_none() && per_ms >= MIN_BURST_SIZE * u64::from(mtu) {
+                2 * per_ms
+            } else {
+                per_ms
+            };
+        let quantum = batch
             .clamp(u64::from(mtu), MAX_BURST_SIZE * u64::from(mtu))
             .max(bytes);
         let elapsed = now.saturating_duration_since(self.prev);
