@@ -51,6 +51,7 @@ enum Scenario {
     Loss,
     Step,
     Short,
+    CoarseTimer,
 }
 struct Link {
     free: Instant,
@@ -115,7 +116,11 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
         .mtu_discovery_config(None);
     client.transport_config(Arc::new(rx));
     let mut p = Pair::new(Default::default(), server);
-    p.latency = Duration::from_millis(if scenario == Scenario::Short { 6 } else { 40 });
+    p.latency = Duration::from_millis(match scenario {
+        Scenario::Short => 6,
+        Scenario::CoarseTimer => 12,
+        _ => 40,
+    });
     let (c, s) = p.connect_with(client);
     let stream = p.server_streams(s).open(Dir::Uni).unwrap();
     let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
@@ -126,9 +131,12 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
     let mut reverse = Link::new(start, SEED + 1);
     let mut received = 0;
     let mut incoming = None;
+    let mut server_wake = Some(start);
     for _ in 0..500_000 {
         let t = p.time;
-        p.server.drive(t, p.client.addr);
+        if scenario != Scenario::CoarseTimer || server_wake.is_some_and(|wake| wake <= t) {
+            p.server.drive(t, p.client.addr);
+        }
         p.client.drive(t, p.server.addr);
         forward.forward(t, &mut p.server, &mut p.client, p.latency, scenario);
         reverse.forward(t, &mut p.client, &mut p.server, p.latency, scenario);
@@ -156,6 +164,11 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
                 let stats = p.server_conn_mut(s).stats().path;
                 let elapsed = (t - start).as_secs_f64();
                 let drops = forward.random + reverse.random;
+                if scenario == Scenario::CoarseTimer {
+                    assert_eq!(forward.overflow + reverse.overflow, 0);
+                    assert_eq!(stats.lost_packets, 0);
+                    assert!(elapsed < 2.0, "{sender:?} took {elapsed:.3}s");
+                }
                 if scenario == Scenario::Loss {
                     assert!(drops > 0);
                 }
@@ -168,11 +181,25 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
                 return;
             }
         }
+        server_wake = p.server.next_wakeup();
+        if scenario == Scenario::CoarseTimer {
+            // Round sender timers up to 64 Hz. Incoming ACKs still wake the
+            // sender immediately, but unrelated client events must not.
+            const TICK_NS: u128 = 15_625_000;
+            server_wake = server_wake
+                .map(|wake| {
+                    let ns = wake.saturating_duration_since(start).as_nanos();
+                    start + Duration::from_nanos((ns.div_ceil(TICK_NS) * TICK_NS) as u64)
+                })
+                .into_iter()
+                .chain(p.server.inbound.front().map(|x| x.0))
+                .min();
+        }
         p.time = p
             .client
             .next_wakeup()
             .into_iter()
-            .chain(p.server.next_wakeup())
+            .chain(server_wake)
             .min()
             .expect("stalled")
             .max(t);
@@ -182,6 +209,13 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
         );
     }
     panic!("{sender:?} {scenario:?} exceeded event budget at {received}");
+}
+
+#[test]
+fn coarse_sender_timer_does_not_trap_startup() {
+    for version in [BbrVersion::V2, BbrVersion::V3] {
+        transfer(Sender::Model(version), Scenario::CoarseTimer, 4 * MIB);
+    }
 }
 
 #[test]
