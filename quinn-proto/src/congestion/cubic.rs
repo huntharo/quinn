@@ -82,6 +82,7 @@ pub struct Cubic {
     /// Copy of the controller state to restore when a spurious congestion event is detected.
     pre_congestion_state: Option<State>,
     last_ack: Option<Instant>,
+    startup_rate: Option<std::num::NonZeroU64>,
 }
 
 impl Cubic {
@@ -96,6 +97,7 @@ impl Cubic {
             current_mtu: current_mtu as u64,
             pre_congestion_state: None,
             last_ack: None,
+            startup_rate: None,
             config,
         }
     }
@@ -210,6 +212,23 @@ impl Controller for Cubic {
                 self.state.cwnd_inc -= self.current_mtu;
             }
         }
+        // In initial slow start, each delivered byte releases a byte of
+        // flight credit and adds another byte to cwnd. Let the pacer keep
+        // up with that ACK clock. Retain the ordinary window-based pacer
+        // after congestion and when there is no usable RTT sample.
+        if self.state.ssthresh == u64::MAX {
+            self.startup_rate = if rtt.get().is_zero() {
+                None
+            } else {
+                std::num::NonZeroU64::new(
+                    (2.0 * self.state.window as f64 / rtt.get().as_secs_f64()) as u64,
+                )
+            };
+        }
+    }
+
+    fn pacing_bytes_per_second(&self) -> Option<std::num::NonZeroU64> {
+        self.startup_rate
     }
 
     fn on_congestion_event(
@@ -229,6 +248,7 @@ impl Controller for Cubic {
             return;
         }
 
+        self.startup_rate = None;
         // Save state in case this event ends up being spurious
         // An ECN response must survive a later spurious loss notification.
         self.pre_congestion_state = (!is_ecn).then(|| self.state.clone());
@@ -288,7 +308,7 @@ impl Controller for Cubic {
         super::ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: Some(self.state.ssthresh),
-            pacing_rate: None,
+            pacing_rate: self.startup_rate.map(|r| r.get().saturating_mul(8)),
             bandwidth_estimate: None,
         }
     }
@@ -338,6 +358,26 @@ impl ControllerFactory for CubicConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pace_initial_slow_start_at_two_windows_per_rtt() {
+        let now = Instant::now();
+        let mut c = Cubic::new(Arc::new(CubicConfig::default()), now, 1200);
+        let rtt = Duration::from_millis(80);
+        assert_eq!(c.pacing_bytes_per_second(), None);
+        c.on_ack(now + rtt, now, 1200, false, &RttEstimator::new(rtt));
+        assert_eq!(c.pacing_bytes_per_second().unwrap().get(), 25 * c.window());
+        c.on_congestion_event(now + rtt, now, false, false, 1200);
+        assert_eq!(c.pacing_bytes_per_second(), None);
+        c.on_ack(
+            now + 3 * rtt,
+            now + 2 * rtt,
+            1200,
+            false,
+            &RttEstimator::new(rtt),
+        );
+        assert_eq!(c.pacing_bytes_per_second(), None);
+    }
 
     #[test]
     fn fast_convergence_reduces_w_max_without_double_reducing_window() {

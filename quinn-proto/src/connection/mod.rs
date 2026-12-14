@@ -675,6 +675,7 @@ impl Connection {
                             rate.get(),
                             bytes_to_send,
                             self.path.current_mtu(),
+                            self.path.rtt.min(),
                             now,
                         ),
                         None => self.path.pacing.delay(

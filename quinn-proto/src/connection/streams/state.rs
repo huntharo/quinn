@@ -1066,6 +1066,53 @@ mod tests {
     }
 
     #[test]
+    fn copied_write_returns_credit_before_the_entire_window_is_acked() {
+        let mut server = make(Side::Server);
+        let size = server.send_window;
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 1u32.into(),
+            initial_max_data: ((2 * size) as u32).into(),
+            initial_max_stream_data_uni: ((2 * size) as u32).into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let id = Streams {
+            state: &mut server,
+            conn_state: &state,
+        }
+        .open(Dir::Uni)
+        .unwrap();
+        let mut stream = SendStream {
+            id,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        };
+        assert_eq!(
+            stream.write(&vec![42; size as usize + 1]),
+            Ok(size as usize)
+        );
+        assert_eq!(stream.write(&[1]), Err(WriteError::Blocked));
+        let send = server.send.get_mut(&id).unwrap().as_mut().unwrap();
+        assert_eq!(send.pending.poll_transmit(size as usize).0, 0..size);
+        for (offsets, expected) in [(1..size / 2, 0), (0..1, size / 2), (0..size / 2, size / 2)] {
+            server.received_ack_of(frame::StreamMeta {
+                id,
+                offsets,
+                fin: false,
+            });
+            assert_eq!(server.write_limit(), expected);
+        }
+        assert!(matches!(server.poll(), Some(StreamEvent::Writable { id: s }) if s == id));
+        server.received_ack_of(frame::StreamMeta {
+            id,
+            offsets: size / 2..size,
+            fin: false,
+        });
+        assert_eq!(server.write_limit(), size);
+    }
+
+    #[test]
     fn send_window_retains_selectively_acked_data() {
         let mut server = make(Side::Server);
         server.send_window = 24;

@@ -412,7 +412,14 @@ impl ModelBbr {
         cap.min(self.bounds.inflight_lo).max(self.floor())
     }
 
-    fn update_window(&mut self, now: Instant, acked: u64, inflight: u64, limited: bool) {
+    fn update_window(
+        &mut self,
+        now: Instant,
+        acked: u64,
+        inflight: u64,
+        limited: bool,
+        rtt: Duration,
+    ) {
         let bw = self.bandwidth();
         if bw > 0 {
             let target = scale(bw, self.gain() * if self.modern() { 0.99 } else { 1.0 }).max(1);
@@ -473,6 +480,23 @@ impl ModelBbr {
         }
         self.cwnd = self.cwnd.clamp(self.floor(), self.inflight_limit());
         if self.recovery.is_some() {
+            // A single lost packet otherwise freezes Startup growth for a
+            // whole flight even as delivery accelerates. In V2, return at
+            // most one byte of window for each newly delivered byte while
+            // losses are small and RTT is within 25% of the path minimum.
+            // Keep conservation when a queue is building, even if it has
+            // only just started dropping packets. The model cap still applies.
+            if self.version == BbrVersion::V2
+                && self.phase == Startup
+                && !self.round.ce
+                && self.round.lost <= self.cwnd / 50
+                && !rtt.is_zero()
+                && self
+                    .min_rtt
+                    .is_some_and(|(min, _)| rtt <= min.saturating_add(min / 4))
+            {
+                self.recovery_window = self.recovery_window.saturating_add(acked).min(self.cwnd);
+            }
             self.recovery_window = self.recovery_window.max(inflight.saturating_add(acked));
         }
     }
@@ -550,7 +574,7 @@ impl Controller for ModelBbr {
             self.finish_round(now, s.limited, inflight);
         }
         self.update_phase(now, inflight, s);
-        self.update_window(now, acked, inflight, s.limited);
+        self.update_window(now, acked, inflight, s.limited, s.rtt);
     }
 
     fn on_congestion_event(

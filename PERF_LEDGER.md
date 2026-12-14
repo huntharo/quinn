@@ -1898,3 +1898,160 @@ On the direct path GSO increased paired speed 227.34% and reduced paired combine
 ### Reproduction and limitations
 
 The local ignored directory `target/quiche-interop/` has replay instructions, generated lockfiles, harness sources and patches, per-trial JSONL, SHA-256 manifests, reports with IQR, and qdisc counters. It contains no TLS keys. The first run used `rust4.sh`, the repeat used `gtest.sh`, and the isolated writer comparison used `fastgso.sh` and `gsotest.sh`. The checks use `matrix4.py` and `gm.py` with independent peer processes. In the Cloudflare Tokio client rows, zero-valued datagram fields are uncollected. The Google CLI parser was corrected to inspect the response rather than the empty request before the final interoperability pass. The Boat VM was deleted. No changes to the local reference checkouts, no laptop compilation or timing, and no production changes in this experiment.
+
+## 2026-12-13 — Isolating the Cloudflare sender advantage
+
+We held the receiver at Riser's pinned Quinn revision `04091842b015ada926fbd7740fa80cf50b8afb5f`. The 80 ms gap survived removing HTTP/3. The clean CUBIC sender spent the measured transfer growing in slow start. Changing the congestion avoidance curve would miss that path.
+
+### Reproduction and interpretation
+
+- Default Boat VM, four AMD EPYC vCPUs, Linux 7.0.0-44-generic, Rust 1.97.1. Fresh server and client processes on CPUs 1 and 2 with a separate forwarding namespace. No builds during timed blocks. This measures **emulated delay on one host**. No physical WAN or Riser app result.
+- Same [Hyperium h3 revision](https://github.com/hyperium/h3/tree/059daa9706a43fed7d2d940b5c64403d0a19eb03) and [Cloudflare revision](https://github.com/cloudflare/quiche/tree/5a6e572a79311a957ec18efa2746a3fe0867b710) as the earlier comparison. Quinn uses rustls/ring. Only the comparison executable uses Cloudflare's crypto dependencies. Both endpoints used a 4 MiB receive-buffer request. Receiver advertised 8 MiB stream and 16 MiB connection credit. IW10, 1,350-byte UDP payload ceiling, 1,500-byte veth MTU. No ACK_FREQUENCY tuning.
+- `wan` sends 64 MiB with a 40 ms netem delay each way. `loss` sends 16 MiB with 10 ms and independent 1% netem loss each way. Router GRO/GSO/TSO disabled. Endpoint GRO/GSO/UDP segmentation enabled for clean paths and disabled for loss. Netem drops are random, so pairing controls order and conditions, not the precise dropped packets.
+- `h3` reads a file into memory and returns one HTTP/3 response. The H3 Quinn adapter calls `poll_write` on a slice. `raw` exchanges a big-endian u64 byte count and the file over one bidirectional QUIC stream with custom ALPN. Cloudflare uses a small `ApplicationOverQuic` implementation with `stream_send_zc`. Quinn uses `write_chunk` on one large Bytes. All clients verify every byte through FIN. Latency starts before connect. CPU includes process costs via wait4. Peak RSS is per process. `mix` runs raw Quinn plus high-priority one-byte replies on separate bidi streams every 5 ms, reporting per-run percentiles of completed probes. Direct controls send 128 MiB. Short direct runs have few probes and include blocking file loads, so their p99 is close to the maximum.
+- We excluded the warm-up block and retained seven shuffled blocks (Python seed 569). Medians are independent, including the median of paired percent changes. CPU per MiB is the sum of both processes' user and system seconds divided by verified MiB, multiplied by 1000. Client TX counts include flow control and handshake traffic. They are not ACK-frame counts.
+
+### What drove the difference
+
+- Separate diagnostic runs interposed the server's UDP calls and epoll_wait, and sampled Quinn stats every 20 ms. At 80 ms, the original Quinn CUBIC transfer reached a 29,574,995-byte sampled congestion window with zero reported losses and zero congestion events. By the last snapshot it had received 1,339 ACK frames. At 1350 bytes, the observed mean estimated segments per send were **9.46 Quinn vs 9.90 Cloudflare**, with 5,392 vs 5,159 sends, 2,037 vs 1,766 receive calls and **1,833 vs 480 epoll_wait calls**. These are cumulative snapshots, including empty receives and the instrumented timer. They show more frequent work, not a syscall-by-syscall attribution of kernel CPU.
+- [Cloudflare's legacy recovery](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/quiche/src/recovery/congestion/recovery.rs) returns the current send time and an immediate release. CUBIC's send quantum starts at the initial window. Enabling pacing on the Tokio socket does not turn that into a paced CUBIC ramp. Quinn used the generic 1.25 windows/RTT bucket. In the diagnostic run, disabling Quinn pacing reduced epoll_wait calls to 587 and moved the 16 MiB send mark from 1,212 to 1,017 ms. Increasing only its GSO limit did not eliminate the gaps. Unpaced sending was excluded from production.
+- Both CUBIC implementations use C = 0.4 and beta = 0.7. Quinn adds delivered bytes during slow start unless application limited or in recovery. [Cloudflare CUBIC](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/quiche/src/recovery/congestion/cubic.rs) accumulates MSS-sized increments, with HyStart++ conservative slow start and PRR recovery support. In avoidance both anchor K to the window deficit. Quinn estimates Reno growth from elapsed RTTs. Cloudflare updates the friendly estimate with ACKed bytes and clips its cubic target. Both use packet/time loss detection. No evidence tied these recovery or avoidance differences to the clean ramp.
+- Transmission repeatedly flattened at about **9.8 MiB on the wire**. The default 10,000,000-byte send budget charges an entire application allocation until the last byte is cumulatively ACKed. A blocked writer therefore cannot use the acknowledged prefix of a giant write. A 1 MiB regression test on the baseline showed **zero writable bytes after closing a gap through 512 KiB**. Independent 256 KiB copies release 512 KiB at that point. In the raw diagnostic, replacing a single large Bytes with 64 KiB application chunks moved the 16 MiB mark to 1,161 ms. Raising only the send budget to 20 MiB moved it to 1,134 ms. Neither workaround changes the peer's credit. We kept the default memory budget and left caller-owned Bytes intact. Applications feeding `write_chunk` should use bounded chunks if they need prompt credit return.
+- [Cloudflare BBRv2](https://github.com/cloudflare/quiche/blob/5a6e572a79311a957ec18efa2746a3fe0867b710/quiche/src/recovery/gcongestion/bbr2.rs) uses 2.773 startup gain with a first-ACK window/RTT seed multiplied by gain, and permits a ten-packet initial burst. Model V2 uses 2.885 with a 0.99 margin on the measured rate and a one-window/RTT seed floor. Both use three stagnant rounds, 25% growth, an eight-event startup loss gate, inverse 2.885 drain, and ProbeBW gains 1.25/0.90. Cloudflare's startup loss exit sets inflight_hi from BDP with optional max-delivered protection. Quinn uses 70% of the smaller of BDP and cwnd with a max-delivered floor, and a separate recovery window. The diagnostic 80 ms BBRv2 server actually sent **smaller** batches on Cloudflare (6.79 vs 9.28), with 1,499 vs 2,082 epoll_wait calls. These short tests do not isolate steady ProbeBW behavior or justify copying the loss model.
+
+### Paired evidence
+
+All CPU columns are ms/MiB. RSS is MiB. The paired changes and wins use the original Quinn sender for the same congestion controller as reference. The Cloudflare rows change **only** the sender. An earlier comparison's 1.178 ms/MiB server kernel figure used two Cloudflare peers. Its fixed-Quinn-client figure was 1.179. For BBRv2, that earlier clean +9.77% result also changed both peers. The fixed-client comparison was +3.29%.
+
+- `orig` is the Riser pin. `tq` is tokio-quiche. `first` is production code through `1024456f`, before the short-path timer guard and V2 loss credit. `block` applies only the independent allocations from `8cea40c5`. `pace` applies only `a30e0770`. `batch` applies only `1024456f` to the pin. Original CUBIC uses the generic bucket, so `batch:cubic` alone exercises the driver cap.
+- Both tests from `ecf38167` failed on the pin and passed after the corresponding fixes. CUBIC now requests two windows per RTT after the first eligible ACK during initial growth, returning to generic pacing after congestion. The driver on Linux and Android permits up to 48 already-eligible datagrams when minimum RTT is at least 20 ms. The platform and 65,507-byte ceilings still apply. The task yields after 20 datagrams or after finishing its current batch, so a poll may now process more than 20. No waiting to fill a GSO send.
+- With a direct pacing rate of at least ten MTUs/ms and no explicit path rate cap, the timer quantum grew from one to two ms. The first matrix included short paths. Direct BBRv2 mixed speed dipped 1.62% and CPU rose 3.24% paired. Commit `b0af4e3e` restricts the longer timer quantum to paths with at least ten such intervals per minimum RTT.
+- There were 182 measured transfers and 26 warm-ups in this first matrix. All returned the requested bytes with zero kernel receive-buffer errors. The 80 ms CUBIC speed improvement held for HTTP/3 and raw in all seven pairs each. BBRv2 was mixed. HTTP/3 CPU rose 9.51% paired at 80 ms, and raw speed slipped 0.89%. We did not treat those results as general BBRv2 wins.
+
+| Case | Server | MiB/s | CPU | Client u/k | Server u/k | Client/server RSS | Client TX | Server voluntary switches | p50/p99 ms | Δ speed / CPU / p99 | Speed/CPU wins |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| wan h3 | first:cubic | 41.205 | 3.988 | 1.310/0.523 | 1.102/1.117 | 10.36/79.40 | 927 | 909 | — | 13.59% / -13.02% | 7/5 |
+| wan h3 | first:v2 | 40.533 | 4.085 | 1.361/0.423 | 1.145/1.221 | 10.36/80.02 | 962 | 989 | — | 3.87% / 9.51% | 6/3 |
+| wan h3 | orig:cubic | 36.273 | 4.491 | 1.370/0.561 | 1.346/1.258 | 10.36/81.18 | 1505 | 1123 | — | — | — |
+| wan h3 | orig:v2 | 39.024 | 3.982 | 1.216/0.444 | 1.129/1.121 | 10.36/83.12 | 1768 | 1216 | — | — | — |
+| wan h3 | tq:bbr2 | 40.243 | 4.206 | 1.224/0.511 | 1.403/1.068 | 10.36/74.46 | 1901 | 1047 | — | 3.38% / 9.62% | 7/3 |
+| wan h3 | tq:cubic | 42.786 | 3.194 | 1.000/0.348 | 0.929/0.878 | 10.59/74.19 | 1339 | 321 | — | 17.55% / -30.68% | 7/7 |
+| loss h3 | first:v2 | 42.411 | 8.201 | 1.695/1.715 | 1.348/3.365 | 15.22/31.14 | 583 | 338 | — | 3.75% / -11.20% | 6/5 |
+| loss h3 | orig:v2 | 40.738 | 8.831 | 2.152/1.495 | 1.924/3.391 | 15.21/32.45 | 889 | 606 | — | — | — |
+| loss h3 | tq:bbr2 | 47.400 | 8.080 | 1.977/1.633 | 2.289/2.559 | 15.59/26.30 | 916 | 366 | — | 16.02% / -1.66% | 7/5 |
+| wan raw | first:cubic | 39.800 | 2.811 | 0.987/0.331 | 0.809/0.713 | 10.32/71.09 | 978 | 911 | — | 9.28% / -13.17% | 7/5 |
+| wan raw | first:v2 | 39.383 | 3.226 | 1.098/0.332 | 0.922/0.852 | 10.32/71.51 | 985 | 985 | — | -0.89% / -3.39% | 1/5 |
+| wan raw | orig:cubic | 36.422 | 3.286 | 1.076/0.397 | 0.911/0.834 | 10.32/71.03 | 1686 | 1287 | — | — | — |
+| wan raw | orig:v2 | 39.666 | 3.191 | 0.965/0.418 | 0.807/0.939 | 10.32/71.44 | 1860 | 1267 | — | — | — |
+| wan raw | tq:bbr2 | 39.743 | 4.252 | 1.291/0.509 | 1.321/1.068 | 10.32/74.29 | 2878 | 1847 | — | 0.19% / 33.97% | 5/0 |
+| wan raw | tq:cubic | 42.994 | 2.888 | 0.814/0.403 | 0.871/0.704 | 10.33/74.11 | 1829 | 471 | — | 17.58% / -17.29% | 7/6 |
+| loss raw | first:v2 | 41.469 | 4.756 | 1.182/0.872 | 1.137/1.425 | 15.10/23.13 | 606 | 452 | — | -0.07% / -3.40% | 3/5 |
+| loss raw | orig:v2 | 42.340 | 4.692 | 1.236/1.033 | 1.075/1.543 | 15.19/23.09 | 941 | 654 | — | — | — |
+| loss raw | tq:bbr2 | 49.050 | 5.328 | 1.242/0.959 | 1.390/1.573 | 17.75/26.21 | 886 | 454 | — | 13.54% / 17.79% | 7/1 |
+| wan mix | first:cubic | 40.101 | 3.580 | 1.199/0.558 | 0.989/0.764 | 10.37/71.08 | 1395 | 1236 | 81.199/116.563 | 7.69% / -16.79% / -31.80% | 7/6 |
+| wan mix | first:v2 | 39.695 | 3.403 | 1.141/0.518 | 0.966/0.785 | 10.37/71.57 | 1446 | 1238 | 81.135/145.241 | 0.11% / -14.77% / -1.57% | 5/7 |
+| wan mix | orig:cubic | 37.290 | 3.571 | 1.231/0.552 | 1.034/0.940 | 10.37/71.00 | 2192 | 1535 | 80.919/179.038 | — | — |
+| wan mix | orig:v2 | 39.655 | 3.692 | 1.286/0.620 | 1.040/0.995 | 10.37/71.69 | 2335 | 1564 | 81.047/147.555 | — | — |
+| direct mix | first:cubic | 858.737 | 1.980 | 0.712/0.157 | 0.553/0.567 | 17.48/134.98 | 957 | 122 | 5.631/36.659 | 3.56% / 0.53% / -0.39% | 5/3 |
+| direct mix | first:v2 | 882.914 | 1.970 | 0.735/0.126 | 0.566/0.582 | 10.37/134.39 | 1896 | 197 | 0.359/35.717 | -1.62% / 3.24% / -2.91% | 2/2 |
+| direct mix | orig:cubic | 829.198 | 1.981 | 0.737/0.136 | 0.526/0.568 | 17.46/134.93 | 844 | 163 | 5.628/39.043 | — | — |
+| direct mix | orig:v2 | 888.069 | 1.947 | 0.697/0.139 | 0.544/0.583 | 10.37/134.25 | 1695 | 262 | 0.364/35.035 | — | — |
+
+**Separate CUBIC ablation** used 35 measured transfers. Pacing alone (+8.24%) and storage alone (+5.00%) improved speed in every pair. Batching alone (-1.01%) did not account for the clean gap. It reduced client TX and sender voluntary switches. All three together yielded +14.28% paired speed. CPU varied considerably between blocks. Here the combined change's median CPU was higher despite a negative median paired change. The four CPU wins out of seven do not establish a consistent reduction.
+
+| Case | Server | MiB/s | CPU | Client u/k | Server u/k | Client/server RSS | Client TX | Server voluntary switches | p50/p99 ms | Δ speed / CPU / p99 | Speed/CPU wins |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| wan h3 | batch:cubic | 35.929 | 4.628 | 1.549/0.574 | 1.281/1.264 | 10.36/80.69 | 976 | 987 | — | -1.01% / 4.16% | 3/3 |
+| wan h3 | block:cubic | 37.981 | 4.726 | 1.467/0.518 | 1.246/1.494 | 10.36/79.54 | 1506 | 1255 | — | 5.00% / 2.40% | 7/3 |
+| wan h3 | first:cubic | 41.117 | 5.436 | 1.665/0.566 | 1.448/1.507 | 10.36/79.44 | 895 | 836 | — | 14.28% / -8.92% | 7/4 |
+| wan h3 | orig:cubic | 35.841 | 4.615 | 1.342/0.609 | 1.316/1.461 | 10.36/81.22 | 1593 | 1140 | — | — | — |
+| wan h3 | pace:cubic | 38.669 | 5.998 | 1.554/0.924 | 1.473/1.657 | 10.36/81.10 | 1424 | 1015 | — | 8.24% / 7.09% | 7/3 |
+
+**Separate BBRv2 recovery comparison** used 77 measured transfers. On loss Quinn bounded the effective window at the pre-loss window less lost bytes, with a packet-conservation floor. Even a small loss could hold the effective window nearly fixed for a full flight while the model continued to grow. `credit` adds the `140245da` recovery logic to `first`. Only V2 Startup returns up to one byte per newly acknowledged byte, subject to the existing model cap, when the current round has no CE and its losses are at most 2% of cwnd. The immediate loss debit, loss-exit gates, persistent reset and V1/V3 handling remain. The test covers low/high losses, zero credit, CE and version selection. We also tried holding partial pacing credit, a four-tick quantum and changing the initial rate seed. Those short screens did not justify shipping them.
+
+| Case | Server | MiB/s | CPU | Client u/k | Server u/k | Client/server RSS | Client TX | Server voluntary switches | p50/p99 ms | Δ speed / CPU / p99 | Speed/CPU wins |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| loss h3 | credit:v2 | 44.343 | 9.857 | 2.623/1.737 | 2.185/3.185 | 17.87/31.34 | 544 | 278 | — | 15.33% / -2.07% | 6/4 |
+| loss h3 | first:v2 | 43.028 | 9.431 | 1.886/1.711 | 1.684/3.413 | 15.39/31.29 | 563 | 276 | — | 7.01% / -14.33% | 6/5 |
+| loss h3 | orig:v2 | 38.241 | 10.808 | 2.273/2.142 | 2.640/3.799 | 15.34/32.37 | 780 | 410 | — | — | — |
+| loss h3 | tq:bbr2 | 44.324 | 10.695 | 2.440/2.147 | 2.433/3.145 | 17.63/25.98 | 832 | 295 | — | 12.00% / -4.55% | 6/5 |
+| loss raw | credit:v2 | 45.131 | 8.919 | 1.974/2.322 | 1.581/3.042 | 15.38/23.15 | 544 | 399 | — | 8.93% / -9.12% | 6/5 |
+| loss raw | first:v2 | 37.771 | 6.520 | 2.011/1.672 | 1.588/2.175 | 15.34/23.07 | 541 | 349 | — | -0.29% / -15.68% | 3/6 |
+| loss raw | orig:v2 | 39.099 | 8.191 | 2.044/1.661 | 1.541/3.166 | 15.22/23.08 | 810 | 463 | — | — | — |
+| loss raw | tq:bbr2 | 43.815 | 9.170 | 2.002/2.248 | 2.564/2.799 | 15.58/25.22 | 793 | 328 | — | 5.54% / 3.19% | 6/3 |
+| loss mix | credit:v2 | 36.287 | 18.784 | 4.181/4.416 | 3.745/6.557 | 15.36/23.24 | 586 | 258 | 23.731/53.994 | 3.98% / -8.63% / -38.22% | 6/5 |
+| loss mix | first:v2 | 35.498 | 17.956 | 3.968/3.885 | 2.837/6.304 | 15.47/23.17 | 610 | 263 | 24.159/66.160 | -0.57% / -15.36% / 3.91% | 3/5 |
+| loss mix | orig:v2 | 35.265 | 17.315 | 4.277/4.917 | 3.390/6.237 | 15.47/23.09 | 651 | 249 | 23.720/81.227 | — | — |
+
+On this block the recovery candidate reached 45.131 MiB/s in raw loss vs Cloudflare's 43.815. For HTTP/3, 44.343 vs 44.324 is effectively a tie. HTTP/3 client peak RSS rose from 15.34 to 17.87 MiB. In raw loss CPU, the candidate's independent median was higher than the pin despite five paired wins. Mixed p99 improved but median CPU also rose. Clock time and CPU varied across repeat runs on this shared VM. Compare within each matrix.
+
+### Final sender on the same receiver
+
+Production `fcc4c1b340d6ff3e1aea12dca5937248f14faaed` is `guard`. A sudden 100 to 10 Mb/s capacity reduction in the [seeded FIFO simulation](docs/congestion.md#tests) exposed a regression from 817 to 838 BBRv2 queue drops compared with the earlier recorded matrix. Requiring a positive delivery RTT at most 1.25 times the path minimum for extra recovery credit brought it back to **817 drops**, with the same 1.257 MiB/s. In the 4 MiB 1% loss simulation V2 improved from 3.689 to 4.228 MiB/s, with the same 51 random drops and 36 declared losses. Simulated clean CUBIC was 4.798 to 4.941 MiB/s, short 10.512 to 10.500 and loss 0.193 to 0.192. The critical new test checks the 25/26 ms boundary at a 20 ms minimum. This is a queue guard, not a reliable classifier of random loss.
+
+The table compares seven new matched rounds per case. Changes in this table compare each sender with `orig`. CPU is combined ms/MiB, split columns use user/system ms/MiB, and peak RSS is in MiB.
+
+| Case | Server | MiB/s | CPU | Client u/k | Server u/k | Client/server RSS | Client TX | Server voluntary switches | p50/p99 ms | Δ speed / CPU / p99 | Speed/CPU wins |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| wan h3 | guard:cubic | 41.663 | 2.735 | 0.991/0.276 | 0.755/0.692 | 10.29/79.33 | 911 | 893 | — | 14.79% / -17.02% | 7/7 |
+| wan h3 | guard:v2 | 40.857 | 2.792 | 1.025/0.299 | 0.731/0.726 | 10.29/79.86 | 1027 | 1007 | — | 4.06% / -14.00% | 7/6 |
+| wan h3 | orig:cubic | 36.240 | 3.390 | 1.090/0.338 | 0.875/0.990 | 10.29/80.83 | 1728 | 1257 | — | — | — |
+| wan h3 | orig:v2 | 39.387 | 3.458 | 1.143/0.346 | 0.964/0.954 | 10.29/83.21 | 1635 | 1223 | — | — | — |
+| wan h3 | tq:bbr2 | 40.789 | 3.491 | 1.138/0.311 | 1.192/0.822 | 10.29/74.06 | 1791 | 1054 | — | 3.25% / 5.00% | 7/2 |
+| wan h3 | tq:cubic | 43.100 | 2.583 | 0.856/0.288 | 0.777/0.695 | 10.30/73.85 | 1195 | 257 | — | 18.83% / -27.09% | 7/7 |
+| wan raw | guard:cubic | 39.795 | 2.831 | 1.018/0.319 | 0.754/0.740 | 10.29/70.91 | 994 | 959 | — | 9.18% / -13.50% | 7/6 |
+| wan raw | guard:v2 | 39.340 | 2.769 | 1.011/0.326 | 0.766/0.702 | 10.29/71.52 | 1028 | 1048 | — | -0.70% / -5.97% | 1/6 |
+| wan raw | orig:cubic | 36.461 | 3.243 | 1.120/0.395 | 0.871/0.870 | 10.29/70.88 | 1730 | 1247 | — | — | — |
+| wan raw | orig:v2 | 39.608 | 3.072 | 1.020/0.345 | 0.807/0.878 | 10.29/71.44 | 1868 | 1340 | — | — | — |
+| wan raw | tq:bbr2 | 39.697 | 3.680 | 1.037/0.493 | 1.166/1.007 | 10.29/73.91 | 2779 | 1992 | — | 0.35% / 17.34% | 5/0 |
+| wan raw | tq:cubic | 42.942 | 2.865 | 0.832/0.405 | 0.909/0.687 | 10.84/73.78 | 1874 | 571 | — | 17.60% / -11.66% | 7/7 |
+| loss h3 | guard:v2 | 49.862 | 4.608 | 1.005/0.978 | 0.928/1.756 | 17.26/31.24 | 587 | 442 | — | 16.75% / -10.05% | 6/5 |
+| loss h3 | orig:v2 | 42.507 | 5.123 | 1.190/1.058 | 1.243/1.836 | 15.21/32.36 | 890 | 612 | — | — | — |
+| loss h3 | tq:bbr2 | 50.076 | 5.045 | 1.258/0.834 | 1.373/1.538 | 17.70/25.97 | 1022 | 461 | — | 17.81% / 1.65% | 7/3 |
+| loss raw | guard:v2 | 45.879 | 4.174 | 1.323/0.774 | 0.854/1.481 | 15.06/23.11 | 596 | 470 | — | 9.37% / -27.53% | 7/7 |
+| loss raw | orig:v2 | 41.471 | 5.759 | 1.236/1.189 | 1.408/1.802 | 15.17/22.94 | 925 | 620 | — | — | — |
+| loss raw | tq:bbr2 | 46.432 | 5.556 | 1.217/1.166 | 1.449/1.677 | 15.37/25.86 | 958 | 426 | — | 12.64% / -3.44% | 7/4 |
+| loss mix | guard:v2 | 49.614 | 4.570 | 1.313/0.835 | 0.953/1.461 | 15.22/23.03 | 654 | 495 | 21.162/29.351 | 13.61% / -16.30% / -3.03% | 7/7 |
+| loss mix | orig:v2 | 43.332 | 5.467 | 1.336/1.069 | 1.177/1.644 | 15.24/22.93 | 1054 | 686 | 21.099/40.306 | — | — |
+| direct mix | guard:cubic | 796.808 | 2.092 | 0.726/0.182 | 0.541/0.593 | 17.73/134.91 | 847 | 153 | 5.732/40.744 | 3.90% / 0.33% / -2.67% | 4/3 |
+| direct mix | guard:v2 | 914.837 | 1.905 | 0.706/0.115 | 0.494/0.595 | 10.38/134.26 | 1825 | 306 | 0.383/37.809 | 1.33% / -2.16% / -1.36% | 5/5 |
+| direct mix | orig:cubic | 766.755 | 2.132 | 0.744/0.164 | 0.556/0.615 | 18.01/134.88 | 859 | 183 | 5.946/39.107 | — | — |
+| direct mix | orig:v2 | 850.336 | 2.063 | 0.740/0.109 | 0.578/0.564 | 10.38/134.09 | 1656 | 224 | 0.349/38.196 | — | — |
+| wan mix | guard:cubic | 40.014 | 3.251 | 1.099/0.497 | 0.895/0.753 | 10.43/71.03 | 1367 | 1178 | 81.167/106.964 | 7.11% / -11.50% / -40.49% | 7/6 |
+| wan mix | guard:v2 | 39.705 | 3.575 | 1.255/0.442 | 0.995/0.814 | 10.43/71.52 | 1418 | 1227 | 81.104/97.067 | -0.23% / -5.05% / -23.17% | 2/7 |
+| wan mix | orig:cubic | 37.407 | 3.686 | 1.169/0.599 | 0.936/0.961 | 10.43/70.95 | 2301 | 1575 | 81.023/182.688 | — | — |
+| wan mix | orig:v2 | 39.777 | 3.909 | 1.270/0.574 | 1.032/0.988 | 10.43/71.64 | 2190 | 1450 | 81.027/129.672 | — | — |
+
+- **80 ms HTTP/3 CUBIC** improved speed by 14.79% and CPU by 17.02% in paired medians. Both improved 7/7. Server kernel CPU fell from 0.990 to 0.692 ms/MiB, close to Cloudflare's 0.695. Client TX declined from 1,728 to 911 and server voluntary switches from 1,257 to 893. Cloudflare still had only 257 switches. Compared directly with Cloudflare, Quinn was 3.36% slower paired, consuming 7.32% more combined CPU. The remaining independent-median difference was largely on the client user side (0.991 versus 0.856) even with the identical client executable.
+- **80 ms HTTP/3 V2** was effectively tied on speed versus Cloudflare (-0.05% paired, 3/7 wins), with 19.73% lower paired CPU (7/7). Relative to the pin it was 4.06% faster at 14.00% less CPU. This is a sender comparison and does not establish superiority over a Cloudflare client/server pair.
+- **20 ms and 1% loss V2** improved against the pin in HTTP/3 (+16.75% speed, -10.05% CPU) and raw (+9.37%, -27.53%). Against Cloudflare the respective paired deltas were +1.00% / -8.65% and -1.19% / -20.29%. HTTP/3 client peak RSS rose by 2.05 MiB versus the pin, with a 1.12 MiB lower server peak. The receiver binary was unchanged. The raw client's median peak was slightly lower. No conclusion about post-transfer retention follows from peak RSS alone.
+- **Direct control** CUBIC combined CPU rose 0.33% paired and p99 fell 2.67% paired. The independent p99 medians moved the other way, 39.107 to 40.744 ms. The median of 32 completed probes per candidate trial is too small to call a tail win here. Direct V2 paired speed, CPU and p99 improved 1.33%, 2.16% and 1.36% respectively.
+- **Mixed 80 ms** CUBIC p99 fell from 182.688 to 106.964 ms (-40.49% paired, lower 7/7) and V2 from 129.672 to 97.067 ms (-23.17%, lower 5/7). Median completed probe counts per run were 310 to 288 and 290 to 290. V2 throughput slipped 0.23% paired. Under 1% loss V2 mixed p99 fell from 40.306 to 29.351 ms, but paired p99 improved only 3.03% and just 4/7 pairs were lower.
+- **Raw 80 ms** CUBIC speed improved 9.18% and combined CPU fell 13.50% paired against the pin. Versus Cloudflare it was 7.32% slower with similar CPU (+0.67%). Raw V2 speed fell 0.70% paired against the pin and CPU fell 5.97%. Against Cloudflare, raw V2 was 1.47% slower and used 23.97% less CPU.
+- **Diagnostic only** on the final CUBIC sender, 34.16 estimated segments/send, 1,493 sends, 1,559 receive calls, 1,496 epoll waits and 776 received ACK frames by the final sample. Zero observed losses and congestion events. The 16 MiB mark moved from 1,212 to 1,019 ms. V2 recorded 32.00 segments/send, 1,594 sends, 1,815 epoll waits and 1,005 received ACK frames with no losses. Under 1% loss V2 recorded 127 declared losses and 26.27 segments/send. These snapshots were separate from all timed pairs.
+
+**Stress control** used 20 ms RTT and 5% independent loss each way. The earlier 16 MiB screen stopped after two warm-ups of roughly 21 seconds each to investigate the capacity-step regression. This separate 4 MiB test compares the pin with the guarded build. Results varied substantially with random loss. This short check does not demonstrate sustained throughput at 5% loss.
+
+| Case | Server | MiB/s | CPU | Client u/k | Server u/k | Client/server RSS | Client TX | Server voluntary switches | p50/p99 ms | Δ speed / CPU / p99 | Speed/CPU wins |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| loss raw | guard:v2 | 9.754 | 8.859 | 2.500/2.161 | 2.487/2.603 | 10.40/10.40 | 204 | 204 | — | 73.31% / -7.93% | 6/5 |
+| loss raw | orig:v2 | 6.709 | 11.476 | 2.155/2.933 | 2.900/3.133 | 10.40/10.40 | 313 | 314 | — | — | — |
+
+All 210 timed transfers and 30 warm-ups in the final eight matrices had matching byte counts, unique complete rounds and zero kernel UDP receive-buffer errors. We verified the archived results against guest SHA-256 checksums and deleted the sandbox.
+
+### Verification and replay
+
+Linux x86_64 on Boat passed `cargo test --workspace --locked` (506 passed, six ignored), `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`, `PROPTEST_CASES=1024 cargo test --locked -p quinn-proto --lib` (430 passed, two ignored) and the separate ignored `congestion_scenarios::matrix` test. The five new tests cover credit release after gaps and duplicate ACKs, CUBIC pacing and loss, every legal Linux payload size from 1200 through 65507, timer/idle bounds and V2 recovery limits. No new native macOS, Windows or physical WAN run. No new dependency, unsafe code or wire extension.
+
+The local evidence directory `target/wan-sender/` is ignored. It retains the per-transfer JSON, diagnostic logs, benchmark patches, lockfiles, test logs, binary hashes and a reconstruction script for a disposable Ubuntu VM. The script combines the recorded setup and commands. Its clean-room bootstrap has not been independently rerun. The pinned receiver SHA-256 was `7fe485e1d66d1db0d7ca2ef3d2608de72415a6414dff9fa42109c4247a42400b`. The baseline, final and Cloudflare server SHA-256 prefixes were `65d7a5461efa`, `721cd553d043` and `dac6c73dc0d0`. The guest production patch matched the local full-index diff against the pin byte-for-byte (SHA-256 `1f138cc0b4c587c78efa7eda6950e742ddde8a24ab1d1ada2bb3997fa4d28f5c`).
+
+For a separate Quinn-only replication with the tracked [veth harness](docs/congestion.md), build the two transport binaries from the pin and the production SHA using identical toolchains and features. These commands compare both peers and use the transport workload. They cannot reproduce the fixed-receiver HTTP/3 rows.
+
+```sh
+python3 -B bench/veth_matrix.py "$image" "$baseline" --candidate "$candidate" \
+  --arms cubic v2 --mtu 1350 --gro --mixed --delay 40 --mib 64 --rounds 7 --seed 569 > clean.jsonl
+python3 -B bench/veth_matrix.py "$image" "$baseline" --candidate "$candidate" \
+  --arms v2 --mtu 1350 --mixed --delay 10 --loss 1 --mib 16 --rounds 7 --seed 569 > loss.jsonl
+python3 -B bench/veth_report.py clean.jsonl
+python3 -B bench/veth_report.py loss.jsonl
+```
