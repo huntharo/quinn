@@ -2221,3 +2221,45 @@ changes. The ignored `target/coarse-pacer/` directory contains the runners,
 raw JSONL, test logs and patches. `candidate.patch` is A, and `bounded.patch`
 is the final pacer-only patch against `666ae7db` (SHA-256
 `e9098d51fc912f6b43f91cc549210ec44cc8d29a67d8eac8863013651fa0ddb4`).
+
+### Native Windows Server 2022 — candidate A only
+
+The Riser coordinator ran five shuffled cold blocks with a Windows Server
+2022 t3.xlarge SCM service sending 128 MiB to a Linux c7i.xlarge client,
+24 ms netem, no OS timer changes. Riser `b19dd29`, stock Quinn `666ae7db`
+versus `28758c78`. This run predates the stricter `0f0d9e00` credit lifetime
+and provides no native measurement of that change.
+
+Rechecked the 20 per-trial server binary hashes against the two recorded
+builds, the server's logged model version, the client's controller environment
+and both endpoints' path counters. All matched the assigned arms and all
+reported zero packet losses and congestion events. Nineteen transfers finished.
+In V3 block 4 the stock sender transferred 58.72 MiB before the 95 s timeout.
+Its 0.62 MiB/s measures partial progress. The candidate finished at 69.90 MiB/s.
+
+| Model | Stock → A completed | Early stagnant exits | MiB/s stock → A | C+S ms/MiB stock → A | Paired speed | Paired CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| V2 | 5 → 5 | 0 → 0 | 71.68 → 75.88 | 15.34 → 17.37 | −3.18% (2/5 wins) | +16.81% (2/5 wins) |
+| V3 | 4 → 5 | 2 → 0 | 79.38 → 91.86 | 14.47 → 13.93 | +18.29% (5/5 wins) | −9.98% (4/5 wins) |
+
+The table reproduces the harness convention of including partial progress
+and CPU per transferred MiB in the all-attempt medians. Each paired change
+is the median of the within-block percentage changes. On the four **completed
+V3 pairs**, A was 17.01% faster (4/4) and used 6.56% less combined CPU
+(3/4). Even excluding both early exits, V3 was faster in all three remaining
+pairs (+15.72% speed, −3.13% CPU). Those subsets are sensitivity checks.
+
+V2 server CPU increased from 13.31 to 15.26 ms/MiB (+21.04% paired).
+The higher independent V2 speed median hides a paired regression. Neither
+V2 arm collapsed here, so these five pairs cannot quantify a reduction in
+V2 failure rate. Keep the earlier ten V2 diagnostic attempts separate.
+V3 stock blocks 1 and 4 recorded 29,383 and 53,821 pacing wakes, including
+179 and 1,112 over 10 ms late. A recorded 1,096–1,351 wakes per V3 run
+and none over 10 ms late. This association alone does not establish a change
+in OS timer resolution.
+
+The coordinator supplied the local `b19dd29-win-24ms-pacer-ab.json`, SHA-256
+`01d8e7099c1174d357c8dc93dd065ccacb1285f4966353456cbf1ae8a405b7a3`.
+The stock and A server binary SHA-256 prefixes were `1f31c4479f` and
+`5ae917e3f7`. The candidate patch SHA-256 was
+`ff53959dcc96a8ccd3c29290762a788ee378cf9f36fcd26b7819eeba9d6d52ca`.
