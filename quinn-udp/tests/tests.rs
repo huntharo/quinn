@@ -941,7 +941,13 @@ fn draining_error_queue_before_send_prevents_absorption() {
 #[test]
 fn apple_segment_boundaries_and_ecn_survive_fallback() {
     // A batch can be queued before fast-path symbol resolution disables batching.
-    for (fast, connected) in [(false, false), (true, false), (true, true)] {
+    for (fast, connected) in [
+        (false, false),
+        #[cfg(target_os = "macos")]
+        (false, true),
+        (true, false),
+        (true, true),
+    ] {
         for ip in [
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -1018,6 +1024,36 @@ fn apple_empty_datagram_and_invalid_batches() {
         recv.recv_from(&mut [0; 1]).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_connected_sendmsg_uses_only_the_connected_peer() {
+    let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    send.connect(peer.local_addr().unwrap()).unwrap();
+    let state = UdpSocketState::new((&send).into()).unwrap();
+    let mut packet = Transmit {
+        destination: other.local_addr().unwrap(),
+        ecn: Some(EcnCodepoint::Ect0),
+        contents: b"wrong peer",
+        segment_size: None,
+        src_ip: None,
+    };
+    assert_eq!(
+        state.try_send((&send).into(), &packet).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    packet.destination = peer.local_addr().unwrap();
+    packet.contents = b"right peer";
+    state.try_send((&send).into(), &packet).unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut buf = [0; 32];
+    let (len, from) = peer.recv_from(&mut buf).unwrap();
+    assert_eq!(from, send.local_addr().unwrap());
+    assert_eq!(&buf[..len], packet.contents);
 }
 
 #[cfg(apple_fast)]
