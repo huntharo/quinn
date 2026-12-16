@@ -260,6 +260,23 @@ pub fn is_msg_size_err(err: &io::Error) -> bool {
     }
 }
 
+/// Number of bytes already accepted when a macOS UDP send can be retried.
+///
+/// On `Some(n)`, wait before retrying only `transmit.contents[n..]` with the
+/// original addressing and segmentation. Socket writability alone does not
+/// guarantee that an interface queue has space after `ENOBUFS`.
+#[cfg(target_os = "macos")]
+pub fn send_retry_offset(error: &io::Error) -> Option<usize> {
+    if error.raw_os_error() == Some(libc::ENOBUFS) {
+        return Some(0);
+    }
+    #[cfg(apple_fast)]
+    if let Some(partial) = error.get_ref()?.downcast_ref::<apple_fast::PartialSend>() {
+        return Some(partial.bytes);
+    }
+    None
+}
+
 /// Log at most 1 IO error per minute
 #[cfg(not(wasm_browser))]
 const IO_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
