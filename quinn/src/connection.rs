@@ -1206,6 +1206,8 @@ pub(crate) struct State {
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
     buffered_transmit: Option<proto::Transmit>,
+    #[cfg(target_os = "macos")]
+    send_retry: crate::runtime::SendRetry,
     remote_address: watch::Sender<SocketAddr>,
 }
 
@@ -1241,6 +1243,8 @@ impl State {
             runtime,
             send_buffer: Vec::new(),
             buffered_transmit: None,
+            #[cfg(target_os = "macos")]
+            send_retry: Default::default(),
             remote_address: watch::Sender::new(remote_address),
         }
     }
@@ -1284,11 +1288,14 @@ impl State {
                 }
             };
 
-            let len = t.size;
-            match sender
-                .as_mut()
-                .poll_send(&udp_transmit(&t, &self.send_buffer[..len]), cx)
-            {
+            let transmit = udp_transmit(&t, &self.send_buffer[..t.size]);
+            #[cfg(target_os = "macos")]
+            let result =
+                self.send_retry
+                    .poll_send(sender.as_mut(), self.runtime.as_ref(), transmit, cx);
+            #[cfg(not(target_os = "macos"))]
+            let result = sender.as_mut().poll_send(&transmit, cx);
+            match result {
                 Poll::Pending => {
                     self.buffered_transmit = Some(t);
                     return Ok(false);

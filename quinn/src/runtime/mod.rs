@@ -179,6 +179,10 @@ where
             result?;
 
             match this.socket.try_send(transmit) {
+                // The connection owns the pending bytes across polls and socket
+                // rebinds. Let it delay the retry and skip any accepted prefix.
+                #[cfg(target_os = "macos")]
+                Err(e) if udp::send_retry_offset(&e).is_some() => return Poll::Ready(Err(e)),
                 // We thought the socket was writable, but it wasn't, then retry so that either another
                 // `writable().await` call determines that the socket is indeed not writable and
                 // registers us for a wakeup, or the send succeeds if this really was just a
@@ -197,6 +201,11 @@ where
         self.socket.max_transmit_segments()
     }
 }
+
+#[cfg(target_os = "macos")]
+mod send_retry;
+#[cfg(target_os = "macos")]
+pub(crate) use send_retry::SendRetry;
 
 /// Limits I/O error logging to one message per minute.
 const IO_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
