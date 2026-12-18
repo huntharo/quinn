@@ -1641,6 +1641,62 @@ async fn read_datagrams() {
 }
 
 #[tokio::test]
+async fn cid_lease_exhaustion_reaches_worker_and_drains() {
+    struct OneLease {
+        ready: Option<ConnectionId>,
+        released: Arc<Mutex<Vec<ConnectionId>>>,
+    }
+
+    impl crate::ConnectionIdGenerator for OneLease {
+        fn generate_cid(&mut self) -> ConnectionId {
+            panic!("unexpected stateless packet")
+        }
+        fn try_generate_cid(&mut self) -> Option<ConnectionId> {
+            self.ready.take()
+        }
+        fn on_cid_event(&mut self, event: crate::ConnectionIdEvent<'_>) {
+            if let crate::ConnectionIdEvent::Released(cid) = event {
+                self.released.lock().unwrap().push(cid);
+            }
+        }
+        fn cid_len(&self) -> usize {
+            16
+        }
+        fn cid_lifetime(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    let mut factory = EndpointFactory::new();
+    let client = factory.endpoint();
+    let cid = ConnectionId::new(&[7; 16]);
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let sink = released.clone();
+    factory.endpoint_config.cid_generator(Arc::new(move || {
+        Box::new(OneLease {
+            ready: Some(cid),
+            released: sink.clone(),
+        })
+    }));
+    let server = factory.endpoint();
+    let connecting = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let reason = timeout(Duration::from_secs(5), async {
+        match server.accept().await.unwrap().await {
+            Ok(conn) => conn.closed().await,
+            Err(reason) => reason,
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(reason, crate::ConnectionError::CidsExhausted));
+    wait_idle(&server).await;
+    assert_eq!(*released.lock().unwrap(), [cid]);
+    drop(connecting);
+}
+
+#[tokio::test]
 async fn multiple_conns_with_zero_length_cids() {
     let _guard = subscribe();
     let mut factory = EndpointFactory::new();

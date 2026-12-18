@@ -1231,6 +1231,15 @@ impl Connection {
                     self.set_loss_detection_timer(now);
                 }
             }
+            CidsExhausted(now) => {
+                if !self.is_closed() {
+                    self.close_inner(
+                        now,
+                        TransportError::INTERNAL_ERROR("local CIDs exhausted").into(),
+                    );
+                    self.error = Some(ConnectionError::CidsExhausted);
+                }
+            }
             NewIdentifiers(ids, now) => {
                 self.local_cid_state.new_cids(&ids, now);
                 ids.into_iter().rev().for_each(|frame| {
@@ -4244,9 +4253,7 @@ pub enum ConnectionError {
     /// The local application closed the connection
     #[error("closed")]
     LocallyClosed,
-    /// The connection could not be created because not enough of the CID space is available
-    ///
-    /// Try using longer connection IDs.
+    /// The endpoint ran out of local connection IDs during setup or rotation.
     #[error("CIDs exhausted")]
     CidsExhausted,
 }
