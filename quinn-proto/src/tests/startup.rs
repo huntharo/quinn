@@ -149,10 +149,13 @@ impl Link {
     }
 }
 
-fn transfer(profile: Profile, size: usize, trace: bool) -> Outcome {
+fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Outcome {
     let mut server = server_config();
     let mut model = ModelBbrConfig::new(BbrVersion::V2);
     model.simulation_seed(569);
+    if burst_exit {
+        model.startup_burst_loss_exit(true);
+    }
     let mut tx = TransportConfig::default();
     tx.deterministic_packet_numbers(true)
         .min_mtu(MTU)
@@ -233,7 +236,11 @@ fn transfer(profile: Profile, size: usize, trace: bool) -> Outcome {
                 out.spurious = stats.path.spurious_lost_packets;
                 assert_eq!(out.generated, stats.udp_tx.datagrams - before_tx);
                 out.received = p.client_conn_mut(c).stats().udp_rx.datagrams - before_rx;
-                println!("{} {} KiB {out:?}", profile.name, size / 1024);
+                println!(
+                    "burst_exit={burst_exit} {} {} KiB {out:?}",
+                    profile.name,
+                    size / 1024
+                );
                 assert_eq!(out.generated - out.received, out.overflow + out.injected);
                 assert_eq!(out.spurious, 0);
                 assert_eq!(out.lost, out.overflow + out.injected);
@@ -266,7 +273,10 @@ fn transfer(profile: Profile, size: usize, trace: bool) -> Outcome {
 
 #[test]
 fn wifi_startup() {
-    let out = transfer(SHALLOW, 4 * MIB, false);
+    let out = transfer(SHALLOW, 4 * MIB, true, false);
+    // Loss counts include every dropped packet. Keep a time bound as well
+    // so starving the sender cannot make this regression disappear.
+    assert!(out.lost < 128, "{out:?}");
     assert!(out.elapsed_ms < 120, "{out:?}");
 }
 
@@ -279,7 +289,7 @@ fn wired_profiles() {
         (LONG, 1200),
         (LOSS, 400),
     ] {
-        let out = transfer(profile, MIB, false);
+        let out = transfer(profile, MIB, true, false);
         assert_eq!(out.overflow, 0);
         assert_eq!(out.injected > 0, profile.drop_every != 0);
         assert!(out.elapsed_ms < deadline_ms, "{out:?}");
@@ -369,12 +379,36 @@ fn profiles() {
             ..WIFI
         },
     ] {
-        transfer(profile, 16 * MIB, profile.name == SHALLOW.name);
+        let trace = profile.name == SHALLOW.name;
+        let baseline = transfer(profile, 16 * MIB, false, trace);
+        let candidate = transfer(profile, 16 * MIB, true, trace);
+        // A change must also survive the neighboring queue depths, ACK batch
+        // sizes and rate schedules. Do not trade unbounded time for fewer drops.
+        assert!(
+            candidate.lost <= baseline.lost && 4 * candidate.elapsed_ms <= 5 * baseline.elapsed_ms,
+            "{profile:?}: {baseline:?} vs {candidate:?}"
+        );
+        if profile.service.len() == 1 && profile.service[0] == profile.access {
+            assert_eq!(candidate.lost, baseline.lost);
+            assert_eq!(candidate.elapsed_ms, baseline.elapsed_ms);
+        }
+        if trace {
+            assert!(candidate.early[2] < 128, "{candidate:?}");
+            assert!(
+                candidate.lost < 200 && candidate.elapsed_ms < 450,
+                "{candidate:?}"
+            );
+        }
     }
 }
 
 #[test]
 #[ignore = "128 MiB bulk comparison"]
 fn large_transfer() {
-    transfer(SHALLOW, 128 * MIB, false);
+    transfer(SHALLOW, 128 * MIB, false, false);
+    let candidate = transfer(SHALLOW, 128 * MIB, true, false);
+    assert!(
+        candidate.lost < 250 && candidate.elapsed_ms < 3500,
+        "{candidate:?}"
+    );
 }

@@ -55,6 +55,7 @@ use BbrPhase::*;
 pub struct ModelBbrConfig {
     version: BbrVersion,
     initial_window: Option<u64>,
+    startup_burst_loss_exit: bool,
     seed: Option<u64>,
 }
 
@@ -64,6 +65,7 @@ impl ModelBbrConfig {
         Self {
             version,
             initial_window: None,
+            startup_burst_loss_exit: false,
             seed: None,
         }
     }
@@ -72,6 +74,19 @@ impl ModelBbrConfig {
         self.initial_window = Some(bytes);
         self
     }
+
+    /// Allow V2 to leave Startup on a burst of losses reported in few callbacks.
+    ///
+    /// In addition to the usual exit criteria, use the existing congestion response
+    /// when a round loses at least eight MTUs and more than 2% of its bytes, and
+    /// its minimum delivery RTT exceeds the path minimum by more than 25%.
+    /// This can reduce loss at the cost of slower recovery when capacity returns.
+    /// Disabled by default. Has no effect on V1 or V3.
+    pub fn startup_burst_loss_exit(&mut self, enabled: bool) -> &mut Self {
+        self.startup_burst_loss_exit = enabled;
+        self
+    }
+
     /// Fix the probe schedule for deterministic experiments.
     pub fn simulation_seed(&mut self, seed: u64) -> &mut Self {
         self.seed = Some(seed);
@@ -86,6 +101,7 @@ impl ControllerFactory for ModelBbrConfig {
 
 #[derive(Debug, Clone, Default)]
 struct Round {
+    min_rtt: Option<Duration>,
     lost: u64,
     events: u32,
     delivered: u64,
@@ -119,6 +135,7 @@ impl Default for Bounds {
 #[derive(Clone, Debug)]
 pub struct ModelBbr {
     version: BbrVersion,
+    startup_burst_loss_exit: bool,
     phase: BbrPhase,
     phase_start: Instant,
     phase_round: u64,
@@ -164,6 +181,8 @@ impl ModelBbr {
             .max(4 * mtu);
         Self {
             version: config.version,
+            startup_burst_loss_exit: config.version == BbrVersion::V2
+                && config.startup_burst_loss_exit,
             phase: Startup,
             phase_start: now,
             phase_round: 0,
@@ -288,10 +307,21 @@ impl ModelBbr {
                 self.stagnant = self.stagnant.saturating_add(1);
             }
         }
+        // One QUIC congestion callback can report many lost packets. Require
+        // sustained RTT inflation as well as a large byte loss before treating
+        // fewer callbacks as evidence that Startup has filled the path.
+        let burst_loss = self.startup_burst_loss_exit
+            && self.phase == Startup
+            && round.lost >= 8 * self.mtu
+            && self
+                .min_rtt
+                .zip(round.min_rtt)
+                .is_some_and(|((min, _), rtt)| rtt > min.saturating_add(min / 4));
         let probing = matches!(self.phase, Startup | Up | Refill);
         let congestion = round.ce
             || (excessive
                 && (self.phase != Startup
+                    || burst_loss
                     || round.events >= if self.version == BbrVersion::V3 { 6 } else { 8 }));
         if self.modern() {
             let floor = self.floor();
@@ -567,6 +597,9 @@ impl Controller for ModelBbr {
             self.max_bw.update_max(self.rounds, s.rate);
             self.cycle_bw[1] = self.cycle_bw[1].max(s.rate);
         }
+        if self.startup_burst_loss_exit && self.phase == Startup {
+            self.round.min_rtt = Some(self.round.min_rtt.map_or(s.rtt, |old| old.min(s.rtt)));
+        }
         self.round.max_rate = self.round.max_rate.max(s.rate);
         self.round.max_delivered = self.round.max_delivered.max(s.delivered);
         self.round.delivered = self.round.delivered.saturating_add(acked);
@@ -589,6 +622,7 @@ impl Controller for ModelBbr {
             let cfg = ModelBbrConfig {
                 version: self.version,
                 initial_window: Some(self.initial),
+                startup_burst_loss_exit: self.startup_burst_loss_exit,
                 seed: Some(self.rng.random()),
             };
             let last = self.delivery.last_id;

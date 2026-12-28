@@ -247,3 +247,29 @@ fn probe_rtt_does_not_measure_the_queue_it_is_draining() {
         assert_ne!(b.phase(), ProbeRtt);
     }
 }
+
+#[test]
+fn startup_burst_exit_needs_both_excess_loss_and_a_queued_round() {
+    let t = Instant::now();
+    for (version, enabled, lost, delivered, rtt, exit) in [
+        (BbrVersion::V2, true, 8, 100, 26, true),
+        (BbrVersion::V2, true, 8, 100, 25, false),
+        (BbrVersion::V2, true, 7, 100, 26, false),
+        (BbrVersion::V2, true, 8, 392, 26, false), // exactly 2%
+        (BbrVersion::V2, false, 8, 100, 26, false),
+        (BbrVersion::V1, true, 8, 100, 26, false),
+        (BbrVersion::V3, true, 8, 100, 26, false),
+    ] {
+        let mut cfg = ModelBbrConfig::new(version);
+        cfg.startup_burst_loss_exit(enabled).simulation_seed(569);
+        let mut b = ModelBbr::new(&cfg, t, 1200);
+        // Persistent congestion must retain the selected policy.
+        b.on_congestion_event(t, t, true, false, 1200);
+        let base = Duration::from_millis(20);
+        flight(&mut b, t, base, 10);
+        b.on_congestion_event(t + base, t, false, false, lost * b.mtu);
+        flight(&mut b, t + base, Duration::from_millis(rtt), delivered);
+        assert_eq!(b.filled, exit, "{version:?} loss={lost} rtt={rtt}");
+        assert_eq!(b.bounds.inflight_hi != u64::MAX, exit);
+    }
+}

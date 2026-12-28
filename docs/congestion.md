@@ -32,6 +32,8 @@ See the [fixed-receiver comparison](../PERF_LEDGER.md#2026-12-13--isolating-the-
 
 ## Tests
 
+See the [Model BBR v2 startup loss reproduction](bbr-startup.md) for finite queues, batched ACKs, profile controls and the optional burst loss response.
+
 ```sh
 cargo test --locked -p quinn-proto --lib
 cargo test --locked -p quinn-proto --lib congestion_scenarios::matrix -- --ignored --nocapture
