@@ -24,8 +24,9 @@ pub trait ConnectionIdGenerator: Send + Sync {
     ///
     /// Returning `None` rejects setup or closes the connection with
     /// [`ConnectionError::CidsExhausted`](crate::ConnectionError::CidsExhausted). No part of a
-    /// failed refill is advertised. Wrong-length IDs and 128 consecutive collisions with
-    /// live IDs are treated as exhaustion.
+    /// failed refill is advertised. The endpoint still reports peer retirements but requests
+    /// no further leases for that connection. Wrong-length IDs and 128 consecutive collisions
+    /// with live IDs are treated as exhaustion.
     fn try_generate_cid(&mut self) -> Option<ConnectionId> {
         Some(self.generate_cid())
     }

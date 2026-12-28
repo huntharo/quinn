@@ -106,9 +106,7 @@ impl Endpoint {
     ) -> Option<ConnectionEvent> {
         use EndpointEventInner::*;
         match event.0 {
-            NeedIdentifiers(now, n) => {
-                return Some(self.send_new_identifiers(now, ch, n));
-            }
+            NeedIdentifiers(now, n) => return self.send_new_identifiers(now, ch, n),
             ResetToken(remote, token) => {
                 if let Some(old) = self.connections[ch].reset_token.replace((remote, token)) {
                     self.index.connection_reset_tokens.remove(old.0, old.1);
@@ -130,7 +128,7 @@ impl Endpoint {
                     self.local_cid_generator
                         .on_cid_event(ConnectionIdEvent::Retired(cid));
                     if allow_more_cids {
-                        return Some(self.send_new_identifiers(now, ch, 1));
+                        return self.send_new_identifiers(now, ch, 1);
                     }
                 }
             }
@@ -410,7 +408,12 @@ impl Endpoint {
         now: Instant,
         ch: ConnectionHandle,
         num: u64,
-    ) -> ConnectionEvent {
+    ) -> Option<ConnectionEvent> {
+        // Several retirements can arrive before the connection sees CidsExhausted.
+        // Keep retiring their routes, but never reserve more leases for this connection.
+        if self.connections[ch].cid_issuance_failed {
+            return None;
+        }
         let mut ids: Vec<IssuedCid> = vec![];
         let first = self.connections[ch].cids_issued;
         for sequence in first..first + num {
@@ -419,7 +422,8 @@ impl Endpoint {
                 for cid in ids {
                     self.release_cid(cid.id);
                 }
-                return ConnectionEvent(ConnectionEventInner::CidsExhausted(now));
+                self.connections[ch].cid_issuance_failed = true;
+                return Some(ConnectionEvent(ConnectionEventInner::CidsExhausted(now)));
             };
             ids.push(IssuedCid {
                 sequence,
@@ -432,7 +436,9 @@ impl Endpoint {
         for cid in &ids {
             meta.loc_cids.insert(cid.sequence, cid.id);
         }
-        ConnectionEvent(ConnectionEventInner::NewIdentifiers(ids, now))
+        Some(ConnectionEvent(ConnectionEventInner::NewIdentifiers(
+            ids, now,
+        )))
     }
 
     /// Generate and reserve a local connection ID
@@ -1036,6 +1042,7 @@ impl Endpoint {
         let id = self.connections.insert(ConnectionMeta {
             init_cid,
             cids_issued,
+            cid_issuance_failed: false,
             loc_cids,
             addresses,
             side,
@@ -1322,6 +1329,8 @@ pub(crate) struct ConnectionMeta {
     init_cid: ConnectionId,
     /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
     cids_issued: u64,
+    /// Exhaustion is terminal even if the endpoint's pool is replenished before drain.
+    cid_issuance_failed: bool,
     loc_cids: FxHashMap<u64, ConnectionId>,
     /// Remote/local addresses the connection began with
     ///

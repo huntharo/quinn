@@ -303,3 +303,55 @@ fn reset_route_tracks_migration_and_path_validation_timeout() {
         assert!(restored == token);
     }
 }
+
+#[test]
+fn queued_retirements_stop_refilling_after_exhaustion() {
+    for burst in [1, 2, 4] {
+        for successful in 0..burst {
+            let (mut pair, pool) = leased_server(32, server_config());
+            let (client, server) = pair.connect();
+            let initial = pool.lock().unwrap().issued.clone();
+            let spare = id(99);
+            // Keep returning the peer's last live ID until one refill fails, then offer
+            // a fresh lease that must remain available for a different connection.
+            let replacements = (0..successful).map(|i| id(32 + i as u8));
+            pool.lock().unwrap().ready = replacements
+                .clone()
+                .chain(iter::repeat_n(*initial.last().unwrap(), 128))
+                .chain([spare])
+                .collect();
+
+            // Queue all retirements before the server can process the first failure.
+            for _ in 0..burst {
+                pair.client_conn_mut(client).local_address_changed();
+            }
+            assert_eq!(
+                pair.client_conn_mut(client).active_rem_cid_seq(),
+                burst as u64
+            );
+            pair.drive_client();
+            pair.drive_server();
+            assert_matches!(
+                pair.server_conn_mut(server).poll(),
+                Some(Event::ConnectionLost {
+                    reason: ConnectionError::CidsExhausted
+                })
+            );
+            let expected: Vec<_> = initial[burst..]
+                .iter()
+                .copied()
+                .chain(replacements)
+                .collect();
+            assert_eq!(pair.server.known_cids(), expected.len());
+            assert!(!pair.drive_bounded());
+            assert_eq!(pair.server.known_cids(), 0);
+            let mut pool = pool.lock().unwrap();
+            assert_eq!(pool.ready, [spare]);
+            pool.retired.sort_unstable();
+            pool.released.sort_unstable();
+            assert_eq!(pool.retired, initial[..burst]);
+            assert_eq!(pool.released, expected);
+            assert_eq!(pool.drained, [server]);
+        }
+    }
+}
