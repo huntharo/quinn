@@ -1757,8 +1757,6 @@ impl Connection {
         }
     }
 
-    // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
-    // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
         self.remove_in_flight(&info);
         if info.ack_eliciting
@@ -2008,7 +2006,7 @@ impl Connection {
 
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.path.rtt.pto_base() * backoff;
+        let mut duration = self.pto(SpaceId::Initial) * backoff;
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -2100,7 +2098,13 @@ impl Connection {
             SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
         };
-        self.path.rtt.pto_base() + max_ack_delay
+        let mut base = self.path.rtt.pto_base();
+        if self.path.first_packet_after_rtt_sample.is_none() && self.retry_src_cid.is_some() {
+            // A stateless Retry can be much faster than processing the ClientHello.
+            // Allow at least one configured initial RTT until we have an ACK sample.
+            base = base.max(self.config.initial_rtt);
+        }
+        base + max_ack_delay
     }
 
     fn on_packet_authenticated(
@@ -2778,12 +2782,7 @@ impl Connection {
                 self.rem_cids.update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
 
-                let space = &mut self.spaces[SpaceId::Initial];
-                if let Some(info) = space.take(0) {
-                    self.on_packet_acked(now, info);
-                };
-
-                self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
+                self.reset_for_retry(now);
                 self.spaces[SpaceId::Initial] = PacketSpace {
                     crypto: Some(self.crypto.initial_keys(rem_cid, self.side.side())),
                     next_packet_number: self.spaces[SpaceId::Initial].next_packet_number,
@@ -2797,14 +2796,6 @@ impl Connection {
                         offset: 0,
                         data: client_hello,
                     });
-
-                // Retransmit all 0-RTT data
-                let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
-                for info in zero_rtt.into_values() {
-                    self.remove_in_flight(&info);
-                    self.spaces[SpaceId::Data].pending |= info.retransmits;
-                }
-                self.streams.retransmit_all_for_0rtt();
 
                 let token_len = packet.payload.len() - 16;
                 let ConnectionSide::Client { token, .. } = &mut self.side else {
@@ -2957,6 +2948,36 @@ impl Connection {
                 "short packets received during handshake are discarded in handle_packet"
             ),
         }
+    }
+
+    /// Restart recovery without acknowledging any Initial or 0-RTT data (RFC 9002 §6.3).
+    fn reset_for_retry(&mut self, now: Instant) {
+        // A split ClientHello can have several Initials in flight. Time from the first
+        // one, unless a PTO made it ambiguous which flight prompted the Retry.
+        let retry_rtt = self.spaces[SpaceId::Initial]
+            .sent_packets
+            .get(0)
+            .filter(|_| self.pto_count == 0)
+            .and_then(|packet| now.checked_duration_since(packet.time_sent))
+            .filter(|rtt| !rtt.is_zero());
+        self.path.reset_for_retry(now, &self.config, retry_rtt);
+        self.pto_count = 0;
+        self.app_limited = false;
+        self.timers.stop(Timer::Pacing);
+
+        // Keep the packet number sequence and retransmit all 0-RTT data.
+        let data = &mut self.spaces[SpaceId::Data];
+        data.time_of_last_ack_eliciting_packet = None;
+        data.loss_time = None;
+        data.loss_probes = 0;
+        for info in mem::take(&mut data.sent_packets).into_values() {
+            self.remove_in_flight(&info);
+            self.spaces[SpaceId::Data].pending |= info.retransmits;
+        }
+        self.streams.retransmit_all_for_0rtt();
+
+        // Rearm loss detection only once all pre-Retry packets are out of flight.
+        self.discard_space(now, SpaceId::Initial);
     }
 
     /// Process an Initial or Handshake packet payload

@@ -174,7 +174,10 @@ impl TransportConfig {
         self
     }
 
-    /// The RTT used before an RTT sample is taken
+    /// The RTT used before an RTT sample is taken. Defaults to 333 ms.
+    ///
+    /// A client can refine this estimate using a Retry packet. Until the first RTT sample,
+    /// the configured value remains a lower bound on the probe timeout.
     pub fn initial_rtt(&mut self, value: Duration) -> &mut Self {
         self.initial_rtt = value;
         self

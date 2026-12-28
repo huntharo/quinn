@@ -1,0 +1,224 @@
+//! Client recovery across a stateless Retry.
+
+use rustls::NamedGroup;
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+use wasm_bindgen_test::wasm_bindgen_test as test;
+
+use super::*;
+use congestion::{BbrConfig, BbrResume, BbrVersion, ModelBbrConfig, ResumePhase};
+
+const RTT: Duration = Duration::from_millis(5);
+const INITIAL_RTT: Duration = Duration::from_millis(333);
+
+#[test]
+fn retry_restarts_split_client_hello() {
+    for bbr in [false, true] {
+        let mut config = split_hello();
+        if bbr {
+            Arc::get_mut(&mut config.transport)
+                .unwrap()
+                .congestion_controller_factory(Arc::new(ModelBbrConfig::new(BbrVersion::V2)));
+        }
+        let (mut pair, ch) = pending_retry(config, RTT);
+        let retry = pair.time;
+        pair.drive_client();
+
+        // Both datagrams leave on receipt of Retry, despite the old pacing deadline.
+        assert_eq!(pair.server.inbound.len(), 2);
+        for (arrival, _, datagram) in &pair.server.inbound {
+            assert_eq!(*arrival, retry + pair.latency);
+            assert_eq!(datagram.len(), 1200);
+        }
+        let conn = pair.client_conn_mut(ch);
+        assert_eq!(conn.bytes_in_flight(), 2400);
+        assert_eq!(conn.congestion_state().window(), 12_000);
+        assert_eq!(conn.rtt(), RTT);
+        assert_eq!(conn.poll_timeout(), Some(retry + INITIAL_RTT));
+
+        // A stateless Retry is cheap. Allow the server time to process the ClientHello.
+        let startup = Duration::from_millis(20);
+        pair.time += pair.latency + startup;
+        pair.drive_server();
+        let server = pair.server.assert_accept();
+        pair.time += pair.latency;
+        pair.drive_client();
+        let conn = pair.client_conn_mut(ch);
+        assert_eq!(conn.rtt(), RTT + startup);
+        assert_eq!(conn.min_rtt(), RTT + startup);
+        // The first real sample replaces the estimate and removes the startup PTO floor.
+        assert_eq!(conn.poll_timeout(), Some(pair.time + 3 * (RTT + startup)));
+        assert!(!pair.drive_bounded());
+        pair.finish_connect(ch, server);
+    }
+}
+
+#[test]
+fn lost_retried_flight() {
+    let (mut pair, ch) = pending_retry(split_hello(), RTT);
+    let (retry, ecn, packet) = pair.client.inbound[0].clone();
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 2);
+    pair.server.inbound.clear();
+
+    // A duplicate Retry must not restart the flight or postpone the probe.
+    pair.time += RTT;
+    pair.client.inbound.push_back((pair.time, ecn, packet));
+    pair.drive_client();
+    assert!(pair.server.inbound.is_empty());
+    pair.time = retry + INITIAL_RTT;
+    assert_eq!(pair.client_conn_mut(ch).poll_timeout(), Some(pair.time));
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 2);
+    assert_eq!(
+        pair.client_conn_mut(ch).poll_timeout(),
+        Some(pair.time + 2 * INITIAL_RTT)
+    );
+    assert!(!pair.drive_bounded());
+    let server = pair.server.assert_accept();
+    pair.finish_connect(ch, server);
+}
+
+#[test]
+fn delayed_retry() {
+    for after_pto in [false, true] {
+        let (mut pair, ch) = pending_retry(split_hello(), RTT);
+        let start = pair.time - RTT;
+        let (_, ecn, retry) = pair.client.inbound.pop_front().unwrap();
+
+        // Send the remainder of the original ClientHello. No usable response yet.
+        pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+        pair.drive_client();
+        assert_eq!(pair.server.inbound.len(), 1);
+        assert_eq!(pair.client_conn_mut(ch).rtt(), INITIAL_RTT);
+        let pto = pair.time + 3 * INITIAL_RTT;
+        assert_eq!(pair.client_conn_mut(ch).poll_timeout(), Some(pto));
+        pair.server.inbound.clear();
+
+        let expected = if after_pto {
+            // A Retry after a probe could be in response to either transmission.
+            pair.time = pto;
+            pair.drive_client();
+            assert!(!pair.server.inbound.is_empty());
+            pair.server.inbound.clear();
+            pair.time += RTT;
+            INITIAL_RTT
+        } else {
+            // The second Initial is not the start of the measurement.
+            let delay = Duration::from_millis(200);
+            pair.time = start + delay;
+            delay
+        };
+        pair.client.inbound.push_back((pair.time, ecn, retry));
+        pair.drive_client();
+        assert_eq!(pair.client_conn_mut(ch).rtt(), expected);
+        // Fresh credit for one packet. Normal pacing still applies at this RTT.
+        assert_eq!(pair.server.inbound.len(), 1);
+        pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+        pair.drive_client();
+        assert_eq!(pair.server.inbound.len(), 2);
+        assert_eq!(
+            pair.client_conn_mut(ch).poll_timeout(),
+            Some(pair.time + 3 * expected)
+        );
+    }
+}
+
+#[test]
+fn invalid_retry_keeps_original_flight() {
+    let next_send = |corrupt: bool| {
+        let (mut pair, ch) = pending_retry(split_hello(), RTT);
+        if corrupt {
+            let (_, _, retry) = pair.client.inbound.front_mut().unwrap();
+            *retry.last_mut().unwrap() ^= 1;
+        } else {
+            pair.client.inbound.clear();
+        }
+        pair.drive_client();
+        assert!(pair.server.inbound.is_empty());
+        let conn = pair.client_conn_mut(ch);
+        assert_eq!(conn.bytes_in_flight(), 1200);
+        assert_eq!(conn.rtt(), INITIAL_RTT);
+        conn.poll_timeout().unwrap() - pair.time
+    };
+    assert_eq!(next_send(true), next_send(false));
+}
+
+#[test]
+fn retry_without_elapsed_time() {
+    let mut config = split_hello();
+    let initial = Duration::from_millis(200);
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .initial_rtt(initial);
+    let (mut pair, ch) = pending_retry(config, Duration::ZERO);
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(ch).rtt(), initial);
+    assert_eq!(pair.server.inbound.len(), 1);
+}
+
+#[test]
+fn retry_respects_rate_limit() {
+    let mut config = split_hello();
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .max_outgoing_bytes_per_second(Some(12_000));
+    let (mut pair, ch) = pending_retry(config, RTT);
+    let start = pair.time - RTT;
+    pair.drive_client();
+    assert!(pair.server.inbound.is_empty());
+    for i in 1..=2 {
+        pair.time = start + Duration::from_millis(100 * i);
+        assert_eq!(pair.client_conn_mut(ch).poll_timeout(), Some(pair.time));
+        pair.drive_client();
+        assert_eq!(pair.server.inbound.len(), i as usize);
+    }
+}
+
+#[test]
+fn retry_preserves_careful_resume() {
+    let mut config = split_hello();
+    let mut bbr = BbrConfig::default();
+    bbr.initial_window(12_000).careful_resume(BbrResume::new(
+        Ipv6Addr::LOCALHOST.into(),
+        RTT,
+        120_000,
+        Instant::now(),
+    ));
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .congestion_controller_factory(Arc::new(bbr));
+    let (mut pair, ch) = pending_retry(config, RTT);
+    pair.drive_client();
+    let mut controller = pair.client_conn_mut(ch).congestion_state().clone_box();
+    let bbr = controller.bbr_mut().unwrap();
+    assert_eq!(bbr.resume_phase(), Some(ResumePhase::Reconnaissance));
+    assert_eq!(bbr.resume_outcome(), None);
+}
+
+// Exercise the same two-datagram flight with or without a hybrid key share.
+fn split_hello() -> ClientConfig {
+    let mut protocols = vec![b"test".to_vec()];
+    if default_provider().kx_groups[0].name() != NamedGroup::X25519MLKEM768 {
+        protocols.extend((0..6).map(|i| vec![i; 200]));
+    }
+    ClientConfig::new(Arc::new(client_crypto_with_alpn(protocols)))
+}
+
+// Stop just before the client processes the Retry.
+fn pending_retry(config: ClientConfig, rtt: Duration) -> (Pair, ConnectionHandle) {
+    let server =
+        ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![b"test".to_vec()])));
+    let mut pair = Pair::new(Default::default(), server);
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    pair.latency = rtt / 2;
+    let ch = pair.begin_connect(config);
+    // Connection creation and transmission need not be simultaneous.
+    pair.time += Duration::from_millis(1);
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert_eq!(pair.client.inbound.len(), 1);
+    pair.time += pair.latency;
+    (pair, ch)
+}
