@@ -162,6 +162,29 @@ impl PathData {
         );
     }
 
+    pub(super) fn reset_for_retry(
+        &mut self,
+        now: Instant,
+        config: &TransportConfig,
+        retry_rtt: Option<Duration>,
+        first_sent: Instant,
+    ) {
+        let mtu = self.current_mtu();
+        self.rtt = RttEstimator::new(retry_rtt.unwrap_or(config.initial_rtt));
+        if let Some(bbr) = self.congestion.bbr_mut() {
+            bbr.reset_for_retry(mtu);
+        } else {
+            self.congestion = config.congestion_controller_factory.clone().build(now, mtu);
+        }
+        self.pacing.reset_for_retry(
+            self.rtt.get(),
+            self.congestion.initial_window(),
+            mtu,
+            now,
+            first_sent,
+        );
+    }
+
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
     /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
     pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {

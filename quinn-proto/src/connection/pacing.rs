@@ -46,6 +46,26 @@ impl Pacer {
         }
     }
 
+    pub(super) fn reset_for_retry(
+        &mut self,
+        rtt: Duration,
+        window: u64,
+        mtu: u16,
+        now: Instant,
+        first_sent: Instant,
+    ) {
+        let mut fresh = Self::new(rtt, window, mtu, self.max_bytes_per_second, now);
+        // A configured rate limit applies across flights. Carry its balance forward
+        // so a Retry cannot buy another burst.
+        if self.max_bytes_per_second.is_some() {
+            fresh.tokens = fresh.capacity.min(self.tokens);
+            // The initial bucket was full until the first send. A later
+            // refill may already have credited some of the flight.
+            fresh.prev = self.prev.max(first_sent);
+        }
+        *self = fresh;
+    }
+
     /// Obtains the `max_bytes_per_second` used when this [`Pacer`] was constructed.
     pub(crate) fn max_bytes_per_second(&self) -> Option<u64> {
         self.max_bytes_per_second

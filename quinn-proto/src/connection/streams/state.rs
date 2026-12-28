@@ -728,26 +728,6 @@ impl StreamsState {
         stream.pending.retransmit(frame.offsets);
     }
 
-    pub(crate) fn retransmit_all_for_0rtt(&mut self) {
-        for dir in Dir::iter() {
-            for index in 0..self.next[dir as usize] {
-                let id = StreamId::new(Side::Client, dir, index);
-                let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
-                    continue;
-                };
-                if stream.pending.is_fully_acked() && !stream.fin_pending {
-                    // Stream data can't be acked in 0-RTT, so we must not have sent anything on
-                    // this stream
-                    continue;
-                }
-                if !stream.is_pending() {
-                    self.pending.push_pending(id, stream.priority);
-                }
-                stream.pending.retransmit_all_for_0rtt();
-            }
-        }
-    }
-
     pub(crate) fn received_max_streams(
         &mut self,
         dir: Dir,

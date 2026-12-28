@@ -119,6 +119,13 @@ impl Bbr {
         }
     }
 
+    pub(crate) fn reset_for_retry(&mut self, mtu: u16) {
+        // Keep the connection's single-use Careful Resume claim across Retry.
+        let resume = self.resume.take();
+        *self = Self::new(self.config.clone(), mtu);
+        self.resume = resume;
+    }
+
     fn enter_startup_mode(&mut self) {
         self.mode = Mode::Startup;
         self.pacing_gain = self.high_gain;

@@ -235,8 +235,8 @@ pub struct Connection {
     //
     /// Whether the most recently received packet had an ECN codepoint set
     receiving_ecn: bool,
-    /// Number of packets authenticated
-    total_authed_packets: u64,
+    /// Whether we have processed an authenticated packet or a valid Retry
+    received_authenticated_packet: bool,
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
@@ -358,7 +358,7 @@ impl Connection {
 
             app_limited: false,
             receiving_ecn: false,
-            total_authed_packets: 0,
+            received_authenticated_packet: false,
 
             streams: StreamsState::new(
                 side,
@@ -641,7 +641,11 @@ impl Connection {
                 // pending frames that will never be sent once closing, and a closed connection no
                 // longer processes ACKs, so the window could never drain
                 // (see https://github.com/quinn-rs/quinn/issues/2785)
-                if ack_eliciting && self.spaces[space_id].loss_probes == 0 && !close {
+                // A probe can bypass the congestion window, but a configured
+                // rate limit still applies to the retried flight.
+                let probing = self.spaces[space_id].loss_probes != 0;
+                let retry_limit = self.retry_rate_limit();
+                if ack_eliciting && !close && (!probing || retry_limit.is_some()) {
                     // Assume the current packet will get padded to fill the segment
                     let untracked_bytes = if let Some(builder) = &builder_storage {
                         buf_capacity - builder.partial_encode.start
@@ -651,7 +655,8 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.resume_enabled
+                    if !probing
+                        && self.resume_enabled
                         && space_id == SpaceId::Data
                         && let Some(delay) = self.path.congestion.bbr_mut().unwrap().resume_delay(
                             now,
@@ -663,7 +668,9 @@ impl Connection {
                         congestion_blocked = true;
                         break;
                     }
-                    if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
+                    if !probing
+                        && self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window()
+                    {
                         space_ids.next();
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
@@ -674,9 +681,15 @@ impl Connection {
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
-                    let delay = match self.path.congestion.pacing_bytes_per_second() {
+                    let rate = self
+                        .path
+                        .congestion
+                        .pacing_bytes_per_second()
+                        .map(|rate| rate.get())
+                        .or(retry_limit);
+                    let delay = match rate {
                         Some(rate) => self.path.pacing.delay_at_rate(
-                            rate.get(),
+                            rate,
                             bytes_to_send,
                             self.path.current_mtu(),
                             self.path.rtt.min(),
@@ -1779,8 +1792,6 @@ impl Connection {
         }
     }
 
-    // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
-    // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
         self.remove_in_flight(&info);
         if info.ack_eliciting
@@ -2028,9 +2039,21 @@ impl Connection {
             .min_by_key(|&(time, _)| time)
     }
 
+    // A short Retry RTT can turn a configured rate into a fraction of a byte
+    // per RTT. Pace directly at the limit when it binds instead of rounding
+    // that window up to a whole byte.
+    fn retry_rate_limit(&self) -> Option<u64> {
+        let rate = self.config.max_outgoing_bytes_per_second?.max(1);
+        (self.retry_src_cid.is_some()
+            && self.path.first_packet_after_rtt_sample.is_none()
+            && rate as f64 * self.path.rtt.get().as_secs_f64()
+                <= self.path.congestion.window() as f64 * 1.25)
+            .then_some(rate)
+    }
+
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.path.rtt.pto_base() * backoff;
+        let mut duration = self.pto(SpaceId::Initial) * backoff;
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -2122,7 +2145,20 @@ impl Connection {
             SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
         };
-        self.path.rtt.pto_base() + max_ack_delay
+        let mut base = self.path.rtt.pto_base();
+        if self.path.first_packet_after_rtt_sample.is_none() && self.retry_src_cid.is_some() {
+            // A stateless Retry can be much faster than processing the ClientHello.
+            // Allow at least one configured initial RTT until we have an ACK sample.
+            base = base.max(self.config.initial_rtt);
+            if let Some(rate) = self.retry_rate_limit() {
+                // Loss detection and the three-PTO idle floor must both allow
+                // enough time for the pacer to release a retried Initial.
+                let interval =
+                    Duration::from_secs_f64(f64::from(self.path.current_mtu()) / rate as f64);
+                base = base.max(interval + TIMER_GRANULARITY);
+            }
+        }
+        base + max_ack_delay
     }
 
     fn on_packet_authenticated(
@@ -2134,7 +2170,7 @@ impl Connection {
         spin: bool,
         is_1rtt: bool,
     ) {
-        self.total_authed_packets += 1;
+        self.received_authenticated_packet = true;
         self.reset_keep_alive(now);
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
@@ -2603,6 +2639,23 @@ impl Connection {
                         return;
                     }
 
+                    // Validate Retry before updating timers or counting authenticated
+                    // packets. An invalid Retry must not prevent accepting a later one.
+                    if let Header::Retry { src_cid, .. } = packet.header
+                        && self.side.is_client()
+                        && (self.received_authenticated_packet
+                            || src_cid == self.initial_dst_cid
+                            || packet.payload.len() <= 16 // token + 16 byte tag
+                            || !self.crypto.is_valid_retry(
+                                self.rem_cids.active(),
+                                &packet.header_data,
+                                &packet.payload,
+                            ))
+                    {
+                        trace!("discarding invalid Retry");
+                        return;
+                    }
+
                     self.process_authenticated_packet(now, remote, ecn, number, packet)
                 }
             }
@@ -2642,7 +2695,9 @@ impl Connection {
         number: Option<u64>,
         packet: Packet,
     ) -> Result<(), ConnectionError> {
-        if !self.state.is_closed() {
+        // Version Negotiation is unauthenticated. Even an ignored one would
+        // otherwise prevent us from accepting a subsequent Retry.
+        if !self.state.is_closed() && !matches!(packet.header, Header::VersionNegotiate { .. }) {
             let spin = match packet.header {
                 Header::Short { spin, .. } => spin,
                 _ => false,
@@ -2783,38 +2838,13 @@ impl Connection {
                     return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
                 }
 
-                if self.total_authed_packets > 1
-                            || packet.payload.len() <= 16 // token + 16 byte tag
-                            || !self.crypto.is_valid_retry(
-                                self.rem_cids.active(),
-                                &packet.header_data,
-                                &packet.payload,
-                            )
-                            || rem_cid == self.initial_dst_cid
-                {
-                    trace!("discarding invalid Retry");
-                    // - After the client has received and processed an Initial or Retry
-                    //   packet from the server, it MUST discard any subsequent Retry
-                    //   packets that it receives.
-                    // - A client MUST discard a Retry packet with a zero-length Retry Token
-                    //   field.
-                    // - Clients MUST discard Retry packets that have a Retry Integrity Tag
-                    //   that cannot be validated
-                    return Ok(());
-                }
-
                 trace!("retrying with CID {}", rem_cid);
                 let client_hello = state.client_hello.take().unwrap();
                 self.retry_src_cid = Some(rem_cid);
                 self.rem_cids.update_initial_cid(rem_cid);
                 self.rem_handshake_cid = rem_cid;
 
-                let space = &mut self.spaces[SpaceId::Initial];
-                if let Some(info) = space.take(0) {
-                    self.on_packet_acked(now, info);
-                };
-
-                self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
+                self.reset_for_retry(now);
                 self.spaces[SpaceId::Initial] = PacketSpace {
                     crypto: Some(self.crypto.initial_keys(rem_cid, self.side.side())),
                     next_packet_number: self.spaces[SpaceId::Initial].next_packet_number,
@@ -2828,14 +2858,6 @@ impl Connection {
                         offset: 0,
                         data: client_hello,
                     });
-
-                // Retransmit all 0-RTT data
-                let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
-                for info in zero_rtt.into_values() {
-                    self.remove_in_flight(&info);
-                    self.spaces[SpaceId::Data].pending |= info.retransmits;
-                }
-                self.streams.retransmit_all_for_0rtt();
 
                 let token_len = packet.payload.len() - 16;
                 let ConnectionSide::Client { token, .. } = &mut self.side else {
@@ -2965,7 +2987,7 @@ impl Connection {
                 Ok(())
             }
             Header::VersionNegotiate { .. } => {
-                if self.total_authed_packets > 1 {
+                if self.received_authenticated_packet {
                     return Ok(());
                 }
                 let supported = packet
@@ -2985,6 +3007,45 @@ impl Connection {
                 "short packets received during handshake are discarded in handle_packet"
             ),
         }
+    }
+
+    /// Restart recovery without acknowledging any Initial or 0-RTT data (RFC 9002 §6.3).
+    fn reset_for_retry(&mut self, now: Instant) {
+        // A split ClientHello can have several Initials in flight. Time from the first
+        // one, unless a PTO made it ambiguous which flight prompted the Retry.
+        let first_sent = self.spaces[SpaceId::Initial]
+            .sent_packets
+            .get(0)
+            .map(|packet| packet.time_sent);
+        let retry_rtt = first_sent
+            .filter(|_| self.pto_count == 0)
+            .and_then(|sent| now.checked_duration_since(sent))
+            .filter(|rtt| !rtt.is_zero());
+        self.path
+            .reset_for_retry(now, &self.config, retry_rtt, first_sent.unwrap_or(now));
+        self.pto_count = 0;
+        self.app_limited = false;
+        self.timers.stop(Timer::Pacing);
+        // Receipt of Retry set the idle deadline using the old PTO. Recompute
+        // it now in case pacing delays the first send past that deadline.
+        self.reset_idle_timeout(now, SpaceId::Initial);
+
+        // Keep the packet number sequence and retransmit all 0-RTT data.
+        let data = &mut self.spaces[SpaceId::Data];
+        data.time_of_last_ack_eliciting_packet = None;
+        data.loss_time = None;
+        data.loss_probes = 0;
+        for info in mem::take(&mut data.sent_packets).into_values() {
+            self.remove_in_flight(&info);
+            // Replay exactly the frames sent, including FINs without payload.
+            for frame in info.stream_frames {
+                self.streams.retransmit(frame);
+            }
+            self.spaces[SpaceId::Data].pending |= info.retransmits;
+        }
+
+        // Rearm loss detection only once all pre-Retry packets are out of flight.
+        self.discard_space(now, SpaceId::Initial);
     }
 
     /// Process an Initial or Handshake packet payload
