@@ -37,6 +37,7 @@ use crate::{
 mod cid_leases;
 mod congestion_scenarios;
 mod retry;
+mod startup;
 mod util;
 use util::*;
 
