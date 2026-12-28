@@ -1,6 +1,6 @@
 //! One server endpoint per worker, with an externally replenished pool.
 use super::*;
-use crate::shared::EndpointEventInner;
+use crate::{cid_queue::CidQueue, shared::EndpointEventInner};
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
@@ -37,7 +37,8 @@ impl ConnectionIdGenerator for Generator {
     }
 
     fn on_cid_event(&mut self, event: ConnectionIdEvent<'_>) {
-        let mut pool = self.0.lock().unwrap();
+        // Endpoint drop also runs this callback while unwinding a failed assertion.
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         match event {
             ConnectionIdEvent::Retired(id) => pool.retired.push(id),
             ConnectionIdEvent::Released(id) => pool.released.push(id),
@@ -66,10 +67,13 @@ fn leased_server(count: u8, config: ServerConfig) -> (Pair, Arc<Mutex<Pool>>) {
         ..Pool::default()
     }));
     let mut endpoint = EndpointConfig::default();
+    endpoint.rng_seed(Some([0; 32]));
     let source = pool.clone();
     endpoint.cid_generator(Arc::new(move || Box::new(Generator(source.clone()))));
     let server = Endpoint::new(Arc::new(endpoint), Some(Arc::new(config)), true);
-    let client = Endpoint::new(Default::default(), None, true);
+    let mut client_config = EndpointConfig::default();
+    client_config.rng_seed(Some([1; 32]));
+    let client = Endpoint::new(Arc::new(client_config), None, true);
     (Pair::new_from_endpoint(client, server), pool)
 }
 
@@ -254,4 +258,48 @@ fn reset_route_replaced_and_cleared_at_drain() {
     let pool = pool.lock().unwrap();
     assert!(pool.reset.is_none());
     assert_eq!(pool.drained, [server]);
+}
+
+#[test]
+fn reset_route_tracks_migration_and_path_validation_timeout() {
+    for use_all_spares in [false, true] {
+        let (mut pair, pool) = leased_server(32, server_config());
+        let (client, server) = pair.connect();
+        let original = pair.client.addr;
+        if use_all_spares {
+            // Delay delivery of the retirements so the peer cannot replenish our IDs yet.
+            for _ in 0..CidQueue::LEN {
+                pair.server_conn_mut(server).local_address_changed();
+            }
+            pair.server.drive_outgoing(pair.time);
+        }
+
+        let before = pair.server_conn_mut(server).active_rem_cid_seq();
+        pair.client
+            .addr
+            .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+        pair.client_conn_mut(client).ping();
+        pair.drive_client();
+        pair.drive_server();
+        let conn = pair.server_conn_mut(server);
+        assert_eq!(conn.active_rem_cid_seq() == before, use_all_spares);
+        assert_eq!(conn.remote_address(), pair.client.addr);
+        let (owner, remote, token) = pool.lock().unwrap().reset.clone().unwrap();
+        assert_eq!((owner, remote), (server, pair.client.addr));
+
+        // Withhold the client's responses until the server restores the original path.
+        for _ in 0..20 {
+            pair.time = pair.server.next_wakeup().unwrap();
+            pair.drive_server();
+            if pair.server_conn_mut(server).remote_address() == original {
+                break;
+            }
+        }
+        let conn = pair.server_conn_mut(server);
+        assert_eq!(conn.remote_address(), original);
+        assert!(!conn.is_closed());
+        let (owner, remote, restored) = pool.lock().unwrap().reset.clone().unwrap();
+        assert_eq!((owner, remote), (server, original));
+        assert!(restored == token);
+    }
 }

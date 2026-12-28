@@ -1299,6 +1299,7 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.update_reset_route();
                         self.set_loss_detection_timer(now);
                         self.events.push_back(Event::PathUpdated);
                     }
@@ -2881,11 +2882,8 @@ impl Connection {
                             params.validate_resumption_from(&self.peer_params)?;
                         }
                     }
-                    if let Some(token) = params.stateless_reset_token {
-                        self.endpoint_events
-                            .push_back(EndpointEventInner::ResetToken(self.path.remote, token));
-                    }
                     self.handle_peer_params(params)?;
+                    self.update_reset_route();
                     self.issue_first_cids(now);
                 } else {
                     // Server-only
@@ -3343,7 +3341,10 @@ impl Connection {
             );
             self.migrate(now, remote);
             // Break linkability, if possible
-            self.update_rem_cid();
+            if !self.update_rem_cid() {
+                // Even when we keep the active CID, the reset route changes address.
+                self.update_reset_route();
+            }
             self.spin = false;
         }
 
@@ -3409,10 +3410,10 @@ impl Connection {
         self.ping();
     }
 
-    /// Switch to a previously unused remote connection ID, if possible
-    fn update_rem_cid(&mut self) {
+    /// Return whether we switched to a previously unused remote connection ID.
+    fn update_rem_cid(&mut self) -> bool {
         let Some((reset_token, retired)) = self.rem_cids.next() else {
-            return;
+            return false;
         };
 
         // Retire the current remote CID and any CIDs we had to skip.
@@ -3421,15 +3422,19 @@ impl Connection {
             .retire_cids
             .extend(retired);
         self.set_reset_token(reset_token);
+        true
     }
 
     fn set_reset_token(&mut self, reset_token: ResetToken) {
-        self.endpoint_events
-            .push_back(EndpointEventInner::ResetToken(
-                self.path.remote,
-                reset_token,
-            ));
         self.peer_params.stateless_reset_token = Some(reset_token);
+        self.update_reset_route();
+    }
+
+    fn update_reset_route(&mut self) {
+        if let Some(token) = self.peer_params.stateless_reset_token {
+            self.endpoint_events
+                .push_back(EndpointEventInner::ResetToken(self.path.remote, token));
+        }
     }
 
     /// Issue an initial set of connection IDs to the peer upon connection

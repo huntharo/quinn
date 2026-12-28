@@ -60,6 +60,7 @@ pub enum ConnectionIdEvent<'a> {
     /// A local CID was released without peer retirement, e.g. on rollback or drain.
     Released(ConnectionId),
     /// Replace the peer reset route for this connection. The token is sensitive.
+    /// The remote address can change even when the token stays the same.
     /// Scope it to the remote address and never overwrite another owner's route.
     PeerResetToken {
         /// Endpoint-local handle, valid until [`Drained`](Self::Drained).
