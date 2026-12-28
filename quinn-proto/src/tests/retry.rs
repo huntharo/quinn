@@ -206,6 +206,46 @@ fn ignored_version_negotiation_before_retry() {
 }
 
 #[test]
+fn retry_replays_empty_0rtt_stream() {
+    let mut config = client_config();
+    config.token_store(Arc::new(NoneTokenStore));
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .initial_rtt(Duration::from_millis(10));
+    let mut pair = Pair::default();
+    let (first, _) = pair.connect_with(config.clone());
+    let now = pair.time;
+    pair.client_conn_mut(first)
+        .close(now, VarInt(0), Bytes::new());
+    assert!(!pair.drive_bounded());
+
+    // Resume TLS but require address validation on the new connection.
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    pair.latency = RTT / 2;
+    let ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(ch).has_0rtt());
+    let stream = pair.client_streams(ch).open(Dir::Uni).unwrap();
+    pair.client_send(ch, stream).finish().unwrap();
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(ch).stats().frame_tx.stream, 1);
+    pair.server.inbound.truncate(1);
+    pair.time += pair.latency;
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(ch).rtt(), RTT);
+    assert_eq!(pair.client_conn_mut(ch).stats().frame_tx.stream, 2);
+    assert!(!pair.drive_bounded());
+    assert!(pair.client_conn_mut(ch).accepted_0rtt());
+    let server = pair.server.assert_accept();
+    assert_eq!(pair.server_streams(server).accept(Dir::Uni), Some(stream));
+    let mut recv = pair.server_recv(server, stream);
+    let mut chunks = recv.read(true).unwrap();
+    assert_matches!(chunks.next(1), Ok(None));
+    let _ = chunks.finalize();
+}
+
+#[test]
 fn retry_without_elapsed_time() {
     let mut config = split_hello();
     let initial = Duration::from_millis(200);

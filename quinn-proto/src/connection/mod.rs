@@ -2971,9 +2971,12 @@ impl Connection {
         data.loss_probes = 0;
         for info in mem::take(&mut data.sent_packets).into_values() {
             self.remove_in_flight(&info);
+            // Replay exactly the frames sent, including FINs without payload.
+            for frame in info.stream_frames {
+                self.streams.retransmit(frame);
+            }
             self.spaces[SpaceId::Data].pending |= info.retransmits;
         }
-        self.streams.retransmit_all_for_0rtt();
 
         // Rearm loss detection only once all pre-Retry packets are out of flight.
         self.discard_space(now, SpaceId::Initial);
