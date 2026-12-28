@@ -14,6 +14,8 @@ pub(crate) enum ConnectionEventInner {
     Datagram(DatagramConnectionEvent),
     /// New connection identifiers have been issued for the Connection
     NewIdentifiers(Vec<IssuedCid>, Instant),
+    /// The endpoint could not reserve a full set of replacement IDs.
+    CidsExhausted(Instant),
 }
 
 /// Variant of [`ConnectionEventInner`].

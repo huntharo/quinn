@@ -480,6 +480,10 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        if self.timers.get(Timer::StartClose).is_some() {
+            self.timers.stop(Timer::StartClose);
+            self.set_close_timer(now);
+        }
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -877,7 +881,7 @@ impl Connection {
                 if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
                     let max_frame_size = builder.max_size - buf.len();
                     match &self.state {
-                        State::Closed(state::Closed { reason }) => {
+                        State::Closed(state::Closed { reason, .. }) => {
                             if space_id == SpaceId::Data || reason.is_transport_layer() {
                                 reason.encode(buf, max_frame_size)
                             } else {
@@ -1231,6 +1235,19 @@ impl Connection {
                     self.set_loss_detection_timer(now);
                 }
             }
+            CidsExhausted(requested_at) => {
+                if !self.is_closed() {
+                    self.close_common();
+                    self.close = true;
+                    self.state =
+                        State::closed(TransportError::INTERNAL_ERROR("local CIDs exhausted"));
+                    self.error = Some(ConnectionError::CidsExhausted);
+                    // The request can predate a delayed accept or a queued refill.
+                    // Use its timestamp only to wake the driver. Start the three PTOs
+                    // with the first current time supplied by poll_transmit or handle_timeout.
+                    self.timers.set(Timer::StartClose, requested_at);
+                }
+            }
             NewIdentifiers(ids, now) => {
                 self.local_cid_state.new_cids(&ids, now);
                 ids.into_iter().rev().for_each(|frame| {
@@ -1265,6 +1282,7 @@ impl Connection {
                     self.state = State::Drained;
                     self.endpoint_events.push_back(EndpointEventInner::Drained);
                 }
+                Timer::StartClose => self.set_close_timer(now),
                 Timer::Idle => {
                     self.kill(ConnectionError::TimedOut);
                 }
@@ -1290,6 +1308,7 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.update_reset_route();
                         self.set_loss_detection_timer(now);
                         self.events.push_back(Event::PathUpdated);
                     }
@@ -1344,7 +1363,10 @@ impl Connection {
             self.close_common();
             self.set_close_timer(now);
             self.close = true;
-            self.state = State::Closed(state::Closed { reason });
+            self.state = State::Closed(state::Closed {
+                reason,
+                loss_queued: false,
+            });
         }
     }
 
@@ -2648,9 +2670,17 @@ impl Connection {
     ) {
         // State transitions for error cases
         if let Err(ConnectionError::Reset) = result
-            && matches!(self.state, State::Draining | State::Drained)
+            && matches!(
+                self.state,
+                State::Draining
+                    | State::Drained
+                    | State::Closed(state::Closed {
+                        loss_queued: true,
+                        ..
+                    })
+            )
         {
-            // Preserve the original close reason once draining has begun.
+            // Preserve the original loss even if the application already polled it.
             self.state = State::Drained;
         } else if let Err(conn_err) = result {
             self.error = Some(conn_err.clone());
@@ -2690,6 +2720,7 @@ impl Connection {
             // Close timer may have been started previously, e.g. if we sent a close and got a
             // stateless reset in response
             self.timers.stop(Timer::Close);
+            self.timers.stop(Timer::StartClose);
         }
 
         // Transmit CONNECTION_CLOSE if necessary
@@ -2872,11 +2903,8 @@ impl Connection {
                             params.validate_resumption_from(&self.peer_params)?;
                         }
                     }
-                    if let Some(token) = params.stateless_reset_token {
-                        self.endpoint_events
-                            .push_back(EndpointEventInner::ResetToken(self.path.remote, token));
-                    }
                     self.handle_peer_params(params)?;
+                    self.update_reset_route();
                     self.issue_first_cids(now);
                 } else {
                     // Server-only
@@ -3334,7 +3362,10 @@ impl Connection {
             );
             self.migrate(now, remote);
             // Break linkability, if possible
-            self.update_rem_cid();
+            if !self.update_rem_cid() {
+                // Even when we keep the active CID, the reset route changes address.
+                self.update_reset_route();
+            }
             self.spin = false;
         }
 
@@ -3400,10 +3431,10 @@ impl Connection {
         self.ping();
     }
 
-    /// Switch to a previously unused remote connection ID, if possible
-    fn update_rem_cid(&mut self) {
+    /// Return whether we switched to a previously unused remote connection ID.
+    fn update_rem_cid(&mut self) -> bool {
         let Some((reset_token, retired)) = self.rem_cids.next() else {
-            return;
+            return false;
         };
 
         // Retire the current remote CID and any CIDs we had to skip.
@@ -3412,15 +3443,19 @@ impl Connection {
             .retire_cids
             .extend(retired);
         self.set_reset_token(reset_token);
+        true
     }
 
     fn set_reset_token(&mut self, reset_token: ResetToken) {
-        self.endpoint_events
-            .push_back(EndpointEventInner::ResetToken(
-                self.path.remote,
-                reset_token,
-            ));
         self.peer_params.stateless_reset_token = Some(reset_token);
+        self.update_reset_route();
+    }
+
+    fn update_reset_route(&mut self) {
+        if let Some(token) = self.peer_params.stateless_reset_token {
+            self.endpoint_events
+                .push_back(EndpointEventInner::ResetToken(self.path.remote, token));
+        }
     }
 
     /// Issue an initial set of connection IDs to the peer upon connection
@@ -4244,9 +4279,7 @@ pub enum ConnectionError {
     /// The local application closed the connection
     #[error("closed")]
     LocallyClosed,
-    /// The connection could not be created because not enough of the CID space is available
-    ///
-    /// Try using longer connection IDs.
+    /// The endpoint ran out of local connection IDs during setup or rotation.
     #[error("CIDs exhausted")]
     CidsExhausted,
 }
@@ -4291,6 +4324,7 @@ impl State {
     fn closed<R: Into<Close>>(reason: R) -> Self {
         Self::Closed(state::Closed {
             reason: reason.into(),
+            loss_queued: true,
         })
     }
 
@@ -4335,6 +4369,8 @@ mod state {
     #[derive(Clone)]
     pub struct Closed {
         pub(super) reason: Close,
+        /// A ConnectionLost event was queued when entering this state.
+        pub(super) loss_queued: bool,
     }
 }
 

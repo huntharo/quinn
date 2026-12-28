@@ -282,8 +282,12 @@ impl Future for ConnectionDriver {
             return Poll::Ready(Ok(()));
         }
         let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
-            // Transmit failed, so close the connection and clean state before returning the error.
-            if !conn.inner.is_closed() {
+            if conn.inner.is_closed() {
+                // Sending CONNECTION_CLOSE can fail in the same poll that queued
+                // ConnectionLost. The driver won't be polled again to notify waiters.
+                conn.forward_endpoint_events();
+                conn.forward_app_events(&self.conn.shared);
+            } else {
                 conn.implicit_close(&self.conn.shared);
             }
         })?;

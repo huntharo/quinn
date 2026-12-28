@@ -91,7 +91,8 @@ pub mod congestion;
 
 mod cid_generator;
 pub use crate::cid_generator::{
-    ConnectionIdGenerator, HashedConnectionIdGenerator, InvalidCid, RandomConnectionIdGenerator,
+    ConnectionIdEvent, ConnectionIdGenerator, HashedConnectionIdGenerator, InvalidCid,
+    RandomConnectionIdGenerator,
 };
 
 mod token;

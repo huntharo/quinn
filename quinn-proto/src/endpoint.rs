@@ -20,7 +20,7 @@ use tracing::{debug, error, trace, warn};
 use crate::{
     Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
     Side, Transmit, TransportConfig, TransportError,
-    cid_generator::ConnectionIdGenerator,
+    cid_generator::{ConnectionIdEvent, ConnectionIdGenerator},
     coding::BufMutExt,
     config::{ClientConfig, EndpointConfig, ServerConfig},
     connection::{Connection, ConnectionArgs, ConnectionError, SideArgs},
@@ -106,29 +106,48 @@ impl Endpoint {
     ) -> Option<ConnectionEvent> {
         use EndpointEventInner::*;
         match event.0 {
-            NeedIdentifiers(now, n) => {
-                return Some(self.send_new_identifiers(now, ch, n));
-            }
+            NeedIdentifiers(now, n) => return self.send_new_identifiers(now, ch, n),
             ResetToken(remote, token) => {
-                if let Some(old) = self.connections[ch].reset_token.replace((remote, token)) {
-                    self.index.connection_reset_tokens.remove(old.0, old.1);
+                let previous = self.connections[ch].reset_token.take();
+                let routes = &mut self.index.connection_reset_tokens;
+                if let Some((old_remote, old_token)) = previous {
+                    routes.remove(old_remote, old_token, ch);
                 }
-                if self.index.connection_reset_tokens.insert(remote, token, ch) {
+                if !routes.insert(remote, token, ch) {
                     warn!("duplicate reset token");
+                    if previous.is_some() {
+                        self.local_cid_generator
+                            .on_cid_event(ConnectionIdEvent::PeerResetTokenRemoved(ch));
+                    }
+                    return None;
                 }
+                self.connections[ch].reset_token = Some((remote, token));
+                self.local_cid_generator
+                    .on_cid_event(ConnectionIdEvent::PeerResetToken {
+                        connection: ch,
+                        remote,
+                        token: &token,
+                    });
             }
             RetireConnectionId(now, seq, allow_more_cids) => {
                 if let Some(cid) = self.connections[ch].loc_cids.remove(&seq) {
                     trace!("peer retired CID {}: {}", seq, cid);
                     self.index.retire(cid);
+                    self.local_cid_generator
+                        .on_cid_event(ConnectionIdEvent::Retired(cid));
                     if allow_more_cids {
-                        return Some(self.send_new_identifiers(now, ch, 1));
+                        return self.send_new_identifiers(now, ch, 1);
                     }
                 }
             }
             Drained => {
                 if let Some(conn) = self.connections.try_remove(ch.0) {
-                    self.index.remove(&conn);
+                    self.index.remove(ch, &conn);
+                    for cid in conn.loc_cids.into_values() {
+                        self.release_cid(cid);
+                    }
+                    self.local_cid_generator
+                        .on_cid_event(ConnectionIdEvent::Drained(ch));
                 } else {
                     // This indicates a bug in downstream code, which could cause spurious
                     // connection loss instead of this error if the CID was (re)allocated prior to
@@ -352,7 +371,9 @@ impl Endpoint {
         trace!(initial_dcid = %remote_id);
 
         let ch = ConnectionHandle(self.connections.vacant_key());
-        let loc_cid = self.new_cid(RouteDatagramTo::Connection(ch));
+        let loc_cid = self
+            .new_cid(RouteDatagramTo::Connection(ch))
+            .ok_or(ConnectError::CidsExhausted)?;
         let params = TransportParameters::new(
             &config.transport,
             &self.config,
@@ -366,7 +387,7 @@ impl Endpoint {
             .start_session(config.version, server_name, &params)
             .inspect_err(|_| {
                 // Remove just issued connection id
-                self.index.connection_ids.remove(&loc_cid);
+                self.release_cid(loc_cid);
             })?;
 
         let conn = self.add_connection(
@@ -395,36 +416,70 @@ impl Endpoint {
         now: Instant,
         ch: ConnectionHandle,
         num: u64,
-    ) -> ConnectionEvent {
-        let mut ids = vec![];
-        for _ in 0..num {
-            let id = self.new_cid(RouteDatagramTo::Connection(ch));
-            let meta = &mut self.connections[ch];
-            let sequence = meta.cids_issued;
-            meta.cids_issued += 1;
-            meta.loc_cids.insert(sequence, id);
+    ) -> Option<ConnectionEvent> {
+        // Several retirements can arrive before the connection sees CidsExhausted.
+        // Keep retiring their routes, but never reserve more leases for this connection.
+        if self.connections[ch].cid_issuance_failed {
+            return None;
+        }
+        let mut ids: Vec<IssuedCid> = vec![];
+        let first = self.connections[ch].cids_issued;
+        for sequence in first..first + num {
+            let Some(id) = self.new_cid(RouteDatagramTo::Connection(ch)) else {
+                // No sequence numbers or frames are committed until the entire batch is ready.
+                for cid in ids {
+                    self.release_cid(cid.id);
+                }
+                self.connections[ch].cid_issuance_failed = true;
+                return Some(ConnectionEvent(ConnectionEventInner::CidsExhausted(now)));
+            };
             ids.push(IssuedCid {
                 sequence,
                 id,
                 reset_token: ResetToken::new(&*self.config.reset_key, id),
             });
         }
-        ConnectionEvent(ConnectionEventInner::NewIdentifiers(ids, now))
+        let meta = &mut self.connections[ch];
+        meta.cids_issued += num;
+        for cid in &ids {
+            meta.loc_cids.insert(cid.sequence, cid.id);
+        }
+        Some(ConnectionEvent(ConnectionEventInner::NewIdentifiers(
+            ids, now,
+        )))
     }
 
     /// Generate and reserve a local connection ID
-    fn new_cid(&mut self, route_to: RouteDatagramTo) -> ConnectionId {
-        loop {
-            let cid = self.local_cid_generator.generate_cid();
+    fn new_cid(&mut self, route_to: RouteDatagramTo) -> Option<ConnectionId> {
+        // Allow random collisions, but never spin indefinitely on a stuck generator.
+        for _ in 0..128 {
+            let cid = self.local_cid_generator.try_generate_cid()?;
+            if cid.len() != self.local_cid_generator.cid_len() {
+                // A malformed lease was never indexed. Don't release a live route
+                // even if the generator also changed its configured length.
+                if !cid.is_empty() && !self.index.connection_ids.contains_key(&cid) {
+                    self.local_cid_generator
+                        .on_cid_event(ConnectionIdEvent::Released(cid));
+                }
+                return None;
+            }
             if cid.is_empty() {
                 // Zero-length CID; nothing to track
-                debug_assert_eq!(self.local_cid_generator.cid_len(), 0);
-                return cid;
+                return Some(cid);
             }
             if let hash_map::Entry::Vacant(e) = self.index.connection_ids.entry(cid) {
                 e.insert(route_to);
-                break cid;
+                return Some(cid);
             }
+        }
+        None
+    }
+
+    fn release_cid(&mut self, cid: ConnectionId) {
+        if !cid.is_empty() {
+            self.index.retire(cid);
+            self.local_cid_generator
+                .on_cid_event(ConnectionIdEvent::Released(cid));
         }
     }
 
@@ -651,7 +706,14 @@ impl Endpoint {
             }));
         };
 
-        let loc_cid = self.new_cid(RouteDatagramTo::Incoming(incoming.incoming_idx));
+        let route = RouteDatagramTo::Incoming(incoming.incoming_idx);
+        let Some(loc_cid) = self.new_cid(route) else {
+            self.ignore(incoming);
+            return Err(Box::new(AcceptError {
+                cause: ConnectionError::CidsExhausted,
+                response: None,
+            }));
+        };
         let mut params = TransportParameters::new(
             &server_config.transport,
             &self.config,
@@ -665,7 +727,14 @@ impl Endpoint {
         params.retry_src_cid = incoming.token.retry_src_cid;
         let mut pref_addr_cid = None;
         if server_config.has_preferred_address() {
-            let cid = self.new_cid(RouteDatagramTo::Incoming(incoming.incoming_idx));
+            let Some(cid) = self.new_cid(route) else {
+                self.release_cid(loc_cid);
+                self.ignore(incoming);
+                return Err(Box::new(AcceptError {
+                    cause: ConnectionError::CidsExhausted,
+                    response: None,
+                }));
+            };
             pref_addr_cid = Some(cid);
             params.preferred_address = Some(PreferredAddress {
                 address_v4: server_config.preferred_address_v4,
@@ -771,9 +840,9 @@ impl Endpoint {
                 };
                 // Release the routes and buffer slot reserved by `start_accept`
                 self.index.remove_initial(init_cid);
-                self.index.retire(loc_cid);
+                self.release_cid(loc_cid);
                 if let Some(cid) = pref_addr_cid {
-                    self.index.retire(cid);
+                    self.release_cid(cid);
                 }
                 self.remove_incoming_buffer(incoming_idx);
                 return Err(Box::new(AcceptError { cause, response }));
@@ -981,6 +1050,7 @@ impl Endpoint {
         let id = self.connections.insert(ConnectionMeta {
             init_cid,
             cids_issued,
+            cid_issuance_failed: false,
             loc_cids,
             addresses,
             side,
@@ -1105,6 +1175,21 @@ impl Endpoint {
     }
 }
 
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // The driver may stop before processing Drained. This also covers IDs
+        // reserved by an unfinished split accept, which has no handle yet.
+        for &cid in self.index.connection_ids.keys() {
+            self.local_cid_generator
+                .on_cid_event(ConnectionIdEvent::Released(cid));
+        }
+        for (index, _) in &self.connections {
+            self.local_cid_generator
+                .on_cid_event(ConnectionIdEvent::Drained(ConnectionHandle(index)));
+        }
+    }
+}
+
 impl fmt::Debug for Endpoint {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("Endpoint")
@@ -1204,18 +1289,15 @@ impl ConnectionIndex {
     }
 
     /// Remove all references to a connection
-    fn remove(&mut self, conn: &ConnectionMeta) {
+    fn remove(&mut self, ch: ConnectionHandle, conn: &ConnectionMeta) {
         if conn.side.is_server() {
             self.remove_initial(conn.init_cid);
-        }
-        for cid in conn.loc_cids.values() {
-            self.connection_ids.remove(cid);
         }
         self.incoming_connection_remotes.remove(&conn.addresses);
         self.outgoing_connection_remotes
             .remove(&conn.addresses.remote);
         if let Some((remote, token)) = conn.reset_token {
-            self.connection_reset_tokens.remove(remote, token);
+            self.connection_reset_tokens.remove(remote, token, ch);
         }
     }
 
@@ -1255,6 +1337,8 @@ pub(crate) struct ConnectionMeta {
     init_cid: ConnectionId,
     /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
     cids_issued: u64,
+    /// Exhaustion is terminal even if the endpoint's pool is replenished before drain.
+    cid_issuance_failed: bool,
     loc_cids: FxHashMap<u64, ConnectionId>,
     /// Remote/local addresses the connection began with
     ///
@@ -1580,23 +1664,20 @@ impl RetryError {
 struct ResetTokenTable(HashMap<SocketAddr, HashMap<ResetToken, ConnectionHandle>>);
 
 impl ResetTokenTable {
+    /// Return false if the route belongs to a different connection.
     fn insert(&mut self, remote: SocketAddr, token: ResetToken, ch: ConnectionHandle) -> bool {
-        self.0
-            .entry(remote)
-            .or_default()
-            .insert(token, ch)
-            .is_some()
+        *self.0.entry(remote).or_default().entry(token).or_insert(ch) == ch
     }
 
-    fn remove(&mut self, remote: SocketAddr, token: ResetToken) {
+    fn remove(&mut self, remote: SocketAddr, token: ResetToken, ch: ConnectionHandle) {
         use std::collections::hash_map::Entry;
-        match self.0.entry(remote) {
-            Entry::Vacant(_) => {}
-            Entry::Occupied(mut e) => {
-                e.get_mut().remove(&token);
-                if e.get().is_empty() {
-                    e.remove_entry();
-                }
+        if let Entry::Occupied(mut routes) = self.0.entry(remote)
+            && let Entry::Occupied(route) = routes.get_mut().entry(token)
+            && *route.get() == ch
+        {
+            route.remove();
+            if routes.get().is_empty() {
+                routes.remove();
             }
         }
     }
