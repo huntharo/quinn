@@ -301,6 +301,64 @@ fn retry_respects_rate_limit() {
 }
 
 #[test]
+fn retry_idle_timeout_allows_paced_probe() {
+    // A short initial RTT can put the old idle deadline before even the first send.
+    for (initial_rtt, idle) in [
+        (INITIAL_RTT, Duration::from_millis(500)),
+        (Duration::from_millis(30), Duration::from_millis(200)),
+    ] {
+        let mut config = split_hello();
+        let interval = Duration::from_millis(500);
+        Arc::get_mut(&mut config.transport)
+            .unwrap()
+            .max_outgoing_bytes_per_second(Some(2_400))
+            .initial_rtt(initial_rtt)
+            .max_idle_timeout(Some(idle.try_into().unwrap()));
+        let (mut pair, ch) = pending_retry(config, RTT);
+        let start = pair.time - RTT;
+        pair.drive_client();
+
+        // Drop both retried Initials. Only the first send resets the idle timer.
+        for i in 1..=2 {
+            pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+            assert_eq!(pair.time - start, i * interval);
+            pair.drive_client();
+            assert_eq!(pair.server.inbound.len(), 1);
+            pair.server.inbound.clear();
+        }
+        // The three-PTO idle floor must include the pacing interval.
+        pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+        assert_eq!(pair.time - start, 3 * interval + TIMER_GRANULARITY);
+        pair.drive_client();
+        assert_eq!(pair.server.inbound.len(), 1);
+        assert!(!pair.drive_bounded());
+        let server = pair.server.assert_accept();
+        pair.finish_connect(ch, server);
+    }
+}
+
+#[test]
+fn retry_credit_starts_at_first_send() {
+    let mut config = ClientConfig::new(Arc::new(client_crypto_with_alpn(vec![b"test".to_vec()])));
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .max_outgoing_bytes_per_second(Some(100_000));
+    let (mut pair, ch) = pending_retry_after(config, RTT, Duration::from_millis(10));
+    let start = pair.time - RTT;
+    pair.drive_client();
+    // At 100,000 B/s the first 1,200 bytes take 12 ms to replenish. Only
+    // the 5 ms since transmission count, even if the connection sat idle.
+    assert!(pair.server.inbound.is_empty());
+    pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+    assert_eq!(pair.time - start, Duration::from_millis(12));
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    assert!(!pair.drive_bounded());
+    let server = pair.server.assert_accept();
+    pair.finish_connect(ch, server);
+}
+
+#[test]
 fn retry_preserves_careful_resume() {
     let mut config = split_hello();
     let mut bbr = BbrConfig::default();
@@ -332,6 +390,14 @@ fn split_hello() -> ClientConfig {
 
 // Stop just before the client processes the Retry.
 fn pending_retry(config: ClientConfig, rtt: Duration) -> (Pair, ConnectionHandle) {
+    pending_retry_after(config, rtt, Duration::from_millis(1))
+}
+
+fn pending_retry_after(
+    config: ClientConfig,
+    rtt: Duration,
+    delay: Duration,
+) -> (Pair, ConnectionHandle) {
     let server =
         ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![b"test".to_vec()])));
     let mut pair = Pair::new(Default::default(), server);
@@ -339,7 +405,7 @@ fn pending_retry(config: ClientConfig, rtt: Duration) -> (Pair, ConnectionHandle
     pair.latency = rtt / 2;
     let ch = pair.begin_connect(config);
     // Connection creation and transmission need not be simultaneous.
-    pair.time += Duration::from_millis(1);
+    pair.time += delay;
     pair.drive_client();
     assert_eq!(pair.server.inbound.len(), 1);
     pair.time += pair.latency;

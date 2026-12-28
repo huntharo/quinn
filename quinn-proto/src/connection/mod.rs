@@ -2031,14 +2031,7 @@ impl Connection {
 
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.pto(SpaceId::Initial);
-        if let Some(rate) = self.retry_rate_limit() {
-            // Don't arm a probe before the pacer can send the retried Initial.
-            let interval =
-                Duration::from_secs_f64(f64::from(self.path.current_mtu()) / rate as f64);
-            duration = duration.max(interval + TIMER_GRANULARITY);
-        }
-        duration *= backoff;
+        let mut duration = self.pto(SpaceId::Initial) * backoff;
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -2135,6 +2128,13 @@ impl Connection {
             // A stateless Retry can be much faster than processing the ClientHello.
             // Allow at least one configured initial RTT until we have an ACK sample.
             base = base.max(self.config.initial_rtt);
+            if let Some(rate) = self.retry_rate_limit() {
+                // Loss detection and the three-PTO idle floor must both allow
+                // enough time for the pacer to release a retried Initial.
+                let interval =
+                    Duration::from_secs_f64(f64::from(self.path.current_mtu()) / rate as f64);
+                base = base.max(interval + TIMER_GRANULARITY);
+            }
         }
         base + max_ack_delay
     }
@@ -2985,16 +2985,22 @@ impl Connection {
     fn reset_for_retry(&mut self, now: Instant) {
         // A split ClientHello can have several Initials in flight. Time from the first
         // one, unless a PTO made it ambiguous which flight prompted the Retry.
-        let retry_rtt = self.spaces[SpaceId::Initial]
+        let first_sent = self.spaces[SpaceId::Initial]
             .sent_packets
             .get(0)
+            .map(|packet| packet.time_sent);
+        let retry_rtt = first_sent
             .filter(|_| self.pto_count == 0)
-            .and_then(|packet| now.checked_duration_since(packet.time_sent))
+            .and_then(|sent| now.checked_duration_since(sent))
             .filter(|rtt| !rtt.is_zero());
-        self.path.reset_for_retry(now, &self.config, retry_rtt);
+        self.path
+            .reset_for_retry(now, &self.config, retry_rtt, first_sent.unwrap_or(now));
         self.pto_count = 0;
         self.app_limited = false;
         self.timers.stop(Timer::Pacing);
+        // Receipt of Retry set the idle deadline using the old PTO. Recompute
+        // it now in case pacing delays the first send past that deadline.
+        self.reset_idle_timeout(now, SpaceId::Initial);
 
         // Keep the packet number sequence and retransmit all 0-RTT data.
         let data = &mut self.spaces[SpaceId::Data];

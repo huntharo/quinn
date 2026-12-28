@@ -167,6 +167,7 @@ impl PathData {
         now: Instant,
         config: &TransportConfig,
         retry_rtt: Option<Duration>,
+        first_sent: Instant,
     ) {
         let mtu = self.current_mtu();
         self.rtt = RttEstimator::new(retry_rtt.unwrap_or(config.initial_rtt));
@@ -175,8 +176,13 @@ impl PathData {
         } else {
             self.congestion = config.congestion_controller_factory.clone().build(now, mtu);
         }
-        self.pacing
-            .reset_for_retry(self.rtt.get(), self.congestion.initial_window(), mtu, now);
+        self.pacing.reset_for_retry(
+            self.rtt.get(),
+            self.congestion.initial_window(),
+            mtu,
+            now,
+            first_sent,
+        );
     }
 
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
