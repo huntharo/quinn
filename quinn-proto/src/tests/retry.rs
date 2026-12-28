@@ -260,19 +260,43 @@ fn retry_without_elapsed_time() {
 
 #[test]
 fn retry_respects_rate_limit() {
-    let mut config = split_hello();
-    Arc::get_mut(&mut config.transport)
-        .unwrap()
-        .max_outgoing_bytes_per_second(Some(12_000));
-    let (mut pair, ch) = pending_retry(config, RTT);
-    let start = pair.time - RTT;
-    pair.drive_client();
-    assert!(pair.server.inbound.is_empty());
-    for i in 1..=2 {
-        pair.time = start + Duration::from_millis(100 * i);
-        assert_eq!(pair.client_conn_mut(ch).poll_timeout(), Some(pair.time));
+    for (rtt, rate) in [
+        (RTT, 12_000),
+        (Duration::from_micros(10), 12_000),
+        (RTT, 2_400),
+    ] {
+        let mut config = split_hello();
+        Arc::get_mut(&mut config.transport)
+            .unwrap()
+            .max_outgoing_bytes_per_second(Some(rate));
+        let (mut pair, ch) = pending_retry(config, rtt);
+        let start = pair.time - rtt;
         pair.drive_client();
-        assert_eq!(pair.server.inbound.len(), i as usize);
+        assert!(pair.server.inbound.is_empty());
+        // Cover fractional bytes per RTT and a send interval exceeding the startup PTO.
+        let interval = Duration::from_millis(1200 * 1000 / rate);
+        for i in 1..=2 {
+            pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+            let earliest = start + interval * i;
+            assert!(pair.time >= earliest && pair.time <= earliest + Duration::from_millis(1));
+            pair.drive_client();
+            assert_eq!(pair.server.inbound.len(), i as usize);
+        }
+
+        // Lose the pair. When the cap allows just one probe per PTO, the second
+        // must wait for credit even though probes bypass the congestion window.
+        if interval > INITIAL_RTT {
+            pair.server.inbound.clear();
+            for i in 1..=2 {
+                pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+                pair.drive_client();
+                assert_eq!(pair.server.inbound.len(), i as usize);
+                assert!(pair.time >= start + interval * (2 + i));
+            }
+        }
+        assert!(!pair.drive_bounded());
+        let server = pair.server.assert_accept();
+        pair.finish_connect(ch, server);
     }
 }
 

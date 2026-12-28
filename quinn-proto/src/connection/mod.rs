@@ -637,7 +637,11 @@ impl Connection {
                 // pending frames that will never be sent once closing, and a closed connection no
                 // longer processes ACKs, so the window could never drain
                 // (see https://github.com/quinn-rs/quinn/issues/2785)
-                if ack_eliciting && self.spaces[space_id].loss_probes == 0 && !close {
+                // A probe can bypass the congestion window, but a configured
+                // rate limit still applies to the retried flight.
+                let probing = self.spaces[space_id].loss_probes != 0;
+                let retry_limit = self.retry_rate_limit();
+                if ack_eliciting && !close && (!probing || retry_limit.is_some()) {
                     // Assume the current packet will get padded to fill the segment
                     let untracked_bytes = if let Some(builder) = &builder_storage {
                         buf_capacity - builder.partial_encode.start
@@ -647,7 +651,8 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.resume_enabled
+                    if !probing
+                        && self.resume_enabled
                         && space_id == SpaceId::Data
                         && let Some(delay) = self.path.congestion.bbr_mut().unwrap().resume_delay(
                             now,
@@ -659,7 +664,9 @@ impl Connection {
                         congestion_blocked = true;
                         break;
                     }
-                    if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
+                    if !probing
+                        && self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window()
+                    {
                         space_ids.next();
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
@@ -670,9 +677,15 @@ impl Connection {
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
-                    let delay = match self.path.congestion.pacing_bytes_per_second() {
+                    let rate = self
+                        .path
+                        .congestion
+                        .pacing_bytes_per_second()
+                        .map(|rate| rate.get())
+                        .or(retry_limit);
+                    let delay = match rate {
                         Some(rate) => self.path.pacing.delay_at_rate(
-                            rate.get(),
+                            rate,
                             bytes_to_send,
                             self.path.current_mtu(),
                             self.path.rtt.min(),
@@ -2004,9 +2017,28 @@ impl Connection {
             .min_by_key(|&(time, _)| time)
     }
 
+    // A short Retry RTT can turn a configured rate into a fraction of a byte
+    // per RTT. Pace directly at the limit when it binds instead of rounding
+    // that window up to a whole byte.
+    fn retry_rate_limit(&self) -> Option<u64> {
+        let rate = self.config.max_outgoing_bytes_per_second?.max(1);
+        (self.retry_src_cid.is_some()
+            && self.path.first_packet_after_rtt_sample.is_none()
+            && rate as f64 * self.path.rtt.get().as_secs_f64()
+                <= self.path.congestion.window() as f64 * 1.25)
+            .then_some(rate)
+    }
+
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
-        let mut duration = self.pto(SpaceId::Initial) * backoff;
+        let mut duration = self.pto(SpaceId::Initial);
+        if let Some(rate) = self.retry_rate_limit() {
+            // Don't arm a probe before the pacer can send the retried Initial.
+            let interval =
+                Duration::from_secs_f64(f64::from(self.path.current_mtu()) / rate as f64);
+            duration = duration.max(interval + TIMER_GRANULARITY);
+        }
+        duration *= backoff;
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
