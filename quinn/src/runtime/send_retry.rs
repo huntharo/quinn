@@ -22,6 +22,13 @@ pub(crate) struct SendRetry {
 }
 
 impl SendRetry {
+    /// Forget this batch without resetting the error log rate limit.
+    pub(crate) fn reset(&mut self) {
+        self.timer = None;
+        self.offset = 0;
+        self.attempts = 0;
+    }
+
     /// The connection retains the original transmit until we return Ready.
     /// Only the offset survives a pending send, never a borrow of the buffer.
     pub(crate) fn poll_send(
@@ -40,10 +47,19 @@ impl SendRetry {
             transmit.contents = &contents[self.offset..];
             let mut result = ready!(sender.as_mut().poll_send(&transmit, cx));
             if let Err(error) = &result
-                && let Some(sent) = udp::send_retry_offset(error)
-                && sent <= transmit.contents.len()
+                && let Some((sent, cause)) = udp::send_retry(error)
+                && (sent == 0
+                    || (sent < transmit.contents.len()
+                        && transmit
+                            .segment_size
+                            .is_some_and(|size| size != 0 && sent.is_multiple_of(size))))
             {
                 self.offset += sent;
+                if cause.kind() == io::ErrorKind::WouldBlock {
+                    // A whole datagram was accepted. Poll the sender for writability
+                    // on the shorter suffix without spending an ENOBUFS retry.
+                    continue;
+                }
                 if let Some(&ms) = DELAYS_MS.get(self.attempts) {
                     self.attempts += 1;
                     // kqueue can remain writable throughout ENOBUFS. Poll the
@@ -56,8 +72,7 @@ impl SendRetry {
                 log_sendmsg_error(&mut self.last_send_error, error, &transmit);
                 result = Ok(());
             }
-            self.offset = 0;
-            self.attempts = 0;
+            self.reset();
             return Poll::Ready(result);
         }
     }
@@ -103,6 +118,103 @@ mod tests {
             src_ip: None,
             ecn: None,
         }
+    }
+
+    // Each set bit marks a datagram after which the socket reports an error.
+    #[derive(Debug)]
+    struct SplitSocket {
+        payload: &'static [u8],
+        splits: u16,
+        enobufs: u16,
+        accepted: AtomicUsize,
+        calls: AtomicUsize,
+    }
+
+    impl UdpSenderHelperSocket for SplitSocket {
+        fn try_send(&self, transmit: &udp::Transmit<'_>) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let start = self.accepted.load(Ordering::Relaxed);
+            let mut offset = start;
+            assert_eq!(transmit.contents, &self.payload[offset..]);
+            assert_eq!(transmit.segment_size, Some(3));
+            for chunk in transmit.contents.chunks(3) {
+                let bit = 1 << (offset / 3);
+                offset += chunk.len();
+                self.accepted.store(offset, Ordering::Relaxed);
+                if self.splits & bit != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        udp::PartialSend {
+                            bytes: offset - start,
+                            error: if self.enobufs & bit != 0 {
+                                io::Error::from_raw_os_error(55)
+                            } else {
+                                io::ErrorKind::WouldBlock.into()
+                            },
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            10
+        }
+    }
+
+    async fn send_split_batch(n: usize, splits: u16, enobufs: u16) -> Duration {
+        // Distinct bytes and a short final datagram expose replay and gaps.
+        let payload = &b"abcdefghijklmnopqrstuvwxyz12"[..3 * n - 2];
+        let socket = SplitSocket {
+            payload,
+            splits,
+            enobufs,
+            accepted: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        };
+        let mut sender = Box::pin(UdpSenderHelper::new(socket, |_| async {
+            // Force Pending between suffixes, including after a timer fires.
+            tokio::task::yield_now().await;
+            Ok(())
+        }));
+        let mut retry = SendRetry::default();
+        let start = TokioRuntime.now();
+        poll_fn(|cx| {
+            let t = udp::Transmit {
+                contents: payload,
+                ..batch()
+            };
+            retry.poll_send(sender.as_mut(), &TokioRuntime, t, cx)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sender.socket.accepted.load(Ordering::Relaxed),
+            payload.len(),
+            "n={n}, splits={splits:b}"
+        );
+        assert_eq!(
+            sender.socket.calls.load(Ordering::Relaxed),
+            1 + splits.count_ones() as usize
+        );
+        TokioRuntime.now() - start
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_would_block_preserves_every_datagram() {
+        for n in 1..=10 {
+            for splits in 0..1 << (n - 1) {
+                assert_eq!(send_split_batch(n, splits, 0).await, Duration::ZERO);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_would_block_does_not_spend_or_reset_enobufs_retries() {
+        // Alternate WouldBlock and ENOBUFS after each accepted datagram.
+        let elapsed = send_split_batch(8, 0b111_1111, 0b010_1010).await;
+        assert_eq!(elapsed, Duration::from_millis(7));
     }
 
     #[tokio::test(start_paused = true)]

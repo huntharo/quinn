@@ -106,24 +106,6 @@ fn send_via_sendmsg_x(
     })
 }
 
-#[derive(Debug)]
-pub(super) struct PartialSend {
-    pub(super) bytes: usize,
-    error: io::Error,
-}
-
-impl std::fmt::Display for PartialSend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "sent {} bytes before {}", self.bytes, self.error)
-    }
-}
-
-impl std::error::Error for PartialSend {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
 // A short sendmsg_x result counts datagrams. Never return WouldBlock after
 // progress, as that invites replay of the entire Transmit.
 fn send_batch(
@@ -144,7 +126,7 @@ fn send_batch(
                             && error.raw_os_error() == Some(libc::ENOBUFS))) =>
             {
                 // Only the final datagram may be short, and it is still unsent.
-                let partial = PartialSend {
+                let partial = crate::PartialSend {
                     bytes: sent * size,
                     error,
                 };
@@ -182,7 +164,10 @@ fn short_send_retries_only_unsent_datagrams() {
     .unwrap_err();
     assert_eq!(err.kind(), WriteZero);
     #[cfg(target_os = "macos")]
-    assert_eq!(crate::send_retry_offset(&err), Some(1452));
+    assert_eq!(
+        crate::send_retry(&err).map(|(n, e)| (n, e.kind())),
+        Some((1452, WouldBlock))
+    );
     assert_eq!(
         send_batch(1, 1452, |_| Ok(0)).unwrap_err().kind(),
         WriteZero
@@ -202,7 +187,10 @@ fn enobufs_preserves_every_reported_prefix() {
                 }
             })
             .unwrap_err();
-            assert_eq!(crate::send_retry_offset(&err), Some(accepted * 1452));
+            assert_eq!(
+                crate::send_retry(&err).map(|(n, e)| (n, e.raw_os_error())),
+                Some((accepted * 1452, Some(libc::ENOBUFS)))
+            );
         }
     }
     let err = send_batch(2, 1452, |sent| {
@@ -213,7 +201,7 @@ fn enobufs_preserves_every_reported_prefix() {
         }
     })
     .unwrap_err();
-    assert_eq!(crate::send_retry_offset(&err), None);
+    assert!(crate::send_retry(&err).is_none());
 }
 
 fn prepare_control(

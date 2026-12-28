@@ -76,11 +76,15 @@ impl UdpSenderHelperSocket for Arc<UdpSocketInner> {
     }
 
     fn try_send(&self, transmit: &udp::Transmit<'_>) -> io::Result<()> {
-        self.io.try_io(Interest::WRITABLE, || {
-            self.inner.try_send((&self.io).into(), transmit)
-        })?;
-
-        Ok(())
+        let send = || self.inner.try_send((&self.io).into(), transmit);
+        #[cfg(target_os = "macos")]
+        {
+            try_send_io(&self.io, send)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.io.try_io(Interest::WRITABLE, send)
+        }
     }
 }
 
@@ -124,4 +128,49 @@ impl AsyncUdpSocket for Arc<UdpSocketInner> {
     fn max_receive_segments(&self) -> usize {
         self.inner.gro_segments()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn try_send_io(
+    socket: &tokio::net::UdpSocket,
+    send: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut partial = None;
+    let result = socket.try_io(Interest::WRITABLE, || match send() {
+        Err(e)
+            if udp::send_retry(&e)
+                .is_some_and(|(_, cause)| cause.kind() == io::ErrorKind::WouldBlock) =>
+        {
+            // Clear Tokio's cached readiness, but return the original error
+            // to Quinn so the next attempt skips the accepted datagrams.
+            partial = Some(e);
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        result => result,
+    });
+    partial.map_or(result, Err)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn partial_would_block_clears_cached_writability() {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.writable().await.unwrap();
+    // ENOBUFS waits on a timer. It must leave the cached readiness intact.
+    let full = try_send_io(&socket, || Err(io::Error::from_raw_os_error(55))).unwrap_err();
+    assert_eq!(full.raw_os_error(), Some(55));
+    let error = try_send_io(&socket, || {
+        Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            udp::PartialSend {
+                bytes: 3,
+                error: io::ErrorKind::WouldBlock.into(),
+            },
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(udp::send_retry(&error).unwrap().0, 3);
+    // No reactor turn has occurred, so only a stale readiness bit could run this.
+    let blocked = try_send_io(&socket, || panic!("retried before fresh readiness")).unwrap_err();
+    assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
 }
