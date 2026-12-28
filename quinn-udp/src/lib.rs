@@ -260,6 +260,48 @@ pub fn is_msg_size_err(err: &io::Error) -> bool {
     }
 }
 
+/// A batch stopped after the socket accepted one or more whole datagrams.
+/// The outer error is `WriteZero` to prevent replay of the accepted prefix.
+#[cfg(apple)]
+#[derive(Debug)]
+pub struct PartialSend {
+    /// Number of bytes accepted before the failure.
+    pub bytes: usize,
+    /// Error returned for the first unsent datagram.
+    pub error: io::Error,
+}
+
+#[cfg(apple)]
+impl std::fmt::Display for PartialSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sent {} bytes before {}", self.bytes, self.error)
+    }
+}
+
+#[cfg(apple)]
+impl std::error::Error for PartialSend {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Return the accepted prefix length and the cause of a retryable macOS send failure.
+///
+/// Retry only `transmit.contents[prefix..]` with the original addressing and
+/// segmentation. Wait for writability after a partial `WouldBlock`. Back off
+/// after `ENOBUFS`, since the socket can stay writable while the interface is full.
+#[cfg(target_os = "macos")]
+pub fn send_retry(error: &io::Error) -> Option<(usize, &io::Error)> {
+    if error.raw_os_error() == Some(libc::ENOBUFS) {
+        return Some((0, error));
+    }
+    let partial = error.get_ref()?.downcast_ref::<PartialSend>()?;
+    (partial.bytes != 0
+        && (partial.error.kind() == io::ErrorKind::WouldBlock
+            || partial.error.raw_os_error() == Some(libc::ENOBUFS)))
+    .then_some((partial.bytes, &partial.error))
+}
+
 /// Log at most 1 IO error per minute
 #[cfg(not(wasm_browser))]
 const IO_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);

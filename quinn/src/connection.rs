@@ -1205,8 +1205,16 @@ pub(crate) struct State {
     runtime: Arc<dyn Runtime>,
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
-    buffered_transmit: Option<proto::Transmit>,
+    buffered_transmit: Option<BufferedTransmit>,
+    #[cfg(target_os = "macos")]
+    send_retry: crate::runtime::SendRetry,
     remote_address: watch::Sender<SocketAddr>,
+}
+
+struct BufferedTransmit {
+    transmit: proto::Transmit,
+    /// A close packet may itself block and must remain eligible for retry.
+    closing: bool,
 }
 
 impl State {
@@ -1241,11 +1249,27 @@ impl State {
             runtime,
             send_buffer: Vec::new(),
             buffered_transmit: None,
+            #[cfg(target_os = "macos")]
+            send_retry: Default::default(),
             remote_address: watch::Sender::new(remote_address),
         }
     }
 
+    fn discard_buffered_transmit(&mut self) {
+        self.buffered_transmit = None;
+        #[cfg(target_os = "macos")]
+        self.send_retry.reset();
+    }
+
     fn drive_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        // Both the application and protocol events can close the connection
+        // between polls. Never send pre-close bytes ahead of CONNECTION_CLOSE.
+        if let Some(pending) = &self.buffered_transmit
+            && (self.inner.is_drained() || (!pending.closing && self.inner.is_closed()))
+        {
+            self.discard_buffered_transmit();
+        }
+
         let sender = self.sender.as_mut().unwrap();
 
         let now = self.runtime.now();
@@ -1264,7 +1288,7 @@ impl State {
         loop {
             // Retry the last transmit, or get a new one.
             let t = match self.buffered_transmit.take() {
-                Some(t) => t,
+                Some(pending) => pending.transmit,
                 None => {
                     self.send_buffer.clear();
                     self.send_buffer.reserve(self.inner.current_mtu() as usize);
@@ -1284,13 +1308,19 @@ impl State {
                 }
             };
 
-            let len = t.size;
-            match sender
-                .as_mut()
-                .poll_send(&udp_transmit(&t, &self.send_buffer[..len]), cx)
-            {
+            let transmit = udp_transmit(&t, &self.send_buffer[..t.size]);
+            #[cfg(target_os = "macos")]
+            let result =
+                self.send_retry
+                    .poll_send(sender.as_mut(), self.runtime.as_ref(), transmit, cx);
+            #[cfg(not(target_os = "macos"))]
+            let result = sender.as_mut().poll_send(&transmit, cx);
+            match result {
                 Poll::Pending => {
-                    self.buffered_transmit = Some(t);
+                    self.buffered_transmit = Some(BufferedTransmit {
+                        transmit: t,
+                        closing: self.inner.is_closed(),
+                    });
                     return Ok(false);
                 }
                 Poll::Ready(Err(e)) => return Err(e),
@@ -1325,6 +1355,9 @@ impl State {
         loop {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
+                    // The old ciphertext is tied to the previous address and
+                    // connection ID. Leave unsent packets to QUIC loss recovery.
+                    self.discard_buffered_transmit();
                     self.sender = Some(sender);
                     self.inner.local_address_changed();
                 }
@@ -1605,5 +1638,118 @@ fn linux_batch_bounds() {
         let n = linux_batch_limit(64, mtu, wan);
         assert!((1..=48).contains(&n));
         assert!(n * usize::from(mtu) <= MAX_KERNEL_GSO_PAYLOAD);
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "macos",
+    feature = "runtime-tokio",
+    feature = "rustls-ring"
+))]
+mod retry_tests {
+    use super::*;
+    use crate::{ClientConfig, TokioRuntime};
+
+    #[derive(Clone, Debug, Default)]
+    struct Sender(Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl UdpSender for Sender {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            transmit: &udp::Transmit<'_>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut sends = self.0.lock().unwrap();
+            sends.push(transmit.contents.to_vec());
+            let enobufs = io::Error::from_raw_os_error(55);
+            Poll::Ready(match sends.len() {
+                1 => Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    udp::PartialSend {
+                        bytes: 3,
+                        error: enobufs,
+                    },
+                )),
+                2 => Err(enobufs),
+                _ => Ok(()),
+            })
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            2
+        }
+    }
+
+    async fn interrupt_pending_batch(rebind: bool) {
+        let mut roots = rustls::RootCertStore::empty();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        roots.add(cert.cert.into()).unwrap();
+        let config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let mut endpoint = proto::Endpoint::new(Arc::default(), None, true);
+        let destination = ([127, 0, 0, 1], 4433).into();
+        let (handle, conn) = endpoint
+            .connect(TokioRuntime.now(), config, destination, "localhost")
+            .unwrap();
+        let (events, rx) = mpsc::unbounded_channel();
+        let sender = Sender::default();
+        let mut state = State::new(
+            conn,
+            handle,
+            mpsc::unbounded_channel().0,
+            rx,
+            oneshot::channel().0,
+            Box::pin(sender.clone()),
+            Arc::new(TokioRuntime),
+        );
+        let shared = Shared::default();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Start with an already encoded batch. The first send accepts only "old".
+        state.send_buffer = b"oldip".to_vec();
+        state.buffered_transmit = Some(BufferedTransmit {
+            closing: false,
+            transmit: proto::Transmit {
+                destination,
+                size: 5,
+                segment_size: Some(3),
+                src_ip: None,
+                ecn: None,
+            },
+        });
+        state.drive_transmit(&mut cx).unwrap();
+        assert_eq!(sender.0.lock().unwrap().len(), 1);
+
+        if rebind {
+            events
+                .send(ConnectionEvent::Rebind(Box::pin(sender.clone())))
+                .unwrap();
+            state.process_conn_events(&shared, &mut cx).unwrap();
+        } else {
+            state.close(0u32.into(), Bytes::new(), &shared);
+        }
+        // Regenerate immediately. Neither the timer nor the accepted offset may survive.
+        state.drive_transmit(&mut cx).unwrap();
+        {
+            let sends = sender.0.lock().unwrap();
+            assert_eq!(sends.len(), 2);
+            assert!(sends[1].len() > 5);
+            assert_eq!(sends[1], state.send_buffer);
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        state.drive_transmit(&mut cx).unwrap();
+        let sends = sender.0.lock().unwrap();
+        assert_eq!(sends.len(), 3);
+        assert_eq!(sends[2], sends[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebind_discards_pending_suffix() {
+        interrupt_pending_batch(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_replaces_pending_suffix_and_retries_close() {
+        interrupt_pending_batch(false).await;
     }
 }

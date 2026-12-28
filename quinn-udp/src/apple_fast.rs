@@ -41,7 +41,7 @@ pub(crate) fn send(
     if chunks.len() > BATCH_SIZE {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    send_batch(chunks.len(), |_| {
+    send_batch(chunks.len(), size, |_| {
         let packet = Transmit {
             contents: chunks.next().unwrap(),
             segment_size: None,
@@ -94,7 +94,7 @@ fn send_via_sendmsg_x(
         hdrs[i].msg_iov = &mut iovs[i];
         hdrs[i].msg_datalen = chunk.len();
     }
-    send_batch(count, |sent| {
+    send_batch(count, size, |sent| {
         let rest = &hdrs[sent..count];
         // SAFETY: each descriptor references a live iovec and payload.
         // addr and the shared control bytes stay live and immutable for
@@ -106,18 +106,31 @@ fn send_via_sendmsg_x(
     })
 }
 
-// A short sendmsg_x result counts datagrams, not bytes. Retry only the
-// suffix. WouldBlock is a request to replay the entire Transmit, so once
-// any datagram has escaped report a partial write instead of duplicating it.
-fn send_batch(count: usize, mut send: impl FnMut(usize) -> io::Result<usize>) -> io::Result<()> {
+// A short sendmsg_x result counts datagrams. Never return WouldBlock after
+// progress, as that invites replay of the entire Transmit.
+fn send_batch(
+    count: usize,
+    size: usize,
+    mut send: impl FnMut(usize) -> io::Result<usize>,
+) -> io::Result<()> {
     let mut sent = 0;
     while sent < count {
         match send(sent) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) if n <= count - sent => sent += n,
             Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-            Err(e) if sent != 0 && e.kind() == io::ErrorKind::WouldBlock => {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, e));
+            Err(error)
+                if sent != 0
+                    && (error.kind() == io::ErrorKind::WouldBlock
+                        || (cfg!(target_os = "macos")
+                            && error.raw_os_error() == Some(libc::ENOBUFS))) =>
+            {
+                // Only the final datagram may be short, and it is still unsent.
+                let partial = crate::PartialSend {
+                    bytes: sent * size,
+                    error,
+                };
+                return Err(io::Error::new(io::ErrorKind::WriteZero, partial));
             }
             Err(e) => return Err(e),
         }
@@ -129,19 +142,19 @@ fn send_batch(count: usize, mut send: impl FnMut(usize) -> io::Result<usize>) ->
 fn short_send_retries_only_unsent_datagrams() {
     use io::ErrorKind::{WouldBlock, WriteZero};
     let mut calls = Vec::new();
-    send_batch(5, |offset| {
+    send_batch(5, 1452, |offset| {
         calls.push(offset);
         Ok((5 - offset).min(2))
     })
     .unwrap();
     assert_eq!(calls, [0, 2, 4]);
     assert_eq!(
-        send_batch(1, |_| Err(WouldBlock.into()))
+        send_batch(1, 1452, |_| Err(WouldBlock.into()))
             .unwrap_err()
             .kind(),
         WouldBlock
     );
-    let err = send_batch(2, |offset| {
+    let err = send_batch(2, 1452, |offset| {
         if offset == 0 {
             Ok(1)
         } else {
@@ -150,7 +163,45 @@ fn short_send_retries_only_unsent_datagrams() {
     })
     .unwrap_err();
     assert_eq!(err.kind(), WriteZero);
-    assert_eq!(send_batch(1, |_| Ok(0)).unwrap_err().kind(), WriteZero);
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        crate::send_retry(&err).map(|(n, e)| (n, e.kind())),
+        Some((1452, WouldBlock))
+    );
+    assert_eq!(
+        send_batch(1, 1452, |_| Ok(0)).unwrap_err().kind(),
+        WriteZero
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn enobufs_preserves_every_reported_prefix() {
+    for count in 1..=BATCH_SIZE {
+        for accepted in 0..count {
+            let err = send_batch(count, 1452, |sent| {
+                if sent == accepted {
+                    Err(io::Error::from_raw_os_error(libc::ENOBUFS))
+                } else {
+                    Ok(1)
+                }
+            })
+            .unwrap_err();
+            assert_eq!(
+                crate::send_retry(&err).map(|(n, e)| (n, e.raw_os_error())),
+                Some((accepted * 1452, Some(libc::ENOBUFS)))
+            );
+        }
+    }
+    let err = send_batch(2, 1452, |sent| {
+        if sent == 0 {
+            Ok(1)
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EMSGSIZE))
+        }
+    })
+    .unwrap_err();
+    assert!(crate::send_retry(&err).is_none());
 }
 
 fn prepare_control(
