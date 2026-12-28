@@ -235,8 +235,8 @@ pub struct Connection {
     //
     /// Whether the most recently received packet had an ECN codepoint set
     receiving_ecn: bool,
-    /// Number of packets authenticated
-    total_authed_packets: u64,
+    /// Whether we have processed an authenticated packet or a valid Retry
+    received_authenticated_packet: bool,
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
@@ -358,7 +358,7 @@ impl Connection {
 
             app_limited: false,
             receiving_ecn: false,
-            total_authed_packets: 0,
+            received_authenticated_packet: false,
 
             streams: StreamsState::new(
                 side,
@@ -2116,7 +2116,7 @@ impl Connection {
         spin: bool,
         is_1rtt: bool,
     ) {
-        self.total_authed_packets += 1;
+        self.received_authenticated_packet = true;
         self.reset_keep_alive(now);
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
@@ -2585,6 +2585,23 @@ impl Connection {
                         return;
                     }
 
+                    // Validate Retry before updating timers or counting authenticated
+                    // packets. An invalid Retry must not prevent accepting a later one.
+                    if let Header::Retry { src_cid, .. } = packet.header
+                        && self.side.is_client()
+                        && (self.received_authenticated_packet
+                            || src_cid == self.initial_dst_cid
+                            || packet.payload.len() <= 16 // token + 16 byte tag
+                            || !self.crypto.is_valid_retry(
+                                self.rem_cids.active(),
+                                &packet.header_data,
+                                &packet.payload,
+                            ))
+                    {
+                        trace!("discarding invalid Retry");
+                        return;
+                    }
+
                     self.process_authenticated_packet(now, remote, ecn, number, packet)
                 }
             }
@@ -2624,7 +2641,9 @@ impl Connection {
         number: Option<u64>,
         packet: Packet,
     ) -> Result<(), ConnectionError> {
-        if !self.state.is_closed() {
+        // Version Negotiation is unauthenticated. Even an ignored one would
+        // otherwise prevent us from accepting a subsequent Retry.
+        if !self.state.is_closed() && !matches!(packet.header, Header::VersionNegotiate { .. }) {
             let spin = match packet.header {
                 Header::Short { spin, .. } => spin,
                 _ => false,
@@ -2754,26 +2773,6 @@ impl Connection {
             } => {
                 if self.side.is_server() {
                     return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
-                }
-
-                if self.total_authed_packets > 1
-                            || packet.payload.len() <= 16 // token + 16 byte tag
-                            || !self.crypto.is_valid_retry(
-                                self.rem_cids.active(),
-                                &packet.header_data,
-                                &packet.payload,
-                            )
-                            || rem_cid == self.initial_dst_cid
-                {
-                    trace!("discarding invalid Retry");
-                    // - After the client has received and processed an Initial or Retry
-                    //   packet from the server, it MUST discard any subsequent Retry
-                    //   packets that it receives.
-                    // - A client MUST discard a Retry packet with a zero-length Retry Token
-                    //   field.
-                    // - Clients MUST discard Retry packets that have a Retry Integrity Tag
-                    //   that cannot be validated
-                    return Ok(());
                 }
 
                 trace!("retrying with CID {}", rem_cid);
@@ -2928,7 +2927,7 @@ impl Connection {
                 Ok(())
             }
             Header::VersionNegotiate { .. } => {
-                if self.total_authed_packets > 1 {
+                if self.received_authenticated_packet {
                     return Ok(());
                 }
                 let supported = packet

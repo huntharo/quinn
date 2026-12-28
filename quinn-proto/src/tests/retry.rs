@@ -144,6 +144,68 @@ fn invalid_retry_keeps_original_flight() {
 }
 
 #[test]
+fn retry_accepts_first_valid_packet() {
+    // Enumerate valid and corrupt copies. Only the first valid arrival can
+    // restart the flight, and its arrival time fixes the estimate.
+    for mask in 0..8 {
+        let (mut pair, ch) = pending_retry(split_hello(), RTT);
+        let (_, ecn, retry) = pair.client.inbound.pop_front().unwrap();
+        let start = pair.time - RTT;
+        let mut accepted = None;
+        for i in 0..3 {
+            let mut packet = retry.clone();
+            if mask & (1 << i) == 0 {
+                *packet.last_mut().unwrap() ^= 1;
+            } else {
+                accepted.get_or_insert(pair.time - start);
+            }
+            pair.client.inbound.push_back((pair.time, ecn, packet));
+            pair.drive_client();
+            assert_eq!(
+                pair.server.inbound.len(),
+                if accepted.is_some() { 2 } else { 0 },
+                "mask {mask} step {i}"
+            );
+            assert_eq!(
+                pair.client_conn_mut(ch).rtt(),
+                accepted.unwrap_or(INITIAL_RTT)
+            );
+            pair.time += Duration::from_millis(1);
+        }
+        if accepted.is_none() {
+            pair.client.inbound.push_back((pair.time, ecn, retry));
+        }
+        assert!(!pair.drive_bounded());
+        let server = pair.server.assert_accept();
+        pair.finish_connect(ch, server);
+    }
+}
+
+#[test]
+fn ignored_version_negotiation_before_retry() {
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    pair.latency = RTT / 2;
+    let ch = pair.begin_connect(client_config());
+    pair.drive_client();
+
+    // An Initial with a reserved version elicits a Version Negotiation packet
+    // listing the client's actual version. It must not suppress the valid Retry.
+    let mut unsupported = pair.server.inbound[0].clone();
+    unsupported.2[1..5].copy_from_slice(&0x0a1a_2a3au32.to_be_bytes());
+    pair.server.inbound.push_front(unsupported);
+    pair.time += pair.latency;
+    pair.drive_server();
+    assert_eq!(pair.client.inbound.len(), 2);
+    pair.time += pair.latency;
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(ch).rtt(), RTT);
+    assert!(!pair.drive_bounded());
+    let server = pair.server.assert_accept();
+    pair.finish_connect(ch, server);
+}
+
+#[test]
 fn retry_without_elapsed_time() {
     let mut config = split_hello();
     let initial = Duration::from_millis(200);
