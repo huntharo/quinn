@@ -480,6 +480,10 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
+        if self.timers.get(Timer::StartClose).is_some() {
+            self.timers.stop(Timer::StartClose);
+            self.set_close_timer(now);
+        }
         let max_datagrams = match self.config.enable_segmentation_offload {
             false => 1,
             true => max_datagrams,
@@ -877,7 +881,7 @@ impl Connection {
                 if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
                     let max_frame_size = builder.max_size - buf.len();
                     match &self.state {
-                        State::Closed(state::Closed { reason }) => {
+                        State::Closed(state::Closed { reason, .. }) => {
                             if space_id == SpaceId::Data || reason.is_transport_layer() {
                                 reason.encode(buf, max_frame_size)
                             } else {
@@ -1231,13 +1235,17 @@ impl Connection {
                     self.set_loss_detection_timer(now);
                 }
             }
-            CidsExhausted(now) => {
+            CidsExhausted(requested_at) => {
                 if !self.is_closed() {
-                    self.close_inner(
-                        now,
-                        TransportError::INTERNAL_ERROR("local CIDs exhausted").into(),
-                    );
+                    self.close_common();
+                    self.close = true;
+                    self.state =
+                        State::closed(TransportError::INTERNAL_ERROR("local CIDs exhausted"));
                     self.error = Some(ConnectionError::CidsExhausted);
+                    // The request can predate a delayed accept or a queued refill.
+                    // Use its timestamp only to wake the driver. Start the three PTOs
+                    // with the first current time supplied by poll_transmit or handle_timeout.
+                    self.timers.set(Timer::StartClose, requested_at);
                 }
             }
             NewIdentifiers(ids, now) => {
@@ -1274,6 +1282,7 @@ impl Connection {
                     self.state = State::Drained;
                     self.endpoint_events.push_back(EndpointEventInner::Drained);
                 }
+                Timer::StartClose => self.set_close_timer(now),
                 Timer::Idle => {
                     self.kill(ConnectionError::TimedOut);
                 }
@@ -1354,7 +1363,10 @@ impl Connection {
             self.close_common();
             self.set_close_timer(now);
             self.close = true;
-            self.state = State::Closed(state::Closed { reason });
+            self.state = State::Closed(state::Closed {
+                reason,
+                loss_queued: false,
+            });
         }
     }
 
@@ -2658,9 +2670,17 @@ impl Connection {
     ) {
         // State transitions for error cases
         if let Err(ConnectionError::Reset) = result
-            && matches!(self.state, State::Draining | State::Drained)
+            && matches!(
+                self.state,
+                State::Draining
+                    | State::Drained
+                    | State::Closed(state::Closed {
+                        loss_queued: true,
+                        ..
+                    })
+            )
         {
-            // Preserve the original close reason once draining has begun.
+            // Preserve the original loss even if the application already polled it.
             self.state = State::Drained;
         } else if let Err(conn_err) = result {
             self.error = Some(conn_err.clone());
@@ -2700,6 +2720,7 @@ impl Connection {
             // Close timer may have been started previously, e.g. if we sent a close and got a
             // stateless reset in response
             self.timers.stop(Timer::Close);
+            self.timers.stop(Timer::StartClose);
         }
 
         // Transmit CONNECTION_CLOSE if necessary
@@ -4303,6 +4324,7 @@ impl State {
     fn closed<R: Into<Close>>(reason: R) -> Self {
         Self::Closed(state::Closed {
             reason: reason.into(),
+            loss_queued: true,
         })
     }
 
@@ -4347,6 +4369,8 @@ mod state {
     #[derive(Clone)]
     pub struct Closed {
         pub(super) reason: Close,
+        /// A ConnectionLost event was queued when entering this state.
+        pub(super) loss_queued: bool,
     }
 }
 

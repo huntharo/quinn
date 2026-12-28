@@ -71,6 +71,9 @@ pub enum ConnectionIdEvent<'a> {
         /// Active 16-byte stateless reset token received from the peer.
         token: &'a [u8],
     },
+    /// Remove this connection's previous peer reset route. Another connection already
+    /// owns the replacement address and token, so no new route was installed.
+    PeerResetTokenRemoved(ConnectionHandle),
     /// All remaining local CIDs have been released. Remove the peer reset route
     /// before this endpoint reuses the handle.
     Drained(ConnectionHandle),

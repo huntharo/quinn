@@ -11,7 +11,7 @@ struct Pool {
     retired: Vec<ConnectionId>,
     released: Vec<ConnectionId>,
     drained: Vec<ConnectionHandle>,
-    reset: Option<(ConnectionHandle, SocketAddr, Vec<u8>)>,
+    resets: std::collections::HashMap<ConnectionHandle, (SocketAddr, [u8; 16])>,
 }
 
 struct Generator(Arc<Mutex<Pool>>);
@@ -47,10 +47,14 @@ impl ConnectionIdGenerator for Generator {
                 remote,
                 token,
             } => {
-                pool.reset = Some((connection, remote, token.to_vec()));
+                pool.resets
+                    .insert(connection, (remote, token.try_into().unwrap()));
+            }
+            ConnectionIdEvent::PeerResetTokenRemoved(ch) => {
+                pool.resets.remove(&ch);
             }
             ConnectionIdEvent::Drained(ch) => {
-                pool.reset = None;
+                pool.resets.remove(&ch);
                 pool.drained.push(ch);
             }
         }
@@ -249,14 +253,11 @@ fn reset_route_replaced_and_cleared_at_drain() {
         let token = [n; 16];
         let event = EndpointEventInner::ResetToken(remote, token.into());
         pair.server.handle_event(server, EndpointEvent(event));
-        assert_eq!(
-            pool.lock().unwrap().reset,
-            Some((server, remote, token.to_vec()))
-        );
+        assert_eq!(pool.lock().unwrap().resets[&server], (remote, token));
     }
     pair.server.handle_event(server, EndpointEvent::drained());
     let pool = pool.lock().unwrap();
-    assert!(pool.reset.is_none());
+    assert!(pool.resets.is_empty());
     assert_eq!(pool.drained, [server]);
 }
 
@@ -284,8 +285,8 @@ fn reset_route_tracks_migration_and_path_validation_timeout() {
         let conn = pair.server_conn_mut(server);
         assert_eq!(conn.active_rem_cid_seq() == before, use_all_spares);
         assert_eq!(conn.remote_address(), pair.client.addr);
-        let (owner, remote, token) = pool.lock().unwrap().reset.clone().unwrap();
-        assert_eq!((owner, remote), (server, pair.client.addr));
+        let (remote, token) = pool.lock().unwrap().resets[&server];
+        assert_eq!(remote, pair.client.addr);
 
         // Withhold the client's responses until the server restores the original path.
         for _ in 0..20 {
@@ -298,8 +299,8 @@ fn reset_route_tracks_migration_and_path_validation_timeout() {
         let conn = pair.server_conn_mut(server);
         assert_eq!(conn.remote_address(), original);
         assert!(!conn.is_closed());
-        let (owner, remote, restored) = pool.lock().unwrap().reset.clone().unwrap();
-        assert_eq!((owner, remote), (server, original));
+        let (remote, restored) = pool.lock().unwrap().resets[&server];
+        assert_eq!(remote, original);
         assert!(restored == token);
     }
 }
@@ -354,4 +355,153 @@ fn queued_retirements_stop_refilling_after_exhaustion() {
             assert_eq!(pool.drained, [server]);
         }
     }
+}
+
+#[test]
+fn delayed_accept_retains_initial_lease_for_the_closing_period() {
+    let (mut pair, pool) = leased_server(1, server_config());
+    pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    pair.drive_server();
+    let incoming = pair.server.pop_waiting_incoming();
+
+    pair.time += Duration::from_secs(5);
+    let server = pair.server.try_accept(incoming, pair.time).unwrap();
+    pair.drive_server();
+    assert!(pair.server_conn_mut(server).is_closed());
+    let deadline = pair.server.next_wakeup().unwrap();
+    assert!(deadline > pair.time);
+    pair.drive_server();
+    assert_eq!(pair.server.known_cids(), 1);
+    assert!(pool.lock().unwrap().released.is_empty());
+    assert_eq!(pair.server.next_wakeup(), Some(deadline));
+
+    pair.time = deadline;
+    pair.drive_server();
+    assert_eq!(pair.server.known_cids(), 0);
+    let pool = pool.lock().unwrap();
+    assert_eq!(pool.released, [id(0)]);
+    assert_eq!(pool.drained, [server]);
+}
+
+#[test]
+fn delayed_refill_starts_close_timer_even_when_transmit_is_blocked() {
+    let (mut pair, pool) = leased_server(32, server_config());
+    let (_, server) = pair.connect();
+    pool.lock().unwrap().ready.clear();
+    let requested_at = pair.time;
+    let conn = pair.server_conn_mut(server);
+    conn.rotate_local_cid(1, requested_at);
+    let request = conn.poll_endpoint_events().unwrap();
+
+    pair.time += Duration::from_secs(5);
+    let now = pair.time;
+    let exhausted = pair.server.handle_event(server, request).unwrap();
+    let conn = pair.server_conn_mut(server);
+    conn.handle_event(exhausted);
+    // A pending UDP send prevents polling for a new transmit. The timer must wake
+    // the driver now, but the actual closing deadline must still be in the future.
+    assert!(conn.poll_timeout().unwrap() <= now);
+    conn.handle_timeout(now);
+    let deadline = conn.poll_timeout().unwrap();
+    assert!(deadline > now);
+    let unblocked = now + (deadline - now) / 2;
+    assert!(conn.poll_transmit(unblocked, 1, &mut Vec::new()).is_some());
+    assert_eq!(conn.poll_timeout(), Some(deadline));
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+    let drained = conn.poll_endpoint_events().unwrap();
+    assert!(drained.is_drained());
+    pair.server.handle_event(server, drained);
+    assert_eq!(pair.server.known_cids(), 0);
+}
+
+#[test]
+fn reset_after_exhaustion_drains_without_replacing_or_repeating_loss() {
+    for poll_first in [false, true] {
+        let (mut pair, pool) = leased_server(32, server_config());
+        let (client, server) = pair.connect();
+        // The client has forgotten this connection and will answer the close with a reset.
+        pair.client.connections.remove(&client);
+        pair.client.handle_event(client, EndpointEvent::drained());
+        pool.lock().unwrap().ready.clear();
+        let now = pair.time;
+        pair.server_conn_mut(server).rotate_local_cid(1, now);
+        pair.drive_server();
+        assert!(pair.server_conn_mut(server).is_closed());
+        let poll_loss = |pair: &mut Pair| {
+            assert_matches!(
+                pair.server_conn_mut(server).poll(),
+                Some(Event::ConnectionLost {
+                    reason: ConnectionError::CidsExhausted
+                })
+            );
+        };
+        if poll_first {
+            poll_loss(&mut pair);
+        }
+        pair.drive_client();
+        assert!(!pair.server.inbound.is_empty());
+        pair.drive_server();
+        assert!(pair.server_conn_mut(server).is_drained());
+        assert_eq!(pair.server_conn_mut(server).poll_timeout(), None);
+        if !poll_first {
+            poll_loss(&mut pair);
+        }
+        assert_matches!(pair.server_conn_mut(server).poll(), None);
+        assert_eq!(pool.lock().unwrap().drained, [server]);
+        assert_eq!(pair.server.known_cids(), 0);
+    }
+}
+
+#[test]
+fn migrating_without_spare_cids_cannot_take_another_reset_route() {
+    let (mut pair, pool) = leased_server(32, server_config());
+    let (client, server) = pair.connect();
+    for _ in 0..CidQueue::LEN {
+        pair.server_conn_mut(server).local_address_changed();
+    }
+    pair.server.drive_outgoing(pair.time);
+    let (original, token) = pool.lock().unwrap().resets[&server];
+    pair.client
+        .addr
+        .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+    let remote = pair.client.addr;
+    let (owner, _conn) = pair
+        .server
+        .connect(pair.time, client_config(), remote, "localhost")
+        .unwrap();
+    pair.server.handle_event(
+        owner,
+        EndpointEvent(EndpointEventInner::ResetToken(remote, token.into())),
+    );
+
+    // Route a short packet by its trailing reset token, independently of its unknown CID.
+    let route = |pair: &mut Pair, addr| {
+        let mut packet = BytesMut::from(&[0x40; 32][..]);
+        packet.extend_from_slice(&token);
+        match pair
+            .server
+            .handle(pair.time, addr, None, None, packet, &mut Vec::new())
+        {
+            Some(DatagramEvent::ConnectionEvent(ch, _)) => Some(ch),
+            _ => None,
+        }
+    };
+    assert_eq!(route(&mut pair, original), Some(server));
+    assert_eq!(route(&mut pair, remote), Some(owner));
+    pair.client_conn_mut(client).ping();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server).remote_address(), remote);
+    assert_eq!(route(&mut pair, remote), Some(owner));
+    assert_eq!(route(&mut pair, original), None);
+    assert!(!pool.lock().unwrap().resets.contains_key(&server));
+    pair.server.handle_event(server, EndpointEvent::drained());
+    assert_eq!(route(&mut pair, remote), Some(owner));
+    assert_eq!(pool.lock().unwrap().resets[&owner].0, remote);
+    pair.server.handle_event(owner, EndpointEvent::drained());
+    assert_eq!(route(&mut pair, remote), None);
+    assert!(pool.lock().unwrap().resets.is_empty());
 }

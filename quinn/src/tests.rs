@@ -406,6 +406,8 @@ struct FailingSocket {
 struct SocketFailure {
     armed: AtomicBool,
     recv_waker: Mutex<Option<Waker>>,
+    fail_next_send: AtomicBool,
+    send_failed: AtomicBool,
 }
 
 impl SocketFailure {
@@ -420,7 +422,10 @@ impl SocketFailure {
 
 impl AsyncUdpSocket for FailingSocket {
     fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
-        self.inner.create_sender()
+        Box::pin(FailingSender {
+            inner: self.inner.create_sender(),
+            failure: self.failure.clone(),
+        })
     }
 
     fn poll_recv(
@@ -446,6 +451,30 @@ impl AsyncUdpSocket for FailingSocket {
 
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+}
+
+#[derive(Debug)]
+struct FailingSender {
+    inner: Pin<Box<dyn UdpSender>>,
+    failure: Arc<SocketFailure>,
+}
+
+impl UdpSender for FailingSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        transmit: &udp::Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.failure.fail_next_send.swap(false, Ordering::SeqCst) {
+            self.failure.send_failed.store(true, Ordering::SeqCst);
+            return Poll::Ready(Err(io::Error::other("injected send failure")));
+        }
+        self.inner.as_mut().poll_send(transmit, cx)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
     }
 }
 
@@ -1642,9 +1671,19 @@ async fn read_datagrams() {
 
 #[tokio::test]
 async fn cid_lease_exhaustion_reaches_worker_and_drains() {
+    check_cid_lease_exhaustion(false).await;
+}
+
+#[tokio::test]
+async fn cid_lease_exhaustion_reaches_worker_when_close_send_fails() {
+    check_cid_lease_exhaustion(true).await;
+}
+
+async fn check_cid_lease_exhaustion(fail_close: bool) {
     struct OneLease {
         ready: Option<ConnectionId>,
         released: Arc<Mutex<Vec<ConnectionId>>>,
+        failure: Option<Arc<SocketFailure>>,
     }
 
     impl crate::ConnectionIdGenerator for OneLease {
@@ -1652,6 +1691,11 @@ async fn cid_lease_exhaustion_reaches_worker_and_drains() {
             panic!("unexpected stateless packet")
         }
         fn try_generate_cid(&mut self) -> Option<ConnectionId> {
+            if self.ready.is_none()
+                && let Some(failure) = &self.failure
+            {
+                failure.fail_next_send.store(true, Ordering::SeqCst);
+            }
             self.ready.take()
         }
         fn on_cid_event(&mut self, event: crate::ConnectionIdEvent<'_>) {
@@ -1672,13 +1716,28 @@ async fn cid_lease_exhaustion_reaches_worker_and_drains() {
     let cid = ConnectionId::new(&[7; 16]);
     let released = Arc::new(Mutex::new(Vec::new()));
     let sink = released.clone();
+    let failure = Arc::new(SocketFailure::default());
+    let on_exhaustion = fail_close.then(|| failure.clone());
     factory.endpoint_config.cid_generator(Arc::new(move || {
         Box::new(OneLease {
             ready: Some(cid),
             released: sink.clone(),
+            failure: on_exhaustion.clone(),
         })
     }));
-    let server = factory.endpoint();
+    let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
+    let config =
+        crate::ServerConfig::with_single_cert(vec![factory.cert.cert.der().clone()], key).unwrap();
+    let server = Endpoint::new_with_abstract_socket(
+        factory.endpoint_config,
+        Some(config),
+        Box::new(FailingSocket {
+            inner: localhost_socket(),
+            failure: failure.clone(),
+        }),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
     let connecting = client
         .connect(server.local_addr().unwrap(), "localhost")
         .unwrap();
@@ -1691,6 +1750,7 @@ async fn cid_lease_exhaustion_reaches_worker_and_drains() {
     .await
     .unwrap();
     assert!(matches!(reason, crate::ConnectionError::CidsExhausted));
+    assert_eq!(failure.send_failed.load(Ordering::SeqCst), fail_close);
     wait_idle(&server).await;
     assert_eq!(*released.lock().unwrap(), [cid]);
     drop(connecting);

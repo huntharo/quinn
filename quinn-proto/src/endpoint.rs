@@ -108,12 +108,20 @@ impl Endpoint {
         match event.0 {
             NeedIdentifiers(now, n) => return self.send_new_identifiers(now, ch, n),
             ResetToken(remote, token) => {
-                if let Some(old) = self.connections[ch].reset_token.replace((remote, token)) {
-                    self.index.connection_reset_tokens.remove(old.0, old.1);
+                let previous = self.connections[ch].reset_token.take();
+                let routes = &mut self.index.connection_reset_tokens;
+                if let Some((old_remote, old_token)) = previous {
+                    routes.remove(old_remote, old_token, ch);
                 }
-                if self.index.connection_reset_tokens.insert(remote, token, ch) {
+                if !routes.insert(remote, token, ch) {
                     warn!("duplicate reset token");
+                    if previous.is_some() {
+                        self.local_cid_generator
+                            .on_cid_event(ConnectionIdEvent::PeerResetTokenRemoved(ch));
+                    }
+                    return None;
                 }
+                self.connections[ch].reset_token = Some((remote, token));
                 self.local_cid_generator
                     .on_cid_event(ConnectionIdEvent::PeerResetToken {
                         connection: ch,
@@ -134,7 +142,7 @@ impl Endpoint {
             }
             Drained => {
                 if let Some(conn) = self.connections.try_remove(ch.0) {
-                    self.index.remove(&conn);
+                    self.index.remove(ch, &conn);
                     for cid in conn.loc_cids.into_values() {
                         self.release_cid(cid);
                     }
@@ -1281,7 +1289,7 @@ impl ConnectionIndex {
     }
 
     /// Remove all references to a connection
-    fn remove(&mut self, conn: &ConnectionMeta) {
+    fn remove(&mut self, ch: ConnectionHandle, conn: &ConnectionMeta) {
         if conn.side.is_server() {
             self.remove_initial(conn.init_cid);
         }
@@ -1289,7 +1297,7 @@ impl ConnectionIndex {
         self.outgoing_connection_remotes
             .remove(&conn.addresses.remote);
         if let Some((remote, token)) = conn.reset_token {
-            self.connection_reset_tokens.remove(remote, token);
+            self.connection_reset_tokens.remove(remote, token, ch);
         }
     }
 
@@ -1656,23 +1664,20 @@ impl RetryError {
 struct ResetTokenTable(HashMap<SocketAddr, HashMap<ResetToken, ConnectionHandle>>);
 
 impl ResetTokenTable {
+    /// Return false if the route belongs to a different connection.
     fn insert(&mut self, remote: SocketAddr, token: ResetToken, ch: ConnectionHandle) -> bool {
-        self.0
-            .entry(remote)
-            .or_default()
-            .insert(token, ch)
-            .is_some()
+        *self.0.entry(remote).or_default().entry(token).or_insert(ch) == ch
     }
 
-    fn remove(&mut self, remote: SocketAddr, token: ResetToken) {
+    fn remove(&mut self, remote: SocketAddr, token: ResetToken, ch: ConnectionHandle) {
         use std::collections::hash_map::Entry;
-        match self.0.entry(remote) {
-            Entry::Vacant(_) => {}
-            Entry::Occupied(mut e) => {
-                e.get_mut().remove(&token);
-                if e.get().is_empty() {
-                    e.remove_entry();
-                }
+        if let Entry::Occupied(mut routes) = self.0.entry(remote)
+            && let Entry::Occupied(route) = routes.get_mut().entry(token)
+            && *route.get() == ch
+        {
+            route.remove();
+            if routes.get().is_empty() {
+                routes.remove();
             }
         }
     }
