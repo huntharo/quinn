@@ -1321,6 +1321,7 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.ack_frequency.reset_path();
                         self.update_reset_route();
                         self.set_loss_detection_timer(now);
                         self.events.push_back(Event::PathUpdated);
@@ -1529,6 +1530,7 @@ impl Connection {
     pub fn path_changed(&mut self, now: Instant) {
         self.resume_enabled = false;
         self.path.reset(now, &self.config);
+        self.ack_frequency.reset_path();
         self.datagrams().drop_oversized();
     }
 
@@ -2180,6 +2182,11 @@ impl Connection {
             space.ecn_counters += x;
 
             if x.is_ce() {
+                if space_id == SpaceId::Data
+                    && let Some(bulk) = &mut self.ack_frequency.bulk
+                {
+                    bulk.on_congestion(now);
+                }
                 space.pending_acks.set_immediate_ack_required();
             }
         }
@@ -3118,6 +3125,8 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        let mut stream_bytes = 0;
+        let mut fin = false;
         let mut frames = frame::Iter::new(payload)?;
         while let Some((result, frame_size)) = frames.next_with_size() {
             let frame = result?;
@@ -3167,6 +3176,8 @@ impl Connection {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) => {
+                    stream_bytes += frame.data.len();
+                    fin |= frame.fin;
                     if self.streams.received(frame, payload_len)?.should_transmit() {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
@@ -3388,12 +3399,23 @@ impl Connection {
         }
 
         let space = &mut self.spaces[SpaceId::Data];
+        let eligible = !fin
+            && self.state.is_established()
+            && !packet.header.is_0rtt()
+            && remote == self.path.remote;
+        let bulk = self
+            .ack_frequency
+            .bulk
+            .as_mut()
+            .map(|state| (state, if eligible { stream_bytes } else { 0 }));
         if space
             .pending_acks
-            .packet_received(now, number, ack_eliciting, &space.dedup)
+            .packet_received(now, number, ack_eliciting, &space.dedup, bulk)
         {
-            self.timers
-                .set(Timer::MaxAckDelay, now + self.ack_frequency.max_ack_delay);
+            self.timers.set(
+                Timer::MaxAckDelay,
+                now + self.ack_frequency.local_max_ack_delay(),
+            );
             self.next_bundled_ack_time = Some(now);
         }
 
@@ -3436,6 +3458,7 @@ impl Connection {
     fn migrate(&mut self, now: Instant, remote: SocketAddr) {
         self.invalidate_resume();
         trace!(%remote, "migration initiated");
+        self.ack_frequency.reset_path();
         self.path_counter = self.path_counter.wrapping_add(1);
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
@@ -3984,6 +4007,11 @@ impl Connection {
 
     fn peer_supports_ack_frequency(&self) -> bool {
         self.peer_params.min_ack_delay.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_bulk_acks(&mut self) {
+        self.ack_frequency.bulk = None;
     }
 
     #[cfg(test)]
@@ -4593,7 +4621,7 @@ mod tests {
                 space.dedup.insert(pn);
                 space
                     .pending_acks
-                    .packet_received(now, pn, true, &space.dedup);
+                    .packet_received(now, pn, true, &space.dedup, None);
             }
             conn.close(now, 0u32.into(), Bytes::new());
             let mut buf = Vec::new();

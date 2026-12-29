@@ -21,6 +21,8 @@ enum Sender {
 #[derive(Debug, Clone, Copy)]
 struct Profile {
     sender: Sender,
+    standard_acks: bool,
+    skip_packet_numbers: bool,
     name: &'static str,
     access: u64,
     service: &'static [u64],
@@ -34,6 +36,8 @@ struct Profile {
 
 const CLEAN: Profile = Profile {
     name: "gigabit",
+    standard_acks: false,
+    skip_packet_numbers: false,
     sender: Sender::Model(BbrVersion::V2),
     access: 1000,
     service: &[1000],
@@ -43,6 +47,12 @@ const CLEAN: Profile = Profile {
     drop_every: 0,
     random_loss_seed: None,
     phase_ms: 0,
+};
+const TEN_GIGABIT: Profile = Profile {
+    name: "10G",
+    access: 10000,
+    service: &[10000],
+    ..CLEAN
 };
 const WIFI: Profile = Profile {
     name: "wifi128",
@@ -112,7 +122,6 @@ struct Outcome {
     burst: usize,
     elapsed_ms: u128,
     acks: u64,
-    requests: u64,
     last_stream_us: u128,
 }
 
@@ -175,7 +184,7 @@ impl Link {
 fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Outcome {
     let mut server = server_config();
     let mut tx = TransportConfig::default();
-    tx.deterministic_packet_numbers(true)
+    tx.deterministic_packet_numbers(!profile.skip_packet_numbers)
         .min_mtu(MTU)
         .initial_mtu(MTU)
         .mtu_discovery_config(None)
@@ -200,6 +209,10 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
     let mut p = Pair::new(Arc::new(cfg), server);
     p.latency = Duration::from_micros(profile.one_way_us);
     let (c, s) = p.connect_with(client);
+    if profile.standard_acks {
+        p.client_conn_mut(c).disable_bulk_acks();
+    }
+
     let stream = p.server_streams(s).open(Dir::Uni).unwrap();
     let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
     assert_eq!(p.server_send(s, stream).write(&payload).unwrap(), size);
@@ -267,8 +280,7 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
             if matches!(event, Event::Stream(StreamEvent::Finished { id }) if id == stream) {
                 out.elapsed_ms = ms;
                 out.acks = stats.frame_rx.acks - before.frame_rx.acks;
-                out.requests = stats.frame_tx.ack_frequency - before.frame_tx.ack_frequency;
-                assert_eq!(out.requests, 0);
+                assert_eq!(stats.frame_tx.ack_frequency, 0);
                 out.lost = stats.path.lost_packets;
                 out.events = stats.path.congestion_events;
                 out.spurious = stats.path.spurious_lost_packets;
@@ -289,16 +301,19 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
                     p.client.drive(delivery, p.server.addr);
                 }
                 let client = p.client_conn_mut(c).stats();
+                assert_eq!(client.frame_tx.ack_frequency, 0);
                 assert_eq!(client.frame_rx.stream, stream_frames);
                 assert!(out.last_stream_us > 0);
                 out.received = client.udp_rx.datagrams - before_rx;
                 println!(
-                    "{:?} burst_exit={burst_exit} {} {} KiB phase={} seed={:?} {out:?}",
+                    "{:?} burst_exit={burst_exit} {} {} KiB phase={} seed={:?} standard_acks={} batch_us={} {out:?}",
                     profile.sender,
                     profile.name,
                     size / 1024,
                     profile.phase_ms,
-                    profile.random_loss_seed
+                    profile.random_loss_seed,
+                    profile.standard_acks,
+                    profile.batch_us
                 );
                 assert_eq!(out.generated - out.received, out.overflow + out.injected);
                 assert_eq!(out.spurious, 0);
@@ -364,12 +379,7 @@ fn profiles() {
         LOW,
         LONG,
         LOSS,
-        Profile {
-            name: "10G",
-            access: 10000,
-            service: &[10000],
-            ..CLEAN
-        },
+        TEN_GIGABIT,
         Profile {
             name: "1G-80ms",
             one_way_us: 40000,
@@ -534,4 +544,163 @@ fn wifi_phases() -> impl Iterator<Item = Profile> {
             phase_ms,
             ..SHALLOW
         })
+}
+
+fn compare_acks(base: Profile, size: usize) -> (Outcome, Outcome) {
+    let standard = transfer(
+        Profile {
+            standard_acks: true,
+            ..base
+        },
+        size,
+        false,
+        false,
+    );
+    let adaptive = transfer(base, size, false, false);
+    assert!(
+        adaptive.lost <= standard.lost,
+        "{base:?}: {standard:?} vs {adaptive:?}"
+    );
+    assert!(
+        100 * adaptive.last_stream_us <= 101 * standard.last_stream_us,
+        "{base:?}: {standard:?} vs {adaptive:?}"
+    );
+    assert!(
+        adaptive.elapsed_ms <= standard.elapsed_ms + 1,
+        "{base:?}: {standard:?} vs {adaptive:?}"
+    );
+    (standard, adaptive)
+}
+
+#[test]
+fn bulk_acks_preserve_short_streams_and_reduce_feedback_on_fast_streams() {
+    let fast = Profile {
+        batch_us: 25,
+        ..CLEAN
+    };
+    let (short, adaptive) = compare_acks(fast, MIB / 4);
+    assert_eq!(short, adaptive);
+    let (standard, adaptive) = compare_acks(fast, 8 * MIB);
+    assert_eq!(adaptive.lost, 0);
+    assert!(adaptive.acks * 3 < standard.acks * 2);
+}
+
+#[test]
+fn bulk_acks_keep_ordinary_feedback_after_burst_loss() {
+    let profile = Profile {
+        batch_us: 50,
+        ..WIFI
+    };
+    let (standard, adaptive) = compare_acks(profile, 8 * MIB);
+    assert!(standard.overflow > 0);
+    assert_eq!(standard, adaptive);
+}
+
+#[test]
+#[ignore = "paired ACK comparisons across receive batch sizes and radio phases"]
+fn ack_trials() {
+    for batch_us in [25, 50, 100, 125, 250] {
+        for base in [CLEAN, WAN, LOSS, SHALLOW, WIFI] {
+            let (standard, adaptive) = compare_acks(Profile { batch_us, ..base }, 8 * MIB);
+            if base.name != CLEAN.name || batch_us >= 100 {
+                assert_eq!(standard, adaptive);
+            }
+        }
+    }
+    for batch_us in [25, 100] {
+        for base in wifi_phases() {
+            let (standard, adaptive) = compare_acks(Profile { batch_us, ..base }, 8 * MIB);
+            assert_eq!(standard, adaptive);
+        }
+    }
+    for base in [LOW, LONG] {
+        let (standard, adaptive) = compare_acks(
+            Profile {
+                batch_us: 50,
+                ..base
+            },
+            4 * MIB,
+        );
+        assert_eq!(standard, adaptive);
+    }
+    // A sender may intentionally skip individual packet numbers. Allow
+    // the receiver to requalify after these isolated gaps.
+    let (standard, adaptive) = compare_acks(
+        Profile {
+            skip_packet_numbers: true,
+            batch_us: 25,
+            ..CLEAN
+        },
+        32 * MIB,
+    );
+    assert!(adaptive.acks < standard.acks);
+}
+
+#[test]
+#[ignore = "paired ACK counts as stream size and receive batch interval grow"]
+fn scaling_ack_trials() {
+    // At 10 Gbps even short receive intervals can batch eight packets.
+    for batch_us in [5, 10, 20] {
+        let (standard, adaptive) = compare_acks(
+            Profile {
+                batch_us,
+                ..TEN_GIGABIT
+            },
+            8 * MIB,
+        );
+        if batch_us == 5 {
+            assert!(adaptive.acks < standard.acks);
+        } else {
+            assert_eq!(standard, adaptive);
+        }
+    }
+    for batch_us in [25, 50, 100] {
+        let mut previous = None;
+        for mib in [8, 16, 32] {
+            let (standard, adaptive) = compare_acks(Profile { batch_us, ..CLEAN }, mib * MIB);
+            assert_eq!(standard.lost, 0);
+            if batch_us == 100 {
+                // Receive batching already limits ACK traffic.
+                assert_eq!(standard, adaptive);
+                continue;
+            }
+            assert!(adaptive.acks < standard.acks);
+            if let Some(count) = previous {
+                // The two qualification windows have a fixed cost. Doubling
+                // the data should not increase the number of ACKs per MiB.
+                assert!(adaptive.acks <= 2 * count, "{batch_us} us, {mib} MiB");
+            }
+            previous = Some(adaptive.acks);
+        }
+    }
+}
+
+#[test]
+#[ignore = "128 MiB ACK comparisons and multiple congestion controllers"]
+fn long_ack_trials() {
+    for base in [CLEAN, SHALLOW, WIFI] {
+        for batch_us in [25, 50] {
+            let (standard, adaptive) = compare_acks(Profile { batch_us, ..base }, 128 * MIB);
+            if base.name == CLEAN.name {
+                assert!(adaptive.acks * 3 < standard.acks * 2);
+            } else {
+                assert_eq!(standard, adaptive);
+            }
+        }
+        for sender in [
+            Sender::Cubic,
+            Sender::Model(BbrVersion::V1),
+            Sender::Model(BbrVersion::V2),
+            Sender::Model(BbrVersion::V3),
+        ] {
+            compare_acks(
+                Profile {
+                    batch_us: 25,
+                    sender,
+                    ..base
+                },
+                16 * MIB,
+            );
+        }
+    }
 }

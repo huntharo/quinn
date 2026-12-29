@@ -20,6 +20,12 @@ transport.congestion_controller_factory(Arc::new(ModelBbrConfig::new(BbrVersion:
 * V1 uses a ten-round bandwidth filter, a high/low gain pair and six nominal neutral RTTs. V2 and V3 use Down, Cruise, Refill and Up, a two-cycle maximum, inflight limits and headroom. V2 also cuts the short-term bandwidth bound. V3 changes startup and drain gains, loss exit thresholds and the probe plateau test.
 * These are independent experimental implementations. The [BBR draft](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/) and Google QUICHE informed the design. The loss callback reports aggregate bytes and events, so the sender approximates the flight at loss. ECN is a boolean signal. Recovery, idle handling, ACK aggregation and probe scheduling are simplified. Version names describe algorithm families. No equivalence with Linux, QUICHE or the complete draft has been established.
 
+## Receiver ACK behavior
+
+Quinn can [group ACKs automatically](automatic-acks.md) during fast,
+sustained stream transfers. This decision applies to incoming traffic and
+does not require application configuration or a particular sender controller.
+
 ## Feeding a long path
 
 Check both peers' flow-control settings and the application's write size before changing controllers. An 8 MiB stream window across 80 ms gives a theoretical ceiling of 100 MiB/s, even before accounting for the handshake, slow start and time spent returning credit. The connection window and local send budget can impose lower limits.

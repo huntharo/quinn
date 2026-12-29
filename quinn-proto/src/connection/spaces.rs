@@ -9,6 +9,7 @@ use rand::{Rng, RngExt};
 use rustc_hash::FxHashSet;
 use tracing::trace;
 
+use super::ack_frequency::BulkAcks;
 use super::assembler::Assembler;
 use super::sent_packets::SentPackets;
 use crate::{
@@ -520,6 +521,11 @@ impl Dedup {
         self.next - 1
     }
 
+    /// The two least significant bits track the packets just before the highest.
+    fn gap_of_two_or_more(&self) -> bool {
+        self.highest() >= 2 && self.window & 3 == 0
+    }
+
     /// Record a newly authenticated packet number.
     ///
     /// Returns whether the packet might be a duplicate.
@@ -737,7 +743,16 @@ impl PendingAcks {
         packet_number: u64,
         ack_eliciting: bool,
         dedup: &Dedup,
+        mut bulk: Option<(&mut BulkAcks, usize)>,
     ) -> bool {
+        // An ACK-only packet can be the first one after a loss burst. The
+        // next packet will have shifted the gap out of the low two bits.
+        if let Some((state, _)) = &mut bulk
+            && packet_number == dedup.highest()
+            && dedup.gap_of_two_or_more()
+        {
+            state.on_congestion(now);
+        }
         if !ack_eliciting {
             self.non_ack_eliciting_since_last_ack_sent += 1;
             return false;
@@ -751,14 +766,19 @@ impl PendingAcks {
             .map(|pn| pn.max(packet_number))
             .or(Some(packet_number));
 
-        // Handle ack_eliciting_threshold
+        let reordered = self.is_out_of_order(packet_number, prev_largest_ack_eliciting, dedup);
+        let threshold = bulk
+            .and_then(|(bulk, bytes)| {
+                bulk.threshold(
+                    now,
+                    if reordered { 0 } else { bytes },
+                    self.ack_eliciting_since_last_ack_sent == 0,
+                )
+            })
+            .unwrap_or(self.ack_eliciting_threshold);
         self.ack_eliciting_since_last_ack_sent += 1;
         self.immediate_ack_required |=
-            self.ack_eliciting_since_last_ack_sent > self.ack_eliciting_threshold;
-
-        // Handle out-of-order packets
-        self.immediate_ack_required |=
-            self.is_out_of_order(packet_number, prev_largest_ack_eliciting, dedup);
+            reordered || self.ack_eliciting_since_last_ack_sent > threshold;
 
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
@@ -962,6 +982,7 @@ const MAX_ACK_BLOCKS: usize = 64;
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::connection::AckFrequencyState;
 
     #[test]
     fn reordering_at_tracking_boundary() {
@@ -1143,12 +1164,176 @@ mod test {
         assert_eq!(dedup.smallest_missing_in_interval(0, 372), None);
     }
 
+    fn warm_bulk_receiver(start: Instant) -> (PendingAcks, Dedup, AckFrequencyState) {
+        let mut acks = PendingAcks::new();
+        let mut dedup = Dedup::new();
+        let mut state = AckFrequencyState::new(Duration::from_millis(25));
+        // Exactly 2 MiB at about 819 Mbps, in two-packet ACK groups.
+        for pn in 0..2048 {
+            let now = start + Duration::from_micros(pn * 10);
+            dedup.insert(pn);
+            acks.insert_one(pn, now);
+            acks.packet_received(
+                now,
+                pn,
+                true,
+                &dedup,
+                Some((state.bulk.as_mut().unwrap(), 1024)),
+            );
+            assert_eq!(acks.can_send(), pn % 2 == 1);
+            if acks.can_send() {
+                acks.acks_sent();
+            }
+        }
+        (acks, dedup, state)
+    }
+
+    #[test]
+    fn bulk_acks_count_deadline_and_gap() {
+        let start = Instant::now();
+        let (mut acks, mut dedup, mut state) = warm_bulk_receiver(start);
+        let first = start + Duration::from_micros(20480);
+        for pn in 2048..2056 {
+            let now = first + Duration::from_micros((pn - 2048) * 10);
+            dedup.insert(pn);
+            acks.insert_one(pn, now);
+            assert_eq!(
+                acks.packet_received(
+                    now,
+                    pn,
+                    true,
+                    &dedup,
+                    Some((state.bulk.as_mut().unwrap(), 1024))
+                ),
+                pn == 2048
+            );
+            assert_eq!(acks.can_send(), pn == 2055);
+            assert_eq!(
+                acks.max_ack_delay_timeout(state.local_max_ack_delay()),
+                Some(first + Duration::from_millis(1))
+            );
+        }
+        acks.acks_sent();
+        let now = first + Duration::from_micros(100);
+        // A gap must trigger immediate feedback and ordinary cadence.
+        dedup.insert(2057);
+        acks.insert_one(2057, now);
+        acks.packet_received(
+            now,
+            2057,
+            true,
+            &dedup,
+            Some((state.bulk.as_mut().unwrap(), 1024)),
+        );
+        assert!(acks.can_send());
+        assert_eq!(state.local_max_ack_delay(), Duration::from_millis(25));
+        acks.acks_sent();
+        for pn in 2058..2060 {
+            dedup.insert(pn);
+            acks.insert_one(pn, now);
+            acks.packet_received(
+                now,
+                pn,
+                true,
+                &dedup,
+                Some((state.bulk.as_mut().unwrap(), 1024)),
+            );
+            assert_eq!(acks.can_send(), pn == 2059);
+        }
+    }
+
+    #[test]
+    fn bulk_acks_requalify_after_one_missing_packet_but_keep_feedback_after_two() {
+        // Model the expected cadence from the dropped packet count alone.
+        // Intervening ACK-only packets must neither elicit ACKs nor hide a burst.
+        for missing in [1, 2, 3] {
+            for ack_only in [0, 1, 2, 8] {
+                let start = Instant::now();
+                let (mut acks, mut dedup, mut state) = warm_bulk_receiver(start);
+                let gap = 2048 + missing;
+                let first_data = gap + ack_only;
+                for pn in gap..=first_data + 2056 {
+                    let now = start + Duration::from_micros(pn * 10);
+                    assert!(!dedup.insert(pn));
+                    acks.insert_one(pn, now);
+                    let data = pn >= first_data;
+                    let arm = acks.packet_received(
+                        now,
+                        pn,
+                        data,
+                        &dedup,
+                        Some((state.bulk.as_mut().unwrap(), if data { 1024 } else { 0 })),
+                    );
+                    // First data reports the gap immediately. After another
+                    // 2 MiB, only an isolated skip can return to groups of eight.
+                    let grouped = missing == 1 && pn > first_data + 2048;
+                    let period = if grouped { 8 } else { 2 };
+                    let due = data && (pn - first_data).is_multiple_of(period);
+                    assert_eq!(
+                        acks.can_send(),
+                        due,
+                        "missing={missing} ack_only={ack_only} pn={pn}"
+                    );
+                    assert_eq!(arm, data && !due && (pn - first_data) % period == 1);
+                    if due {
+                        acks.acks_sent();
+                    }
+                }
+                assert_eq!(
+                    state.local_max_ack_delay(),
+                    Duration::from_millis(if missing == 1 { 1 } else { 25 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_acks_respect_immediate_and_explicit_peer_requests() {
+        let start = Instant::now();
+        let (mut acks, mut dedup, mut state) = warm_bulk_receiver(start);
+        let now = start + Duration::from_micros(20480);
+        acks.set_immediate_ack_required();
+        dedup.insert(2048);
+        acks.insert_one(2048, now);
+        acks.packet_received(
+            now,
+            2048,
+            true,
+            &dedup,
+            Some((state.bulk.as_mut().unwrap(), 1024)),
+        );
+        assert!(acks.can_send());
+        assert_eq!(state.local_max_ack_delay(), Duration::from_millis(1));
+        assert_eq!(state.max_ack_delay_for_pto(), Duration::from_millis(25));
+        acks.acks_sent();
+
+        let mut request = frame::AckFrequency {
+            sequence: 3u32.into(),
+            ack_eliciting_threshold: 3u32.into(),
+            request_max_ack_delay: 5000u32.into(),
+            reordering_threshold: 1u32.into(),
+        };
+        assert!(state.ack_frequency_received(&request, &mut acks).unwrap());
+        request.sequence = 2u32.into();
+        request.ack_eliciting_threshold = 0u32.into();
+        assert!(!state.ack_frequency_received(&request, &mut acks).unwrap());
+        state.reset_path();
+        assert!(state.bulk.is_none());
+        assert_eq!(state.local_max_ack_delay(), Duration::from_millis(5));
+        for pn in 2049..2053 {
+            dedup.insert(pn);
+            acks.insert_one(pn, now);
+            acks.packet_received(now, pn, true, &dedup, None);
+            assert_eq!(acks.can_send(), pn == 2052);
+        }
+    }
+
     #[test]
     fn pending_acks_first_packet_is_not_considered_reordered() {
         let mut acks = PendingAcks::new();
         let mut dedup = Dedup::new();
         dedup.insert(0);
-        acks.packet_received(Instant::now(), 0, true, &dedup);
+        acks.packet_received(Instant::now(), 0, true, &dedup, None);
         assert!(!acks.immediate_ack_required);
     }
 
@@ -1161,7 +1346,7 @@ mod test {
         dedup.insert(0);
         let now = Instant::now();
         acks.insert_one(0, now);
-        acks.packet_received(now, 0, true, &dedup);
+        acks.packet_received(now, 0, true, &dedup, None);
 
         // Sanity check
         assert!(!acks.ranges.is_empty());
@@ -1187,7 +1372,7 @@ mod test {
         // In-order packet
         dedup.insert(0);
         acks.insert_one(0, t1);
-        acks.packet_received(t1, 0, true, &dedup);
+        acks.packet_received(t1, 0, true, &dedup, None);
         assert_eq!(acks.ack_delay(t1), Duration::from_millis(0));
         assert_eq!(acks.ack_delay(t2), Duration::from_millis(2));
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(7));
@@ -1195,14 +1380,14 @@ mod test {
         // Out of order (higher than expected)
         dedup.insert(3);
         acks.insert_one(3, t2);
-        acks.packet_received(t2, 3, true, &dedup);
+        acks.packet_received(t2, 3, true, &dedup, None);
         assert_eq!(acks.ack_delay(t2), Duration::from_millis(0));
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
 
         // Out of order (lower than expected, so previous instant is kept)
         dedup.insert(2);
         acks.insert_one(2, t3);
-        acks.packet_received(t3, 2, true, &dedup);
+        acks.packet_received(t3, 2, true, &dedup, None);
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
     }
 
