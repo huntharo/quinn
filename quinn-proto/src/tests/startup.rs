@@ -2,6 +2,8 @@
 //! The sender, receiver, packet protection, loss detection and timers are real Quinn.
 use super::*;
 use congestion::{BbrVersion, ModelBbr, ModelBbrConfig};
+use rand::{RngExt, SeedableRng};
+use rand_pcg::Pcg32;
 use std::collections::VecDeque;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
@@ -11,7 +13,14 @@ const MTU: u16 = 1452;
 const TICK_US: u64 = 1000;
 
 #[derive(Debug, Clone, Copy)]
+enum Sender {
+    Cubic,
+    Model(BbrVersion),
+}
+
+#[derive(Debug, Clone, Copy)]
 struct Profile {
+    sender: Sender,
     name: &'static str,
     access: u64,
     service: &'static [u64],
@@ -19,16 +28,21 @@ struct Profile {
     one_way_us: u64,
     batch_us: u64,
     drop_every: u64,
+    random_loss_seed: Option<u64>,
+    phase_ms: usize,
 }
 
 const CLEAN: Profile = Profile {
     name: "gigabit",
+    sender: Sender::Model(BbrVersion::V2),
     access: 1000,
     service: &[1000],
     queue: 256,
     one_way_us: 1500,
     batch_us: 250,
     drop_every: 0,
+    random_loss_seed: None,
+    phase_ms: 0,
 };
 const WIFI: Profile = Profile {
     name: "wifi128",
@@ -85,7 +99,7 @@ fn serialize(bytes: usize, mbps: u64) -> Duration {
     Duration::from_nanos(((bytes as u64 + 66) * 8000).div_ceil(mbps))
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Outcome {
     lost: u64,
     overflow: u64,
@@ -97,6 +111,9 @@ struct Outcome {
     received: u64,
     burst: usize,
     elapsed_ms: u128,
+    acks: u64,
+    requests: u64,
+    last_stream_us: u128,
 }
 
 struct Link {
@@ -104,6 +121,7 @@ struct Link {
     start: Instant,
     access: Instant,
     reverse: Instant,
+    random_loss: Option<Pcg32>,
     // Ordered service completion times, including the packet in service.
     queue: VecDeque<Instant>,
 }
@@ -126,11 +144,16 @@ impl Link {
             }
             let ready = self.queue.back().copied().unwrap_or(self.access);
             // Each packet samples the radio rate at service start, in 8 ms slots.
-            let slot = (ready - start).as_millis() as usize / 8;
+            let slot = ((ready - start).as_millis() as usize + profile.phase_ms) / 8;
             let rate = profile.service[slot % profile.service.len()];
             let done = ready + serialize(data.len(), rate);
             self.queue.push_back(done);
-            if profile.drop_every != 0 && out.generated.is_multiple_of(profile.drop_every) {
+            if (profile.drop_every != 0 && out.generated.is_multiple_of(profile.drop_every))
+                || self
+                    .random_loss
+                    .as_mut()
+                    .is_some_and(|rng| rng.random_ratio(1, 100))
+            {
                 out.injected += 1;
                 continue;
             }
@@ -151,18 +174,21 @@ impl Link {
 
 fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Outcome {
     let mut server = server_config();
-    let mut model = ModelBbrConfig::new(BbrVersion::V2);
-    model.simulation_seed(569);
-    if burst_exit {
-        model.startup_burst_loss_exit(true);
-    }
     let mut tx = TransportConfig::default();
     tx.deterministic_packet_numbers(true)
         .min_mtu(MTU)
         .initial_mtu(MTU)
         .mtu_discovery_config(None)
-        .send_window(size as u64)
-        .congestion_controller_factory(Arc::new(model));
+        .send_window(size as u64);
+    if let Sender::Model(version) = profile.sender {
+        let mut model = ModelBbrConfig::new(version);
+        model
+            .simulation_seed(569)
+            .startup_burst_loss_exit(burst_exit);
+        tx.congestion_controller_factory(Arc::new(model));
+    } else {
+        tx.congestion_controller_factory(Arc::new(congestion::CubicConfig::default()));
+    }
     server.transport_config(Arc::new(tx));
     let mut client = client_config_with_deterministic_pns();
     Arc::get_mut(&mut client.transport)
@@ -179,7 +205,7 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
     assert_eq!(p.server_send(s, stream).write(&payload).unwrap(), size);
     p.server_send(s, stream).finish().unwrap();
     let start = p.time;
-    let before_tx = p.server_conn_mut(s).stats().udp_tx.datagrams;
+    let before = p.server_conn_mut(s).stats();
     let before_rx = p.client_conn_mut(c).stats().udp_rx.datagrams;
     let mut out = Outcome::default();
     let mut link = Link {
@@ -187,11 +213,13 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
         start,
         access: start,
         reverse: start,
+        random_loss: profile.random_loss_seed.map(Pcg32::seed_from_u64),
         queue: VecDeque::new(),
     };
     let mut sender = Some(start);
     let mut receiver = wake(&p.client, start);
     let mut next_log = 0;
+    let mut stream_frames = p.client_conn_mut(c).stats().frame_rx.stream;
 
     for _ in 0..500_000 {
         let now = p.time;
@@ -202,6 +230,13 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
         }
         if receiver.is_some_and(|t| t <= now) {
             p.client.drive(now, p.server.addr);
+            // Observe arrival without draining the stream or changing flow
+            // control. There is one stream and no spurious retransmission.
+            let frames = p.client_conn_mut(c).stats().frame_rx.stream;
+            if frames != stream_frames {
+                out.last_stream_us = (now - start).as_micros();
+                stream_frames = frames;
+            }
         }
         link.forward(&mut p, &mut out);
         let conn = p.server_conn_mut(s);
@@ -211,7 +246,7 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
                 *value = stats.path.lost_packets;
             }
         }
-        if trace && ms >= next_log {
+        if trace && ms >= next_log && matches!(profile.sender, Sender::Model(_)) {
             let cc = conn.congestion_state();
             let model = cc.clone_box().into_any().downcast::<ModelBbr>().unwrap();
             println!(
@@ -231,15 +266,39 @@ fn transfer(profile: Profile, size: usize, burst_exit: bool, trace: bool) -> Out
         while let Some(event) = conn.poll() {
             if matches!(event, Event::Stream(StreamEvent::Finished { id }) if id == stream) {
                 out.elapsed_ms = ms;
+                out.acks = stats.frame_rx.acks - before.frame_rx.acks;
+                out.requests = stats.frame_tx.ack_frequency - before.frame_tx.ack_frequency;
+                assert_eq!(out.requests, 0);
                 out.lost = stats.path.lost_packets;
                 out.events = stats.path.congestion_events;
                 out.spurious = stats.path.spurious_lost_packets;
-                assert_eq!(out.generated, stats.udp_tx.datagrams - before_tx);
-                out.received = p.client_conn_mut(c).stats().udp_rx.datagrams - before_rx;
+                assert_eq!(
+                    out.generated,
+                    stats.udp_tx.datagrams - before.udp_tx.datagrams
+                );
+                // FIN can be confirmed with other datagrams still in transit.
+                // Check the deficit both now and after delivering every queued
+                // datagram. Never extend the measured completion interval.
+                let pending = p.client.inbound.len() as u64;
+                let received = p.client_conn_mut(c).stats().udp_rx.datagrams - before_rx;
+                assert_eq!(
+                    out.generated - received,
+                    out.overflow + out.injected + pending
+                );
+                while let Some(&(delivery, ..)) = p.client.inbound.front() {
+                    p.client.drive(delivery, p.server.addr);
+                }
+                let client = p.client_conn_mut(c).stats();
+                assert_eq!(client.frame_rx.stream, stream_frames);
+                assert!(out.last_stream_us > 0);
+                out.received = client.udp_rx.datagrams - before_rx;
                 println!(
-                    "burst_exit={burst_exit} {} {} KiB {out:?}",
+                    "{:?} burst_exit={burst_exit} {} {} KiB phase={} seed={:?} {out:?}",
+                    profile.sender,
                     profile.name,
-                    size / 1024
+                    size / 1024,
+                    profile.phase_ms,
+                    profile.random_loss_seed
                 );
                 assert_eq!(out.generated - out.received, out.overflow + out.injected);
                 assert_eq!(out.spurious, 0);
@@ -411,4 +470,68 @@ fn large_transfer() {
         candidate.lost < 250 && candidate.elapsed_ms < 3500,
         "{candidate:?}"
     );
+}
+
+#[test]
+#[ignore = "vary the radio phase and independent random drops"]
+fn sensitivity() {
+    for profile in wifi_phases() {
+        let baseline = transfer(profile, 16 * MIB, false, false);
+        let candidate = transfer(profile, 16 * MIB, true, false);
+        assert!(candidate.lost <= baseline.lost, "{profile:?}");
+        assert!(
+            4 * candidate.elapsed_ms <= 5 * baseline.elapsed_ms,
+            "{profile:?}"
+        );
+    }
+
+    for seed in 0..5 {
+        let profile = Profile {
+            name: "gigabit-random",
+            random_loss_seed: Some(seed),
+            ..CLEAN
+        };
+        let out = transfer(profile, 16 * MIB, false, false);
+        assert_eq!(out.overflow, 0);
+        assert!(out.injected > 0);
+    }
+}
+
+#[test]
+#[ignore = "compare sender controllers with an unchanged receiver"]
+fn controllers() {
+    for sender in [
+        Sender::Cubic,
+        Sender::Model(BbrVersion::V1),
+        Sender::Model(BbrVersion::V2),
+        Sender::Model(BbrVersion::V3),
+    ] {
+        for base in wifi_phases().chain([CLEAN, WAN, LONG, LOSS]) {
+            transfer(Profile { sender, ..base }, 16 * MIB, false, false);
+        }
+    }
+}
+
+#[test]
+#[ignore = "compare V2 and V3 over 128 MiB across a full radio cycle"]
+fn large_phases() {
+    for base in wifi_phases() {
+        for version in [BbrVersion::V2, BbrVersion::V3] {
+            let profile = Profile {
+                sender: Sender::Model(version),
+                ..base
+            };
+            transfer(profile, 128 * MIB, false, false);
+        }
+    }
+}
+
+fn wifi_phases() -> impl Iterator<Item = Profile> {
+    // Sample each slot at its boundary and midpoint.
+    (0..WIFI.service.len() * 8)
+        .step_by(4)
+        .map(|phase_ms| Profile {
+            phase_ms,
+            ..SHALLOW
+        })
 }
