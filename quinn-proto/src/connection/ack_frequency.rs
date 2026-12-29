@@ -1,8 +1,7 @@
-use crate::Duration;
 use crate::connection::spaces::PendingAcks;
 use crate::frame::AckFrequency;
 use crate::transport_parameters::TransportParameters;
-use crate::{AckFrequencyConfig, TIMER_GRANULARITY, TransportError, VarInt};
+use crate::{AckFrequencyConfig, Duration, Instant, TIMER_GRANULARITY, TransportError, VarInt};
 
 /// State associated to ACK frequency
 pub(super) struct AckFrequencyState {
@@ -17,6 +16,7 @@ pub(super) struct AckFrequencyState {
     // Receiving ACK_FREQUENCY frames
     //
     last_ack_frequency_frame: Option<u64>,
+    pub(super) bulk: Option<BulkAcks>,
     pub(super) max_ack_delay: Duration,
 }
 
@@ -28,7 +28,28 @@ impl AckFrequencyState {
             peer_max_ack_delay: default_max_ack_delay,
 
             last_ack_frequency_frame: None,
+            bulk: Some(BulkAcks::default()),
             max_ack_delay: default_max_ack_delay,
+        }
+    }
+
+    /// The receiver may acknowledge sooner than advertised. Never change
+    /// transport parameters or the peer's requested policy to do so.
+    pub(super) fn local_max_ack_delay(&self) -> Duration {
+        if self
+            .bulk
+            .as_ref()
+            .is_some_and(|bulk| bulk.mode == AckMode::Bulk)
+        {
+            self.max_ack_delay.min(TIMER_GRANULARITY)
+        } else {
+            self.max_ack_delay
+        }
+    }
+
+    pub(super) fn reset_path(&mut self) {
+        if let Some(bulk) = &mut self.bulk {
+            *bulk = BulkAcks::default();
         }
     }
 
@@ -140,12 +161,119 @@ impl AckFrequencyState {
                 "Requested Max Ack Delay in ACK_FREQUENCY frame is less than min_ack_delay",
             ));
         }
+        // An explicit peer request takes precedence for the rest of the connection.
+        self.bulk = None;
         self.max_ack_delay = max_ack_delay;
 
         // Update the rest of the params
         pending_acks.set_ack_frequency_params(frame);
 
         Ok(true)
+    }
+}
+
+/// Local optimization for sustained, in-order stream traffic. The advertised
+/// maximum and the sender's PTO calculation are unchanged.
+#[derive(Debug, Default)]
+pub(super) struct BulkAcks {
+    start: Option<Instant>,
+    last: Option<Instant>,
+    bytes: usize,
+    groups: u32,
+    packets: u32,
+    mode: AckMode,
+    /// Report a gap observed on an ACK-only packet with the next eliciting packet.
+    pub(super) pending_gap: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+enum AckMode {
+    #[default]
+    Normal,
+    OneFastWindow,
+    Bulk,
+    Recovery,
+}
+
+impl BulkAcks {
+    // About 524 Mbps. A longer observation period keeps ordinary feedback
+    // during Startup, including on paths that fill a shallow queue early.
+    const WINDOW: usize = 1 << 20;
+    const MAX_TIME: Duration = Duration::from_millis(16);
+    const MAX_ACK_INTERVAL: Duration = Duration::from_micros(80);
+    const GROUP_SIZE: u32 = 8;
+    const IDLE: Duration = Duration::from_millis(2);
+    const RECOVERY_IDLE: Duration = Duration::from_millis(25);
+    const MIN_STREAM_BYTES: usize = 1024;
+
+    /// Keep prompt feedback through the rest of a congested burst. A
+    /// single missing number can be a sender's intentional packet skip.
+    pub(super) fn on_congestion(&mut self, now: Instant) {
+        self.mode = AckMode::Recovery;
+        self.last = Some(now);
+    }
+
+    /// Return a local threshold override for the current ack-eliciting packet.
+    /// Count ACK groups, not packets. A receiver already batching datagrams
+    /// per wake may have little to gain from waiting longer.
+    pub(super) fn threshold(&mut self, now: Instant, bytes: usize, first: bool) -> Option<u64> {
+        if let Some(last) = self.last {
+            let idle = now.saturating_duration_since(last);
+            if self.mode == AckMode::Recovery && idle <= Self::RECOVERY_IDLE {
+                if bytes >= Self::MIN_STREAM_BYTES {
+                    self.last = Some(now);
+                }
+                return None;
+            }
+            if idle > Self::IDLE {
+                *self = Self::default();
+            }
+        }
+        if bytes < Self::MIN_STREAM_BYTES {
+            // Flush a bulk tail, FIN or control packet without delaying it.
+            let flush = self.mode == AckMode::Bulk;
+            *self = Self::default();
+            return flush.then_some(0);
+        }
+        self.last = Some(now);
+        let start = *self.start.get_or_insert(now);
+        // Switch only between ACK groups. Never move a pending deadline.
+        // When the stream slows down, leave bulk mode as soon as its
+        // time budget expires, even if the next MiB hasn't arrived.
+        if first
+            && (self.bytes >= Self::WINDOW
+                || (self.mode == AckMode::Bulk
+                    && now.saturating_duration_since(start) > Self::MAX_TIME))
+        {
+            let elapsed = now.saturating_duration_since(start);
+            // Require frequent feedback to enter. Once active, test the data
+            // rate alone so the reduced ACK count does not cause oscillation.
+            self.mode = if elapsed > Self::MAX_TIME {
+                AckMode::Normal
+            } else if self.mode == AckMode::Bulk {
+                AckMode::Bulk
+            } else if elapsed > Self::MAX_ACK_INTERVAL * self.groups
+                || self.packets >= Self::GROUP_SIZE * self.groups
+            {
+                AckMode::Normal
+            } else if self.mode == AckMode::OneFastWindow {
+                AckMode::Bulk
+            } else {
+                AckMode::OneFastWindow
+            };
+            self.start = Some(now);
+            self.bytes = 0;
+            self.groups = 0;
+            self.packets = 0;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.groups += u32::from(first);
+        self.packets = self.packets.saturating_add(1);
+        if self.mode == AckMode::Bulk {
+            Some(u64::from(Self::GROUP_SIZE - 1))
+        } else {
+            None
+        }
     }
 }
 
@@ -163,6 +291,91 @@ const MIN_AUTOMATIC_ACK_DELAY: Duration = Duration::from_millis(25);
 mod tests {
     use super::*;
     use crate::Side;
+
+    #[test]
+    fn bulk_acks_require_sustained_data_and_ack_pressure() {
+        // The same stream rate can generate a different number of ACKs
+        // depending on how many packets the receiver processes in one poll.
+        for (interval_us, group, expected) in [
+            (10, 2, true),
+            (10, 16, false),
+            (20, 2, false),
+            (2, 4, true),
+            (2, 8, false),
+            (2, 16, false),
+        ] {
+            let mut now = Instant::now();
+            let mut bulk = BulkAcks::default();
+            for n in 0..2048 {
+                assert_eq!(bulk.threshold(now, 1024, n % group == 0), None);
+                now += Duration::from_micros(interval_us);
+            }
+            assert_eq!(bulk.threshold(now, 1024, true), expected.then_some(7));
+        }
+    }
+
+    fn sustained_data(bulk: &mut BulkAcks, mut now: Instant) -> Instant {
+        for n in 0..2048 {
+            bulk.threshold(now, 1024, n % 2 == 0);
+            now += Duration::from_micros(10);
+        }
+        now
+    }
+
+    #[test]
+    fn bulk_acks_reset_on_idle_tail_and_path_change() {
+        let mut state = AckFrequencyState::new(Duration::from_millis(25));
+        let mut now = Instant::now();
+        for (gap, bytes, threshold) in [(0, 0, Some(0)), (0, 800, Some(0)), (3, 1200, None)] {
+            let bulk = state.bulk.as_mut().unwrap();
+            now = sustained_data(bulk, now);
+            assert_eq!(bulk.threshold(now, 1024, true), Some(7));
+            now += Duration::from_millis(gap);
+            assert_eq!(bulk.threshold(now, bytes, true), threshold);
+            assert_eq!(state.local_max_ack_delay(), Duration::from_millis(25));
+            state.reset_path();
+        }
+        let bulk = state.bulk.as_mut().unwrap();
+        now = sustained_data(bulk, now);
+        assert_eq!(bulk.threshold(now, 1024, true), Some(7));
+        state.reset_path();
+        assert_eq!(state.local_max_ack_delay(), Duration::from_millis(25));
+        assert_eq!(
+            state.bulk.as_mut().unwrap().threshold(now, 1024, true),
+            None
+        );
+    }
+
+    #[test]
+    fn bulk_acks_end_on_slowdown_without_an_idle_gap() {
+        let mut bulk = BulkAcks::default();
+        let start = sustained_data(&mut bulk, Instant::now());
+        // The 1 ms timer ends each ACK group. No individual pause is
+        // long enough to reset the detector.
+        for ms in 0..=16 {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(bulk.threshold(now, 1200, true), Some(7));
+        }
+        assert_eq!(
+            bulk.threshold(start + Duration::from_millis(17), 1200, true),
+            None
+        );
+    }
+
+    #[test]
+    fn bulk_acks_keep_feedback_through_congestion_then_requalify() {
+        let mut bulk = BulkAcks::default();
+        let mut now = sustained_data(&mut bulk, Instant::now());
+        assert_eq!(bulk.threshold(now, 1024, true), Some(7));
+        bulk.on_congestion(now);
+        for _ in 0..3 {
+            now = sustained_data(&mut bulk, now);
+            assert_eq!(bulk.threshold(now, 1024, true), None);
+        }
+        now += Duration::from_millis(26);
+        now = sustained_data(&mut bulk, now);
+        assert_eq!(bulk.threshold(now, 1024, true), Some(7));
+    }
 
     #[test]
     fn peer_min_ack_delay_can_exceed_rtt() {

@@ -46,6 +46,8 @@ use udp::RecvMeta;
 
 use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
 
+mod bulk_acks;
+
 #[test]
 fn handshake_timeout() {
     let _guard = subscribe();
