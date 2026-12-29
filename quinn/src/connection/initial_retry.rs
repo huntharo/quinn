@@ -1,6 +1,7 @@
 //! Drive a split ClientHello through Retry while its second datagram is blocked.
 use proto::{
-    DatagramEvent, FixedLengthConnectionIdParser, ProtectedHeader, crypto::rustls::QuicClientConfig,
+    DatagramEvent, FixedLengthConnectionIdParser, ProtectedHeader,
+    crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
@@ -9,31 +10,35 @@ use crate::{ClientConfig, ServerConfig, TokioRuntime, TransportConfig};
 
 #[tokio::test(start_paused = true)]
 async fn retry_while_pending_and_duplicate_retry() {
-    retry_while_blocked(1, false).await;
+    retry_while_blocked(Backpressure::Pending, false).await;
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test(start_paused = true)]
 async fn retry_during_send_backoff() {
-    retry_while_blocked(2, false).await;
+    retry_while_blocked(Backpressure::PartialSend, false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(start_paused = true)]
+async fn retried_flight_gets_fresh_backoff() {
+    retry_while_blocked(Backpressure::Enobufs, false).await;
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test(start_paused = true)]
 async fn invalid_retry_preserves_pending_suffix() {
-    retry_while_blocked(2, true).await;
+    retry_while_blocked(Backpressure::PartialSend, true).await;
 }
 
-async fn retry_while_blocked(segments: usize, corrupt: bool) {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-    let server_config = ServerConfig::with_single_cert(vec![cert.cert.into()], key.into()).unwrap();
+async fn retry_while_blocked(pressure: Backpressure, corrupt: bool) {
+    let (client_config, server_config) = split_hello();
     let mut server = proto::Endpoint::new(Arc::default(), Some(Arc::new(server_config)), true);
     let mut client = proto::Endpoint::new(Arc::default(), None, true);
     let now = TokioRuntime.now();
     let remote = ([127, 0, 0, 1], 4433).into();
     let (handle, conn) = client
-        .connect(now, split_hello(), remote, "localhost")
+        .connect(now, client_config, remote, "localhost")
         .unwrap();
     let (events, rx) = mpsc::unbounded_channel();
     let (attempts, mut sends) = mpsc::unbounded_channel();
@@ -44,7 +49,7 @@ async fn retry_while_blocked(segments: usize, corrupt: bool) {
         rx,
         oneshot::channel().0,
         Box::pin(Sender {
-            segments,
+            pressure,
             attempts,
             count: 0,
         }),
@@ -56,7 +61,8 @@ async fn retry_while_blocked(segments: usize, corrupt: bool) {
     }));
     let mut driver = Box::pin(ConnectionDriver::new(conn));
     let mut cx = Context::from_waker(Waker::noop());
-    assert!(driver.as_mut().poll(&mut cx).is_pending());
+    let mut poll = || assert!(driver.as_mut().poll(&mut cx).is_pending());
+    poll();
     let first = sends.try_recv().unwrap();
     let blocked = sends.try_recv().unwrap();
     assert!(sends.is_empty());
@@ -69,12 +75,13 @@ async fn retry_while_blocked(segments: usize, corrupt: bool) {
     else {
         panic!("expected an Initial");
     };
+    let original_cid = incoming.orig_dst_cid();
     let response = server.retry(incoming, &mut retry).unwrap();
     assert_eq!(response.destination, local);
     if corrupt {
         *retry.last_mut().unwrap() ^= 1;
     }
-    let mut deliver_retry = || {
+    let mut queue_retry = || {
         let Some(DatagramEvent::ConnectionEvent(_, event)) = client.handle(
             now,
             remote,
@@ -86,60 +93,103 @@ async fn retry_while_blocked(segments: usize, corrupt: bool) {
             panic!("expected a routed Retry");
         };
         events.send(ConnectionEvent::Proto(event)).unwrap();
-        assert!(driver.as_mut().poll(&mut cx).is_pending());
     };
-    deliver_retry();
-    if !corrupt {
-        let mut cursor = io::Cursor::new(retry.as_slice());
-        let ProtectedHeader::Retry { src_cid, .. } = decode(&mut cursor) else {
-            panic!("expected Retry");
-        };
-        let token = &retry[cursor.position() as usize..retry.len() - 16];
-        assert!(!token.is_empty());
-        let fresh: [_; 2] = std::array::from_fn(|_| {
-            sends
-                .try_recv()
-                .expect("fresh Initial before backoff expires")
-        });
-        for datagram in &fresh {
-            let ProtectedHeader::Initial(header) = decode(&mut io::Cursor::new(datagram)) else {
-                panic!("expected Initial");
-            };
-            assert_eq!(header.dst_cid, src_cid);
-            assert_eq!(&datagram[header.token_pos], token);
-        }
-        if segments == 1 {
-            // The second send of the new flight also returned Pending. A duplicate Retry
-            // must leave that datagram queued.
-            assert!(sends.is_empty());
-            deliver_retry();
-            assert_eq!(sends.try_recv().unwrap(), fresh[1]);
-        }
+    queue_retry();
+    poll();
+    if corrupt {
+        assert!(sends.is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        poll();
+        assert_eq!(sends.try_recv().unwrap(), blocked);
+        assert!(sends.is_empty());
+        return;
     }
+
+    let first = sends
+        .try_recv()
+        .expect("fresh Initial before backoff expires");
+    #[cfg(target_os = "macos")]
+    if matches!(pressure, Backpressure::Enobufs) {
+        // The first fresh send also hit ENOBUFS. It gets the first 1 ms delay,
+        // even if a duplicate Retry arrives while the new timer is armed.
+        queue_retry();
+        poll();
+        assert!(sends.is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        poll();
+        assert_eq!(sends.try_recv().unwrap(), first);
+    }
+    let second = sends.try_recv().unwrap();
+    if matches!(pressure, Backpressure::Pending) {
+        // A duplicate Retry must preserve the second datagram of the new flight.
+        assert!(sends.is_empty());
+        queue_retry();
+        poll();
+        assert_eq!(sends.try_recv().unwrap(), second);
+    }
+
+    let mut cursor = io::Cursor::new(retry.as_slice());
+    let ProtectedHeader::Retry { src_cid, .. } = decode(&mut cursor) else {
+        panic!("expected Retry");
+    };
+    let token = &retry[cursor.position() as usize..retry.len() - 16];
+    assert!(!token.is_empty());
+    for datagram in [&first, &second] {
+        let ProtectedHeader::Initial(header) = decode(&mut io::Cursor::new(datagram)) else {
+            panic!("expected Initial");
+        };
+        assert_eq!(header.dst_cid, src_cid);
+        assert_eq!(&datagram[header.token_pos], token);
+    }
+
+    // Both packets must carry the complete ClientHello between them, in the new Initial space.
+    let now = TokioRuntime.now();
+    let mut receive =
+        |packet: &[u8]| server.handle(now, local, None, None, packet.into(), &mut Vec::new());
+    let Some(DatagramEvent::NewConnection(incoming)) = receive(&first) else {
+        panic!("expected a retried Initial");
+    };
+    assert!(incoming.remote_address_validated());
+    assert_eq!(incoming.orig_dst_cid(), original_cid);
+    assert!(receive(&second).is_none());
+    let (_, conn) = server.accept(incoming, now, &mut Vec::new(), None).unwrap();
+    assert!(!conn.is_closed());
+    assert!(conn.crypto_session().handshake_data().is_some());
+
     assert!(sends.is_empty());
     tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(driver.as_mut().poll(&mut cx).is_pending());
-    if corrupt {
-        assert_eq!(sends.try_recv().unwrap(), blocked);
-    }
+    poll();
     assert!(sends.is_empty());
 }
 
-fn split_hello() -> ClientConfig {
-    let mut crypto = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
-    crypto.alpn_protocols = (0..6).map(|i| vec![i; 200]).collect();
+fn split_hello() -> (ClientConfig, ServerConfig) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.into()], key.into())
+        .unwrap();
+    server.alpn_protocols = vec![b"test".to_vec()];
+
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    crypto.alpn_protocols = server.alpn_protocols.clone();
+    crypto.alpn_protocols.extend((0..6).map(|i| vec![i; 200]));
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(crypto).unwrap()));
     // Allow both datagrams in the initial pacing budget.
     let mut transport = TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(10));
     config.transport_config(Arc::new(transport));
-    config
+    let server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server).unwrap()));
+    (config, server)
 }
 
 fn decode(cursor: &mut io::Cursor<&[u8]>) -> ProtectedHeader {
@@ -152,9 +202,18 @@ fn decode(cursor: &mut io::Cursor<&[u8]>) -> ProtectedHeader {
     .unwrap()
 }
 
+#[derive(Debug, Copy, Clone)]
+enum Backpressure {
+    Pending,
+    #[cfg(target_os = "macos")]
+    PartialSend,
+    #[cfg(target_os = "macos")]
+    Enobufs,
+}
+
 #[derive(Debug)]
 struct Sender {
-    segments: usize,
+    pressure: Backpressure,
     attempts: mpsc::UnboundedSender<Vec<u8>>,
     count: usize,
 }
@@ -171,24 +230,33 @@ impl UdpSender for Sender {
         {
             self.attempts.send(datagram.to_vec()).unwrap();
             self.count += 1;
-            if self.segments == 1 && matches!(self.count, 2 | 4) {
-                return Poll::Pending;
-            }
-            #[cfg(target_os = "macos")]
-            if self.segments == 2 && self.count == 2 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    udp::PartialSend {
-                        bytes: tx.segment_size.unwrap(),
-                        error: io::Error::from_raw_os_error(55),
-                    },
-                )));
+            match self.pressure {
+                Backpressure::Pending if matches!(self.count, 2 | 4) => return Poll::Pending,
+                #[cfg(target_os = "macos")]
+                Backpressure::Enobufs if matches!(self.count, 2 | 3) => {
+                    return Poll::Ready(Err(io::Error::from_raw_os_error(55)));
+                }
+                #[cfg(target_os = "macos")]
+                Backpressure::PartialSend if self.count == 2 => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        udp::PartialSend {
+                            bytes: tx.segment_size.unwrap(),
+                            error: io::Error::from_raw_os_error(55),
+                        },
+                    )));
+                }
+                _ => {}
             }
         }
         Poll::Ready(Ok(()))
     }
 
     fn max_transmit_segments(&self) -> usize {
-        self.segments
+        match self.pressure {
+            #[cfg(target_os = "macos")]
+            Backpressure::PartialSend => 2,
+            _ => 1,
+        }
     }
 }
