@@ -1462,6 +1462,14 @@ impl Connection {
         self.state.is_drained()
     }
 
+    /// Whether this connection has accepted a Retry packet as a client.
+    ///
+    /// When this becomes true, discard any unsent datagrams from earlier calls to
+    /// [`poll_transmit`](Self::poll_transmit). The client will send a new Initial flight.
+    pub fn accepted_retry(&self) -> bool {
+        self.retry_src_cid.is_some()
+    }
+
     /// For clients, if the peer accepted the 0-RTT data packets
     ///
     /// The value is meaningless until after the handshake completes.

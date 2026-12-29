@@ -1217,6 +1217,8 @@ pub(crate) struct State {
 
 struct BufferedTransmit {
     transmit: proto::Transmit,
+    /// Retry replaces the destination CID, Initial keys and token.
+    after_retry: bool,
     /// A close packet may itself block and must remain eligible for retry.
     closing: bool,
 }
@@ -1266,10 +1268,11 @@ impl State {
     }
 
     fn drive_transmit(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
-        // Both the application and protocol events can close the connection
-        // between polls. Never send pre-close bytes ahead of CONNECTION_CLOSE.
+        // A Retry or close between polls can supersede the buffered ciphertext.
         if let Some(pending) = &self.buffered_transmit
-            && (self.inner.is_drained() || (!pending.closing && self.inner.is_closed()))
+            && (self.inner.is_drained()
+                || (!pending.closing && self.inner.is_closed())
+                || pending.after_retry != self.inner.accepted_retry())
         {
             self.discard_buffered_transmit();
         }
@@ -1323,6 +1326,7 @@ impl State {
                 Poll::Pending => {
                     self.buffered_transmit = Some(BufferedTransmit {
                         transmit: t,
+                        after_retry: self.inner.accepted_retry(),
                         closing: self.inner.is_closed(),
                     });
                     return Ok(false);
@@ -1645,6 +1649,9 @@ fn linux_batch_bounds() {
     }
 }
 
+#[cfg(all(test, feature = "runtime-tokio", feature = "rustls-ring"))]
+mod initial_retry;
+
 #[cfg(all(
     test,
     target_os = "macos",
@@ -1712,6 +1719,7 @@ mod retry_tests {
         // Start with an already encoded batch. The first send accepts only "old".
         state.send_buffer = b"oldip".to_vec();
         state.buffered_transmit = Some(BufferedTransmit {
+            after_retry: false,
             closing: false,
             transmit: proto::Transmit {
                 destination,
