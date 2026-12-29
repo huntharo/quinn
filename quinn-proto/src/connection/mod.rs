@@ -3511,6 +3511,7 @@ impl Connection {
     /// Handle a change in the local address, i.e. an active migration
     pub fn local_address_changed(&mut self) {
         self.invalidate_resume();
+        self.ack_frequency.reset_path();
         self.update_rem_cid();
         self.ping();
     }
@@ -4584,12 +4585,56 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "rustls-ring")]
-    #[test]
-    fn large_initial_token_leaves_room_for_close() {
+    fn client_config() -> crate::ClientConfig {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
-        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap()
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn bulk_acks_reset_on_local_address_change() {
+        let mut endpoint = crate::Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
+        let now = Instant::now();
+        let (_, mut conn) = endpoint
+            .connect(
+                now,
+                client_config(),
+                "[::1]:4433".parse().unwrap(),
+                "localhost",
+            )
+            .unwrap();
+        let bulk = conn.ack_frequency.bulk.as_mut().unwrap();
+        for n in 0..2048 {
+            bulk.threshold(now, 1024, n % 2 == 0);
+        }
+        assert_eq!(bulk.threshold(now, 1024, true), Some(7));
+        conn.local_address_changed();
+        let bulk = conn.ack_frequency.bulk.as_mut().unwrap();
+        assert_eq!(bulk.threshold(now, 1024, true), None);
+
+        let request = frame::AckFrequency {
+            sequence: 1u32.into(),
+            ack_eliciting_threshold: 3u32.into(),
+            request_max_ack_delay: 5000u32.into(),
+            reordering_threshold: 1u32.into(),
+        };
+        conn.ack_frequency
+            .ack_frequency_received(&request, &mut conn.spaces[SpaceId::Data].pending_acks)
+            .unwrap();
+        conn.local_address_changed();
+        assert!(conn.ack_frequency.bulk.is_none());
+        assert_eq!(
+            conn.ack_frequency.local_max_ack_delay(),
+            Duration::from_millis(5)
+        );
+    }
+
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn large_initial_token_leaves_room_for_close() {
+        let config = client_config();
         // With 40 bytes of header overhead, a 16-byte tag, and a 35-byte ACK,
         // a 1084-byte token leaves exactly ConnectionClose::SIZE_BOUND bytes.
         for (token_len, ack_fits) in [

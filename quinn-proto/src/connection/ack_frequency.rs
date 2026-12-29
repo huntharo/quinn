@@ -182,6 +182,8 @@ pub(super) struct BulkAcks {
     groups: u32,
     packets: u32,
     mode: AckMode,
+    /// Report a gap observed on an ACK-only packet with the next eliciting packet.
+    pub(super) pending_gap: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]

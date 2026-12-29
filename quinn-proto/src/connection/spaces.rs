@@ -521,9 +521,9 @@ impl Dedup {
         self.next - 1
     }
 
-    /// The two least significant bits track the packets just before the highest.
-    fn gap_of_two_or_more(&self) -> bool {
-        self.highest() >= 2 && self.window & 3 == 0
+    /// Number of consecutive missing packets just below the highest, up to the window size.
+    fn preceding_gap(&self) -> u32 {
+        self.window.trailing_zeros()
     }
 
     /// Record a newly authenticated packet number.
@@ -745,13 +745,18 @@ impl PendingAcks {
         dedup: &Dedup,
         mut bulk: Option<(&mut BulkAcks, usize)>,
     ) -> bool {
-        // An ACK-only packet can be the first one after a loss burst. The
-        // next packet will have shifted the gap out of the low two bits.
+        // ACK-only traffic can shift a gap out of the dedup window before
+        // the next eliciting packet. Remember it without eliciting an ACK.
         if let Some((state, _)) = &mut bulk
             && packet_number == dedup.highest()
-            && dedup.gap_of_two_or_more()
         {
-            state.on_congestion(now);
+            let gap = dedup.preceding_gap();
+            if gap >= 2 {
+                state.on_congestion(now);
+            }
+            if !ack_eliciting && gap != 0 {
+                state.pending_gap = true;
+            }
         }
         if !ack_eliciting {
             self.non_ack_eliciting_since_last_ack_sent += 1;
@@ -766,7 +771,11 @@ impl PendingAcks {
             .map(|pn| pn.max(packet_number))
             .or(Some(packet_number));
 
-        let reordered = self.is_out_of_order(packet_number, prev_largest_ack_eliciting, dedup);
+        let pending_gap = bulk
+            .as_mut()
+            .is_some_and(|(state, _)| mem::take(&mut state.pending_gap));
+        let reordered =
+            pending_gap || self.is_out_of_order(packet_number, prev_largest_ack_eliciting, dedup);
         let threshold = bulk
             .and_then(|(bulk, bytes)| {
                 bulk.threshold(
@@ -1247,7 +1256,7 @@ mod test {
         // Model the expected cadence from the dropped packet count alone.
         // Intervening ACK-only packets must neither elicit ACKs nor hide a burst.
         for missing in [1, 2, 3] {
-            for ack_only in [0, 1, 2, 8] {
+            for ack_only in [0, 1, 2, 8, WINDOW_SIZE - 1, WINDOW_SIZE, WINDOW_SIZE + 1] {
                 let start = Instant::now();
                 let (mut acks, mut dedup, mut state) = warm_bulk_receiver(start);
                 let gap = 2048 + missing;

@@ -56,9 +56,19 @@ impl UdpSender for Sender {
     }
 }
 
+// Wait for the application to read each packet before writing another.
+// Otherwise the endpoint can drain a whole flight in a single poll.
+async fn deliver_packet(send: &mut SendStream, recv: &mut RecvStream) {
+    send.write_all(&[0x51; 1024]).await.unwrap();
+    let mut received = [0; 1024];
+    recv.read_exact(&mut received).await.unwrap();
+    assert_eq!(received, [0x51; 1024]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn stream_acknowledgements_need_no_application_policy() {
-    let factory = EndpointFactory::new();
+    let mut factory = EndpointFactory::new();
+    factory.endpoint_config.rng_seed(Some([42; 32]));
     let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
     let server_config =
         crate::ServerConfig::with_single_cert(vec![factory.cert.cert.der().clone()], key).unwrap();
@@ -98,24 +108,51 @@ async fn stream_acknowledgements_need_no_application_policy() {
         b"control"
     );
     sleep(Duration::from_millis(100)).await;
-    let bulk = vec![0x51; 4 << 20];
+
     let mut send = tx.open_uni().await.unwrap();
-    let (_, received) = join!(
-        async {
-            send.write_all(&bulk).await.unwrap();
-            send.finish().unwrap();
-            assert_eq!(send.stopped().await.unwrap(), None);
-        },
-        async {
-            rx.accept_uni()
-                .await
-                .unwrap()
-                .read_to_end(bulk.len())
-                .await
-                .unwrap()
+    send.write_all(b"start").await.unwrap();
+    let mut recv = rx.accept_uni().await.unwrap();
+    recv.read_exact(&mut [0; 5]).await.unwrap();
+
+    // The seeded sender skips packet numbers, so qualification can take
+    // longer than two MiB. Observe the actual ACKs on the receiving side.
+    let acks = || rx.stats().frame_tx.acks;
+    let mut last = acks();
+    let mut packets = 0;
+    let mut groups = 0;
+    for n in 1..=8192 {
+        deliver_packet(&mut send, &mut recv).await;
+        packets += 1;
+        assert!(packets <= if n <= 2048 { 2 } else { 8 });
+        let current = acks();
+        if current != last {
+            groups = if packets == 8 { groups + 1 } else { 0 };
+            packets = 0;
+            last = current;
+            if groups == 4 {
+                break;
+            }
         }
+    }
+    assert_eq!(
+        groups, 4,
+        "never observed sustained eight-packet ACK groups"
     );
-    assert_eq!(received, bulk);
+
+    // A partial group must be acknowledged by the short timer, well
+    // before the ordinary 25 ms deadline. The idle gap ends grouping.
+    deliver_packet(&mut send, &mut recv).await;
+    assert_eq!(acks(), last);
+    sleep(Duration::from_millis(4)).await;
+    assert_eq!(acks(), last + 1);
+    deliver_packet(&mut send, &mut recv).await;
+    assert_eq!(acks(), last + 1);
+    deliver_packet(&mut send, &mut recv).await;
+    assert_eq!(acks(), last + 2);
+
+    send.finish().unwrap();
+    assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), None);
+    assert_eq!(send.stopped().await.unwrap(), None);
     assert_eq!(tx.stats().path.lost_packets, 0);
     assert_eq!(tx.stats().frame_tx.ack_frequency, 0);
     assert_eq!(rx.stats().frame_tx.ack_frequency, 0);

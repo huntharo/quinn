@@ -30,13 +30,16 @@ was sent. This captures receive batching.
   the window contains less than 1 MiB.
 * A FIN, a control-only ack-eliciting packet, or less than 1 KiB of STREAM
   data ends grouping and flushes an active group. A pause over 2 ms resets
-  qualification. ACK-only packets do not count toward a group, but they
-  can reveal a gap. Initial, Handshake and 0-RTT traffic cannot qualify.
+  qualification. ACK-only packets do not count toward a group. If one
+  reveals a gap, Quinn remembers it until the next ack-eliciting packet,
+  even if the gap leaves the packet history. Initial, Handshake and 0-RTT
+  traffic cannot qualify.
 * Gaps and reordering retain prompt feedback. A single gap restarts
   qualification because senders can intentionally skip packet numbers.
   Two consecutive missing numbers immediately before a new highest packet
   or an ECN congestion mark keep ordinary feedback until over 25 ms without
-  qualifying data or another such signal. Path changes reset the observation.
+  qualifying data or another such signal. Path changes, including a local
+  socket rebind, reset the observation.
 * An accepted ACK_FREQUENCY request supersedes this local policy, including
   across path changes. Existing startup configuration remains available.
   Automatic grouping sends no extension frames and changes no advertised
@@ -47,7 +50,9 @@ was sent. This captures receive batching.
 The [startup simulator](bbr-startup.md) compares the same Quinn endpoints
 with and without local grouping. Both arms verify ordered stream data,
 sender completion, actual drops and loss declarations. A paused-clock
-async test sends control, bulk and control again without any policy calls.
+async test delivers one packet at a time between control transfers. It
+checks for eight-packet ACK groups, a prompt ACK for a partial group and
+a return to two-packet ACKs after idle.
 
 ```sh
 cargo test --locked -p quinn-proto -p quinn bulk_acks
