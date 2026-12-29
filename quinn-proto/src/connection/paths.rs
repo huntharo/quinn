@@ -63,10 +63,11 @@ impl PathData {
         now: Instant,
         config: &TransportConfig,
     ) -> Self {
-        let congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
+        let mtu = config
+            .get_initial_mtu()
+            .min(peer_max_udp_payload_size.unwrap_or(u16::MAX));
+        let min_mtu = config.min_mtu.min(mtu);
+        let congestion = config.congestion_controller_factory.clone().build(now, mtu);
         Self {
             remote,
             rtt: RttEstimator::new(config.initial_rtt),
@@ -74,7 +75,7 @@ impl PathData {
             pacing: Pacer::new(
                 config.initial_rtt,
                 congestion.initial_window(),
-                config.get_initial_mtu(),
+                mtu,
                 config.max_outgoing_bytes_per_second,
                 now,
             ),
@@ -89,11 +90,11 @@ impl PathData {
                 .as_ref()
                 .filter(|_| allow_mtud)
                 .map_or_else(
-                    || MtuDiscovery::disabled(config.get_initial_mtu(), config.min_mtu),
+                    || MtuDiscovery::disabled(mtu, min_mtu),
                     |mtud_config| {
                         MtuDiscovery::new(
-                            config.get_initial_mtu(),
-                            config.min_mtu,
+                            mtu,
+                            min_mtu,
                             peer_max_udp_payload_size,
                             mtud_config.clone(),
                         )
@@ -146,13 +147,16 @@ impl PathData {
     /// Resets RTT, congestion control, pacing and MTU states.
     ///
     /// This is useful when it is known the underlying path has changed.
-    pub(super) fn reset(&mut self, now: Instant, config: &TransportConfig) {
+    pub(super) fn reset(
+        &mut self,
+        now: Instant,
+        config: &TransportConfig,
+        peer_max_udp_payload_size: u16,
+    ) {
+        let mtu = config.get_initial_mtu().min(peer_max_udp_payload_size);
         self.rtt = RttEstimator::new(config.initial_rtt);
-        self.congestion = config
-            .congestion_controller_factory
-            .clone()
-            .build(now, config.get_initial_mtu());
-        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+        self.congestion = config.congestion_controller_factory.clone().build(now, mtu);
+        self.mtud.reset(mtu, config.min_mtu.min(mtu));
         self.pacing = Pacer::new(
             self.rtt.get(),
             self.congestion.initial_window(),
@@ -532,7 +536,7 @@ mod tests {
                 .is_some()
         );
 
-        path.reset(now, &config);
+        path.reset(now, &config, u16::MAX);
 
         assert_eq!(
             path.pacing.delay(

@@ -202,6 +202,46 @@ fn probe_loss_caps_growth_and_exits_up() {
 }
 
 #[test]
+fn probe_credit_tracks_packet_sized_headroom() {
+    let t = Instant::now();
+    let rtt = Duration::from_millis(3);
+    let mtu = 1452;
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        for (room, limited, grows) in [
+            (0, false, true),
+            (1, false, true),
+            (mtu - 1, false, true),
+            (mtu, false, false),
+            (mtu + 1, false, false),
+            (1, true, false),
+        ] {
+            let mut b = sender(v, t);
+            b.on_mtu_update(mtu);
+            let sent = 10 * b.mtu;
+            let cap = sent + u64::from(room);
+            b.enter(t, Up);
+            b.bounds.inflight_hi = cap;
+            b.cwnd = cap;
+            b.filled = true;
+            // Two four-packet ACKs. Refill the acknowledged packets in between.
+            let acked = 4 * b.mtu;
+            b.update_window(t, acked, sent - acked, limited, rtt);
+            let credit = if grows { acked } else { 0 };
+            assert_eq!(
+                b.bounds.probe_credit, credit,
+                "{v:?} room={room} limited={limited}"
+            );
+            assert_eq!(b.bounds.inflight_hi, cap);
+            b.bounds.probe_rounds = 1;
+            b.update_window(t + rtt, acked, sent - acked, limited, rtt);
+            let expected = if grows { cap + b.mtu } else { cap };
+            assert_eq!(b.bounds.inflight_hi, expected);
+            assert_eq!(b.window(), expected);
+        }
+    }
+}
+
+#[test]
 fn application_pause_does_not_replace_rate_or_force_a_probe() {
     for v in ALL {
         let t = Instant::now();

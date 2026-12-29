@@ -5023,6 +5023,52 @@ fn min_mtu_respects_peer_max_udp_payload_size() {
     pair.finish_connect(client_ch, server_ch);
 }
 
+#[test]
+fn model_bbr_tracks_peer_mtu_across_path_changes() {
+    use congestion::{BbrVersion, ModelBbrConfig};
+
+    const PEER_MAX: u16 = 1280;
+    for discovery in [None, Some(MtuDiscoveryConfig::default())] {
+        let mut transport = TransportConfig::default();
+        transport
+            .min_mtu(1452)
+            .mtu_discovery_config(discovery)
+            .congestion_controller_factory(Arc::new(ModelBbrConfig::new(BbrVersion::V2)));
+        let mut config = server_config();
+        config.transport_config(Arc::new(transport));
+        let server = Endpoint::new(Default::default(), Some(Arc::new(config)), true);
+        let mut endpoint = EndpointConfig::default();
+        endpoint.max_udp_payload_size(PEER_MAX).unwrap();
+        let client = Endpoint::new(Arc::new(endpoint), None, true);
+        let mut pair = Pair::new_from_endpoint(client, server);
+        let (client, server) = pair.connect();
+
+        let check = |pair: &mut Pair| {
+            let now = pair.time;
+            let conn = pair.server_conn_mut(server);
+            assert_eq!(conn.current_mtu(), PEER_MAX);
+            // Persistent congestion exposes the controller's four-datagram floor.
+            let mut bbr = conn.congestion_state().clone_box();
+            bbr.on_congestion_event(now, now, true, false, u64::from(PEER_MAX));
+            assert_eq!(bbr.window(), 4 * u64::from(PEER_MAX));
+        };
+        check(&mut pair);
+        let now = pair.time;
+        pair.server_conn_mut(server).path_changed(now);
+        check(&mut pair);
+        pair.client
+            .addr
+            .set_port(CLIENT_PORTS.lock().unwrap().next().unwrap());
+        pair.client_conn_mut(client).ping();
+        pair.drive();
+        assert_eq!(
+            pair.server_conn_mut(server).remote_address(),
+            pair.client.addr
+        );
+        check(&mut pair);
+    }
+}
+
 /// Verify that UDP datagrams are padded to MTU if specified in the transport config.
 #[test]
 fn pad_to_mtu() {

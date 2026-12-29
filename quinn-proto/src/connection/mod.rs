@@ -1537,7 +1537,8 @@ impl Connection {
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
         self.resume_enabled = false;
-        self.path.reset(now, &self.config);
+        self.path
+            .reset(now, &self.config, self.peer_max_udp_payload_size());
         self.ack_frequency.reset_path();
         self.datagrams().drop_oversized();
     }
@@ -3474,13 +3475,10 @@ impl Connection {
         let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
             PathData::from_previous(remote, &self.path, self.path_counter, now)
         } else {
-            let peer_max_udp_payload_size =
-                u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
-                    .unwrap_or(u16::MAX);
             PathData::new(
                 remote,
                 self.allow_mtud,
-                Some(peer_max_udp_payload_size),
+                Some(self.peer_max_udp_payload_size()),
                 self.path_counter,
                 now,
                 &self.config,
@@ -3945,9 +3943,17 @@ impl Connection {
         }
         self.ack_frequency.peer_max_ack_delay = get_max_ack_delay(&params);
         self.peer_params = params;
-        self.path.mtud.on_peer_max_udp_payload_size_received(
-            u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),
-        );
+        let previous_mtu = self.path.current_mtu();
+        self.path
+            .mtud
+            .on_peer_max_udp_payload_size_received(self.peer_max_udp_payload_size());
+        if self.path.current_mtu() != previous_mtu {
+            self.path.congestion.on_mtu_update(self.path.current_mtu());
+        }
+    }
+
+    fn peer_max_udp_payload_size(&self) -> u16 {
+        u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX)
     }
 
     fn decrypt_packet(

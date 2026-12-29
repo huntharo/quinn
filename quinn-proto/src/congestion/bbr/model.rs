@@ -463,11 +463,14 @@ impl ModelBbr {
                 target
             };
         }
+        // poll_transmit budgets a full segment for the next datagram. The pre-ACK flight
+        // can be full even when a byte limit leaves less than one MTU unused.
+        let prior_inflight = inflight.saturating_add(acked);
         if self.phase == Up
             && self.modern()
             && !limited
             && self.bounds.inflight_hi != u64::MAX
-            && inflight.saturating_add(acked) >= self.bounds.inflight_hi
+            && self.bounds.inflight_hi.saturating_sub(prior_inflight) < self.mtu
         {
             let threshold = (self.cwnd >> self.bounds.probe_rounds).max(self.mtu);
             self.bounds.probe_credit = self.bounds.probe_credit.saturating_add(acked);
@@ -527,7 +530,7 @@ impl ModelBbr {
             {
                 self.recovery_window = self.recovery_window.saturating_add(acked).min(self.cwnd);
             }
-            self.recovery_window = self.recovery_window.max(inflight.saturating_add(acked));
+            self.recovery_window = self.recovery_window.max(prior_inflight);
         }
     }
 }
