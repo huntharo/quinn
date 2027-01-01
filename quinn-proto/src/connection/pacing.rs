@@ -832,6 +832,283 @@ mod tests {
                 prev_burst = pacer.burst_tokens;
             }
         }
+
+        #[test]
+        fn initial_burst_matches_independent_oracle(
+            rate_limited in proptest::bool::ANY,
+            init_window in 1_200u64..=120_000,
+            init_mtu in 1_200u16..=1_500,
+            ops in proptest::collection::vec(
+                (
+                    0u8..8,            // op selector
+                    0u64..=500_000,    // rtt_us
+                    1_200u16..=1_500,  // mtu
+                    1_200u64..=120_000,// window
+                    0u64..=1_000_000,  // dt_us
+                    0u16..=2_400,      // bytes / len
+                    proptest::bool::ANY, // backward timestamp flag
+                ),
+                1..80
+            )
+        ) {
+            struct Oracle {
+                rate_limited: bool,
+                burst_remaining: u64,
+                epoch_budget: u64,
+                epoch_sent: u64,
+            }
+
+            impl Oracle {
+                fn new(window: u64, mtu: u16, rate_limited: bool) -> Self {
+                    let budget = if rate_limited {
+                        0
+                    } else {
+                        window.min(INITIAL_UNPACED_BURST.saturating_mul(u64::from(mtu)))
+                    };
+                    Self {
+                        rate_limited,
+                        burst_remaining: budget,
+                        epoch_budget: budget,
+                        epoch_sent: 0,
+                    }
+                }
+            }
+
+            let limit = rate_limited.then_some(50_000u64);
+            let mut now = Instant::now();
+            let mut pacer = Pacer::new(Duration::from_millis(333), init_window, init_mtu, limit, now);
+            let mut oracle = Oracle::new(init_window, init_mtu, rate_limited);
+
+            proptest::prop_assert_eq!(pacer.burst_tokens, oracle.burst_remaining);
+
+            for (step, (op, rtt_us, mtu, window, dt_us, bytes, backward)) in ops.into_iter().enumerate() {
+                let ts = if backward {
+                    now.checked_sub(Duration::from_micros(dt_us.min(10_000))).unwrap_or(now)
+                } else {
+                    now += Duration::from_micros(dt_us);
+                    now
+                };
+                let rtt = Duration::from_micros(rtt_us);
+                match op {
+                    0 | 1 => {
+                        let bytes_to_send = u64::from(bytes);
+                        let cap = if oracle.rate_limited {
+                            0
+                        } else {
+                            window.min(INITIAL_UNPACED_BURST.saturating_mul(u64::from(mtu)))
+                        };
+                        oracle.burst_remaining = oracle.burst_remaining.min(cap);
+                        let delay = pacer.delay(rtt, bytes_to_send, mtu, window, ts);
+                        proptest::prop_assert_eq!(
+                            pacer.burst_tokens,
+                            oracle.burst_remaining,
+                            "step {} Delay burst mismatch",
+                            step
+                        );
+                        if !oracle.rate_limited && oracle.burst_remaining >= bytes_to_send {
+                            proptest::prop_assert!(
+                                delay.is_none(),
+                                "step {} Delay stalled despite burst_remaining={} >= bytes_to_send={}",
+                                step,
+                                oracle.burst_remaining,
+                                bytes_to_send
+                            );
+                        }
+                    }
+                    2 => {
+                        let len = bytes.min(mtu);
+                        pacer.on_transmit(len);
+                        let used = u64::from(len).min(oracle.burst_remaining);
+                        oracle.burst_remaining = oracle.burst_remaining.saturating_sub(u64::from(len));
+                        oracle.epoch_sent += used;
+                        proptest::prop_assert!(
+                            oracle.epoch_sent <= oracle.epoch_budget,
+                            "step {} sent {} > budget {}",
+                            step,
+                            oracle.epoch_sent,
+                            oracle.epoch_budget
+                        );
+                    }
+                    3 => {
+                        pacer.on_congestion_event();
+                        oracle.burst_remaining = 0;
+                    }
+                    4 => {
+                        pacer.on_rtt_sample();
+                        oracle.burst_remaining = 0;
+                    }
+                    5 => {
+                        let _ = pacer.delay_at_rate(
+                            1_200_000,
+                            u64::from(mtu),
+                            mtu,
+                            rtt.max(Duration::from_micros(1)),
+                            ts,
+                        );
+                        oracle.burst_remaining = 0;
+                    }
+                    6 => {
+                        let rtt_nz = rtt.max(Duration::from_micros(1));
+                        pacer.reset_for_retry(rtt_nz, window, mtu, ts, ts);
+                        oracle = Oracle::new(window, mtu, oracle.rate_limited);
+                    }
+                    _ => {
+                        let prev_remaining = oracle.burst_remaining;
+                        let migrated = Pacer::from_previous(rtt, window, mtu, &pacer, ts);
+                        let fresh_cap = if oracle.rate_limited {
+                            0
+                        } else {
+                            window.min(INITIAL_UNPACED_BURST.saturating_mul(u64::from(mtu)))
+                        };
+                        oracle.burst_remaining = prev_remaining.min(fresh_cap);
+                        pacer = migrated;
+                    }
+                }
+                if oracle.rate_limited {
+                    proptest::prop_assert_eq!(
+                        pacer.burst_tokens,
+                        0,
+                        "step {} rate-limited burst",
+                        step
+                    );
+                }
+                proptest::prop_assert_eq!(
+                    pacer.burst_tokens,
+                    oracle.burst_remaining,
+                    "step {} post-op burst_tokens mismatch",
+                    step
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn initial_burst_scaling_audit() {
+        let initial_rtt = Duration::from_millis(333);
+        let mtu = 1200u16;
+        let t0 = Instant::now();
+
+        // 1. Within-burst flights (n = 2, 4, 8 MTUs): O(1) = 0 pacing wakeups.
+        let mut within_wakeups = Vec::new();
+        for n in [2u64, 4, 8] {
+            let window = 10 * u64::from(mtu);
+            let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+            let mut now = t0;
+            let mut wakeups = 0u64;
+            for _ in 0..n {
+                if let Some(next) = pacer.delay(initial_rtt, u64::from(mtu), mtu, window, now) {
+                    wakeups += 1;
+                    now = next;
+                    assert_eq!(
+                        pacer.delay(initial_rtt, u64::from(mtu), mtu, window, now),
+                        None
+                    );
+                }
+                pacer.on_transmit(mtu);
+            }
+            assert_eq!(
+                wakeups, 0,
+                "flight of {n} MTUs should require 0 pacing wakeups"
+            );
+            within_wakeups.push((n, wakeups));
+        }
+
+        // 2. Beyond-burst flights (n = 10, 20, 40 MTUs): linear excess wakeups (n - 10).
+        let mut beyond_wakeups = Vec::new();
+        for n in [10u64, 20, 40] {
+            let window = n * u64::from(mtu);
+            let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+            let mut now = t0;
+            let mut wakeups = 0u64;
+            for _ in 0..n {
+                if let Some(next) = pacer.delay(initial_rtt, u64::from(mtu), mtu, window, now) {
+                    wakeups += 1;
+                    now = next;
+                    assert_eq!(
+                        pacer.delay(initial_rtt, u64::from(mtu), mtu, window, now),
+                        None
+                    );
+                }
+                pacer.on_transmit(mtu);
+            }
+            assert!(
+                wakeups <= n.saturating_sub(INITIAL_UNPACED_BURST),
+                "excess wakeups for {n} MTUs exceeded linear bound: {wakeups}"
+            );
+            beyond_wakeups.push((n, wakeups));
+        }
+
+        // 3. Repeated quiescence cycles (n = 10, 20, 40 idle cycles): burst never refills;
+        //    each post-idle burst is capped at optimal_capacity (1 MTU at 333ms / 12_000).
+        let mut idle_counts = Vec::new();
+        for cycles in [10u64, 20, 40] {
+            let window = 10 * u64::from(mtu);
+            let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+            let mut now = t0;
+            // Spend initial burst.
+            for _ in 0..INITIAL_UNPACED_BURST {
+                assert_eq!(
+                    pacer.delay(initial_rtt, u64::from(mtu), mtu, window, now),
+                    None
+                );
+                pacer.on_transmit(mtu);
+            }
+            let mut post_idle_unpaced = 0u64;
+            for _ in 0..cycles {
+                now += Duration::from_secs(1);
+                let mut sent_this_cycle = 0u64;
+                while pacer
+                    .delay(initial_rtt, u64::from(mtu), mtu, window, now)
+                    .is_none()
+                {
+                    pacer.on_transmit(mtu);
+                    sent_this_cycle += 1;
+                    assert!(sent_this_cycle <= 2);
+                }
+                assert_eq!(sent_this_cycle, 1);
+                post_idle_unpaced += sent_this_cycle;
+            }
+            assert_eq!(post_idle_unpaced, cycles);
+            idle_counts.push((cycles, post_idle_unpaced));
+        }
+
+        // 4. Repeated NAT-rebinding migrations (n = 4, 8, 16): from_previous never refills burst.
+        let mut migration_counts = Vec::new();
+        for migrations in [4u64, 8, 16] {
+            let window = 10 * u64::from(mtu);
+            let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+            for _ in 0..INITIAL_UNPACED_BURST {
+                assert_eq!(
+                    pacer.delay(initial_rtt, u64::from(mtu), mtu, window, t0),
+                    None
+                );
+                pacer.on_transmit(mtu);
+            }
+            let mut total_unpaced = 0u64;
+            let mut now = t0;
+            for _ in 0..migrations {
+                now += Duration::from_millis(50);
+                pacer = Pacer::from_previous(initial_rtt, window, mtu, &pacer, now);
+                assert_eq!(pacer.burst_tokens, 0);
+                let mut sent = 0u64;
+                while pacer
+                    .delay(initial_rtt, u64::from(mtu), mtu, window, now)
+                    .is_none()
+                {
+                    pacer.on_transmit(mtu);
+                    sent += 1;
+                    assert!(sent <= 2);
+                }
+                assert_eq!(sent, 1);
+                total_unpaced += sent;
+            }
+            assert_eq!(total_unpaced, migrations);
+            migration_counts.push((migrations, total_unpaced));
+        }
+
+        println!(
+            "scaling_audit within={within_wakeups:?} beyond={beyond_wakeups:?} idle={idle_counts:?} migrations={migration_counts:?}"
+        );
     }
 }
 

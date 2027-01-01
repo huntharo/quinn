@@ -7323,3 +7323,343 @@ fn server_initial_burst_respects_anti_amplification() {
         3 * client_bytes
     );
 }
+
+#[test]
+fn initial_burst_deterministic_simulation() {
+    use congestion::{BbrConfig, BbrVersion, CubicConfig, ModelBbrConfig, NewRenoConfig};
+    use rand::{RngExt, SeedableRng};
+    use rand_pcg::Pcg32;
+    use rustls::NamedGroup;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Scenario {
+        SplitHelloDropSecondInitial,
+        ZeroRttWithDropsAndEcn,
+        SplitHelloCorruptAndValidRetry,
+        RateLimitedSplitHelloRetry,
+        LargeServerCertAntiAmplificationWithDrop,
+    }
+
+    type CcBuilder = fn(u64) -> Arc<dyn congestion::ControllerFactory + Send + Sync>;
+    let controllers: [(&str, CcBuilder); 4] = [
+        ("Cubic", |_| Arc::new(CubicConfig::default())),
+        ("ModelBbrV2", |seed| {
+            let mut c = ModelBbrConfig::new(BbrVersion::V2);
+            c.simulation_seed(seed);
+            Arc::new(c)
+        }),
+        ("LegacyBbr", |seed| {
+            let mut c = BbrConfig::default();
+            c.test_seed = Some(seed);
+            Arc::new(c)
+        }),
+        ("NewReno", |_| Arc::new(NewRenoConfig::default())),
+    ];
+
+    let scenarios = [
+        Scenario::SplitHelloDropSecondInitial,
+        Scenario::ZeroRttWithDropsAndEcn,
+        Scenario::SplitHelloCorruptAndValidRetry,
+        Scenario::RateLimitedSplitHelloRetry,
+        Scenario::LargeServerCertAntiAmplificationWithDrop,
+    ];
+
+    let extra_seeds: u64 = std::env::var("QUINN_SIM_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+
+    let make_split_alpn = || {
+        let mut protocols = vec![b"test".to_vec()];
+        if default_provider().kx_groups[0].name() != NamedGroup::X25519MLKEM768 {
+            protocols.extend((0..6).map(|i| vec![i; 200]));
+        }
+        protocols
+    };
+
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let leaf = CertificateDer::from(cert_key.cert);
+    let large_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        cert_key.signing_key.serialize_der(),
+    ));
+    let mut large_chain = vec![leaf.clone()];
+    for _ in 0..6 {
+        large_chain.push(leaf.clone());
+    }
+
+    for (cc_idx, (cc_name, make_cc)) in controllers.iter().enumerate() {
+        for (sc_idx, &scenario) in scenarios.iter().enumerate() {
+            for iter in 0..extra_seeds {
+                let seed = 10_000 + (cc_idx as u64) * 100 + (sc_idx as u64) * 10 + iter;
+                let mut rng = Pcg32::seed_from_u64(seed);
+                let rtt_ms = 10 + rng.random_range(0..=70);
+                let one_way = Duration::from_millis(rtt_ms / 2);
+
+                let (server_cfg, mut client_cfg) =
+                    if matches!(scenario, Scenario::LargeServerCertAntiAmplificationWithDrop) {
+                        let mut server_tls =
+                            rustls::ServerConfig::builder_with_provider(default_provider().into())
+                                .with_protocol_versions(&[&rustls::version::TLS13])
+                                .unwrap()
+                                .with_no_client_auth()
+                                .with_single_cert(large_chain.clone(), large_key.clone_key())
+                                .unwrap();
+                        server_tls.alpn_protocols = vec![b"test".to_vec()];
+                        let mut sc = ServerConfig::with_crypto(Arc::new(
+                            QuicServerConfig::try_from(server_tls).unwrap(),
+                        ));
+                        let mut st = TransportConfig::default();
+                        st.congestion_controller_factory(make_cc(seed));
+                        sc.transport_config(Arc::new(st));
+
+                        let mut roots = RootCertStore::empty();
+                        roots.add(leaf.clone()).unwrap();
+                        let mut client_tls =
+                            rustls::ClientConfig::builder_with_provider(default_provider().into())
+                                .with_protocol_versions(&[&rustls::version::TLS13])
+                                .unwrap()
+                                .with_root_certificates(roots)
+                                .with_no_client_auth();
+                        client_tls.alpn_protocols = make_split_alpn();
+                        let cc = ClientConfig::new(Arc::new(
+                            crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+                        ));
+                        (sc, cc)
+                    } else {
+                        let mut sc =
+                            ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![
+                                b"test".to_vec(),
+                            ])));
+                        let mut st = TransportConfig::default();
+                        st.congestion_controller_factory(make_cc(seed));
+                        sc.transport_config(Arc::new(st));
+                        let cc =
+                            ClientConfig::new(Arc::new(client_crypto_with_alpn(make_split_alpn())));
+                        (sc, cc)
+                    };
+
+                let rate_cap =
+                    matches!(scenario, Scenario::RateLimitedSplitHelloRetry).then_some(24_000u64);
+                {
+                    let ct = Arc::get_mut(&mut client_cfg.transport).unwrap();
+                    ct.congestion_controller_factory(make_cc(seed));
+                    if let Some(cap) = rate_cap {
+                        ct.max_outgoing_bytes_per_second(Some(cap));
+                    }
+                }
+
+                let mut pair = Pair::new(Default::default(), server_cfg);
+                pair.latency = one_way;
+
+                // Prime a TLS session ticket for the 0-RTT scenario.
+                if matches!(scenario, Scenario::ZeroRttWithDropsAndEcn) {
+                    let (c0, _) = pair.connect_with(client_cfg.clone());
+                    let now = pair.time;
+                    pair.client_conn_mut(c0).close(now, VarInt(0), Bytes::new());
+                    pair.drive();
+                }
+
+                if matches!(
+                    scenario,
+                    Scenario::SplitHelloCorruptAndValidRetry | Scenario::RateLimitedSplitHelloRetry
+                ) {
+                    pair.server.handle_incoming = Box::new(validate_incoming);
+                }
+
+                let start = pair.time;
+                let ch = pair.begin_connect(client_cfg);
+                let mut stream = None;
+                let payload = vec![0x3c; 32 * 1024];
+                if matches!(scenario, Scenario::ZeroRttWithDropsAndEcn) {
+                    assert!(pair.client_conn_mut(ch).has_0rtt());
+                    let s = pair.client_streams(ch).open(Dir::Uni).unwrap();
+                    assert_eq!(pair.client_send(ch, s).write(&payload), Ok(payload.len()));
+                    pair.client_send(ch, s).finish().unwrap();
+                    stream = Some(s);
+                }
+
+                let mut client_tx_idx = 0usize;
+                let mut server_tx_idx = 0usize;
+                let mut server_bytes_before_client_handshake = 0usize;
+                let mut client_bytes_delivered_to_server = 0usize;
+                let mut sh: Option<ConnectionHandle> = None;
+                let mut received = 0usize;
+                let mut stream_done = false;
+                let mut opened_1rtt = false;
+                let mut injected_corrupt_retry = false;
+                let mut first_tx_time = None;
+                let mut second_tx_time = None;
+                let mut steps = 0usize;
+
+                while steps < 20_000 {
+                    steps += 1;
+                    assert!(
+                        pair.time - start < Duration::from_secs(30),
+                        "{cc_name} {scenario:?} seed={seed} timed out"
+                    );
+
+                    // Deliver due inbound packets and drive client.
+                    pair.client.drive(pair.time, pair.server.addr);
+                    for (packet, buf) in pair.client.outbound.drain(..) {
+                        if packet.destination != pair.server.addr {
+                            continue;
+                        }
+                        client_tx_idx += 1;
+                        if client_tx_idx == 1 {
+                            first_tx_time = Some(pair.time);
+                        } else if client_tx_idx == 2 {
+                            second_tx_time = Some(pair.time);
+                        }
+
+                        // Inject faults at credible seams.
+                        if matches!(scenario, Scenario::SplitHelloDropSecondInitial)
+                            && client_tx_idx == 2
+                        {
+                            continue;
+                        }
+                        if matches!(scenario, Scenario::ZeroRttWithDropsAndEcn)
+                            && client_tx_idx == 4
+                        {
+                            continue;
+                        }
+                        let jitter = Duration::from_millis(rng.random_range(0..=4));
+                        let ecn = if matches!(scenario, Scenario::ZeroRttWithDropsAndEcn)
+                            && client_tx_idx == 3
+                            && packet.ecn.is_some()
+                        {
+                            Some(EcnCodepoint::Ce)
+                        } else {
+                            packet.ecn
+                        };
+                        client_bytes_delivered_to_server += buf.len();
+                        pair.server.inbound.push_back((
+                            pair.time + one_way + jitter,
+                            ecn,
+                            buf.as_ref().into(),
+                        ));
+                    }
+
+                    // Drive server and check anti-amplification before validation.
+                    pair.server.drive(pair.time, pair.client.addr);
+                    if sh.is_none() {
+                        sh = pair.server.connections.keys().next().copied();
+                    }
+                    let server_validated =
+                        sh.is_some_and(|s| !pair.server_conn_mut(s).is_handshaking());
+                    for (packet, buf) in pair.server.outbound.drain(..) {
+                        if packet.destination != pair.client.addr {
+                            continue;
+                        }
+                        server_tx_idx += 1;
+                        if !server_validated {
+                            server_bytes_before_client_handshake += buf.len();
+                        }
+                        if matches!(scenario, Scenario::LargeServerCertAntiAmplificationWithDrop)
+                            && server_tx_idx == 2
+                        {
+                            continue;
+                        }
+                        if matches!(scenario, Scenario::SplitHelloCorruptAndValidRetry)
+                            && !injected_corrupt_retry
+                            && server_tx_idx == 1
+                        {
+                            injected_corrupt_retry = true;
+                            let mut corrupt = buf.to_vec();
+                            *corrupt.last_mut().unwrap() ^= 1;
+                            pair.client.inbound.push_back((
+                                pair.time + one_way,
+                                packet.ecn,
+                                corrupt.as_slice().into(),
+                            ));
+                        }
+                        let jitter = Duration::from_millis(rng.random_range(0..=4));
+                        pair.client.inbound.push_back((
+                            pair.time + one_way + jitter,
+                            packet.ecn,
+                            buf.as_ref().into(),
+                        ));
+                    }
+
+                    pair.client
+                        .inbound
+                        .make_contiguous()
+                        .sort_by_key(|(at, _, _)| *at);
+                    pair.server
+                        .inbound
+                        .make_contiguous()
+                        .sort_by_key(|(at, _, _)| *at);
+
+                    // Once connected (for non-0RTT scenarios), send 32 KiB on a 1-RTT stream.
+                    if !opened_1rtt
+                        && stream.is_none()
+                        && !pair.client_conn_mut(ch).is_handshaking()
+                    {
+                        opened_1rtt = true;
+                        let s = pair.client_streams(ch).open(Dir::Uni).unwrap();
+                        assert_eq!(pair.client_send(ch, s).write(&payload), Ok(payload.len()));
+                        pair.client_send(ch, s).finish().unwrap();
+                        stream = Some(s);
+                    }
+
+                    // Drain stream on server.
+                    if let (Some(s_conn), Some(sid)) = (sh, stream)
+                        && !stream_done
+                        && let Ok(mut chunks) = pair.server_recv(s_conn, sid).read(true)
+                    {
+                        loop {
+                            match chunks.next(usize::MAX) {
+                                Ok(Some(chunk)) => received += chunk.bytes.len(),
+                                Ok(None) => {
+                                    stream_done = true;
+                                    break;
+                                }
+                                Err(ReadError::Blocked) => break,
+                                Err(e) => panic!("{cc_name} {scenario:?} seed={seed}: {e:?}"),
+                            }
+                        }
+                    }
+
+                    if stream_done
+                        && !pair.client_conn_mut(ch).is_handshaking()
+                        && sh.is_some_and(|s| !pair.server_conn_mut(s).is_handshaking())
+                    {
+                        break;
+                    }
+
+                    let next = match (pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (Some(a), None) | (None, Some(a)) => a,
+                        (None, None) => break,
+                    };
+                    pair.time = pair.time.max(next);
+                }
+
+                // Verify scenario-specific invariants and convergence.
+                assert!(
+                    stream_done && received == payload.len(),
+                    "{cc_name} {scenario:?} seed={seed}: did not converge (received={received}/{}, steps={steps})",
+                    payload.len()
+                );
+                if matches!(scenario, Scenario::RateLimitedSplitHelloRetry) {
+                    let dt = second_tx_time.unwrap() - first_tx_time.unwrap();
+                    assert!(
+                        dt >= Duration::from_millis(45),
+                        "{cc_name} {scenario:?} seed={seed}: rate cap violated (dt={dt:?})"
+                    );
+                } else {
+                    assert_eq!(
+                        second_tx_time, first_tx_time,
+                        "{cc_name} {scenario:?} seed={seed}: initial burst should send first two datagrams together"
+                    );
+                }
+                if matches!(scenario, Scenario::LargeServerCertAntiAmplificationWithDrop) {
+                    assert!(
+                        server_bytes_before_client_handshake
+                            <= 3 * client_bytes_delivered_to_server + 2400,
+                        "{cc_name} seed={seed}: anti-amplification exceeded ({server_bytes_before_client_handshake} vs 3*{client_bytes_delivered_to_server})"
+                    );
+                }
+            }
+        }
+    }
+}
