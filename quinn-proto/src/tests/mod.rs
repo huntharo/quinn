@@ -7143,3 +7143,183 @@ fn bbr_resume_deterministic_simulation() {
         }
     }
 }
+
+#[test]
+fn split_client_hello_handshake_latency_across_rtts() {
+    use congestion::{BbrVersion, CubicConfig, ModelBbrConfig, NewRenoConfig};
+    use rustls::NamedGroup;
+
+    let make_split_client = |factory: Arc<dyn congestion::ControllerFactory + Send + Sync>| {
+        let mut protocols = vec![b"test".to_vec()];
+        if default_provider().kx_groups[0].name() != NamedGroup::X25519MLKEM768 {
+            protocols.extend((0..6).map(|i| vec![i; 200]));
+        }
+        let mut cfg = ClientConfig::new(Arc::new(client_crypto_with_alpn(protocols)));
+        Arc::get_mut(&mut cfg.transport)
+            .unwrap()
+            .congestion_controller_factory(factory);
+        cfg
+    };
+
+    type CcFactory = fn() -> Arc<dyn congestion::ControllerFactory + Send + Sync>;
+    let controllers: [(&str, CcFactory); 3] = [
+        ("Cubic", || Arc::new(CubicConfig::default())),
+        ("ModelBbrV2", || {
+            Arc::new(ModelBbrConfig::new(BbrVersion::V2))
+        }),
+        ("NewReno", || Arc::new(NewRenoConfig::default())),
+    ];
+
+    for (cc_name, make_cc) in controllers {
+        for rtt_ms in [1u64, 2, 5, 10, 20, 25, 30, 50, 100] {
+            let rtt = Duration::from_millis(rtt_ms);
+            let mut server = ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![
+                b"test".to_vec(),
+            ])));
+            let mut server_transport = TransportConfig::default();
+            server_transport.congestion_controller_factory(make_cc());
+            server.transport_config(Arc::new(server_transport));
+
+            let mut pair = Pair::new(Default::default(), server);
+            pair.latency = rtt / 2;
+            let start = pair.time;
+            let ch = pair.begin_connect(make_split_client(make_cc()));
+
+            // Both Initial fragments must leave immediately at t = 0 without pacing delay.
+            pair.drive_client();
+            let initial_flight = pair.server.inbound.len();
+            assert_eq!(
+                initial_flight, 2,
+                "{cc_name} rtt={rtt_ms}ms: expected 2 Initial datagrams in initial burst"
+            );
+            for (arrival, _, _) in &pair.server.inbound {
+                assert_eq!(*arrival, start + pair.latency);
+            }
+
+            let mut client_hs = None;
+            let mut server_hs = None;
+            let mut sh = None;
+            for _ in 0..1000 {
+                let next = match (pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => break,
+                };
+                pair.time = pair.time.max(next);
+                pair.drive_client();
+                pair.drive_server();
+                if sh.is_none() {
+                    sh = pair.server.connections.keys().next().copied();
+                }
+                if client_hs.is_none() && !pair.client_conn_mut(ch).is_handshaking() {
+                    client_hs = Some(pair.time - start);
+                }
+                if let Some(s) = sh
+                    && server_hs.is_none()
+                    && !pair.server_conn_mut(s).is_handshaking()
+                {
+                    server_hs = Some(pair.time - start);
+                }
+                if client_hs.is_some() && server_hs.is_some() {
+                    break;
+                }
+            }
+            let client_hs = client_hs.expect("client handshake did not complete");
+            let server_hs = server_hs.expect("server handshake did not complete");
+            assert_eq!(client_hs, rtt, "{cc_name} rtt={rtt_ms}ms");
+            assert_eq!(server_hs, rtt + pair.latency, "{cc_name} rtt={rtt_ms}ms");
+        }
+    }
+}
+
+#[test]
+fn initial_0rtt_flight_unpaced_with_default_initial_rtt() {
+    let mut pair = Pair::default();
+    let config = client_config();
+    let (client_ch, _) = pair.connect_with(config.clone());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive();
+
+    // Default initial_rtt (333ms) must still transmit Initial + 0-RTT up to IW without pacing.
+    let start = pair.time;
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    let payload = vec![0xab; 8 * 1024];
+    assert_eq!(
+        pair.client_send(client_ch, stream).write(&payload),
+        Ok(payload.len())
+    );
+    pair.client_send(client_ch, stream).finish().unwrap();
+    pair.drive_client();
+
+    assert!(
+        pair.server.inbound.len() >= 8,
+        "expected full Initial + 0-RTT flight immediately, got {} datagrams",
+        pair.server.inbound.len()
+    );
+    for (arrival, _, _) in &pair.server.inbound {
+        assert_eq!(*arrival, start + pair.latency);
+    }
+}
+
+#[test]
+fn server_initial_burst_respects_anti_amplification() {
+    // Build a multi-cert chain (> 4 KiB) so the server's initial handshake flight
+    // exceeds the 3x anti-amplification budget (3 * 1200 = 3600 bytes) for a single
+    // 1200-byte ClientHello, while still well within INITIAL_UNPACED_BURST (10 MTUs).
+    let cert_key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let leaf = CertificateDer::from(cert_key.cert);
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        cert_key.signing_key.serialize_der(),
+    ));
+    let mut chain = vec![leaf.clone()];
+    for _ in 0..8 {
+        chain.push(leaf.clone());
+    }
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"test".to_vec()];
+    let server_cfg =
+        ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap()));
+
+    let mut roots = RootCertStore::empty();
+    roots.add(leaf).unwrap();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"test".to_vec()];
+    let client_cfg = ClientConfig::new(Arc::new(
+        crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+    ));
+
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    pair.latency = Duration::from_millis(25);
+    let start = pair.time;
+    let _ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    let client_bytes: usize = pair.server.inbound.iter().map(|(_, _, b)| b.len()).sum();
+    // Single or split ClientHello: server anti-amplification budget is 3 * client_bytes.
+    pair.time = start + pair.latency;
+    pair.drive_server();
+    let server_bytes: usize = pair.client.inbound.iter().map(|(_, _, b)| b.len()).sum();
+    // All permitted initial datagrams leave together (unpaced), while anti-amplification
+    // caps total bytes sent before client validation (allowing the last started MTU per #1082).
+    assert!(pair.client.inbound.len() >= 3);
+    for (arrival, _, _) in &pair.client.inbound {
+        assert_eq!(*arrival, start + 2 * pair.latency);
+    }
+    assert!(
+        server_bytes <= 3 * client_bytes + 1200,
+        "server sent {server_bytes} bytes for {client_bytes}-byte ClientHello (3x limit = {})",
+        3 * client_bytes
+    );
+}

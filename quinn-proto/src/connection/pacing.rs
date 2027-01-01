@@ -20,6 +20,7 @@ pub(super) struct Pacer {
     rate_waiting: bool,
     draining_catch_up: bool,
     tokens: u64,
+    burst_tokens: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
 }
@@ -35,6 +36,11 @@ impl Pacer {
     ) -> Self {
         let window = rate_limited_window(smoothed_rtt, window, max_bytes_per_second);
         let capacity = optimal_capacity(smoothed_rtt, window, mtu);
+        let burst_tokens = if max_bytes_per_second.is_none() {
+            window.min(INITIAL_UNPACED_BURST.saturating_mul(u64::from(mtu)))
+        } else {
+            0
+        };
         Self {
             capacity,
             last_window: window,
@@ -43,9 +49,24 @@ impl Pacer {
             rate_waiting: false,
             draining_catch_up: false,
             tokens: capacity,
+            burst_tokens,
             max_bytes_per_second,
             prev: now,
         }
+    }
+
+    /// Obtains a [`Pacer`] for a migrated path sharing prior congestion state,
+    /// carrying forward any remaining initial burst budget without refilling it.
+    pub(super) fn from_previous(
+        smoothed_rtt: Duration,
+        window: u64,
+        mtu: u16,
+        prev: &Self,
+        now: Instant,
+    ) -> Self {
+        let mut fresh = Self::new(smoothed_rtt, window, mtu, prev.max_bytes_per_second, now);
+        fresh.burst_tokens = fresh.burst_tokens.min(prev.burst_tokens);
+        fresh
     }
 
     pub(super) fn reset_for_retry(
@@ -68,14 +89,21 @@ impl Pacer {
         *self = fresh;
     }
 
-    /// Obtains the `max_bytes_per_second` used when this [`Pacer`] was constructed.
-    pub(crate) fn max_bytes_per_second(&self) -> Option<u64> {
-        self.max_bytes_per_second
-    }
-
     /// Record that a packet has been transmitted.
     pub(super) fn on_transmit(&mut self, packet_length: u16) {
-        self.tokens = self.tokens.saturating_sub(packet_length.into())
+        let packet_length = u64::from(packet_length);
+        self.tokens = self.tokens.saturating_sub(packet_length);
+        self.burst_tokens = self.burst_tokens.saturating_sub(packet_length);
+    }
+
+    /// Disable any remaining initial unpaced burst after loss or ECN congestion.
+    pub(super) fn on_congestion_event(&mut self) {
+        self.burst_tokens = 0;
+    }
+
+    /// Disable any remaining initial unpaced burst once a real RTT sample is available.
+    pub(super) fn on_rtt_sample(&mut self) {
+        self.burst_tokens = 0;
     }
 
     /// Pace directly at the model's rate. Refill even when tokens remain,
@@ -89,6 +117,7 @@ impl Pacer {
         min_rtt: Duration,
         now: Instant,
     ) -> Option<Instant> {
+        self.burst_tokens = 0;
         let rate = requested
             .min(self.max_bytes_per_second.unwrap_or(u64::MAX))
             .max(1);
@@ -174,9 +203,20 @@ impl Pacer {
             self.last_mtu = mtu;
             self.last_rtt = smoothed_rtt;
         }
+        self.burst_tokens = self
+            .burst_tokens
+            .min(window)
+            .min(INITIAL_UNPACED_BURST.saturating_mul(u64::from(mtu)));
 
         // if we can already send a packet, there is no need for delay
         if self.tokens >= bytes_to_send {
+            return None;
+        }
+
+        // Allow the initial flight to burst without pacing until exhausted or
+        // cleared by congestion.
+        if self.burst_tokens >= bytes_to_send {
+            self.prev = self.prev.max(now);
             return None;
         }
 
@@ -287,6 +327,10 @@ const MAX_BURST_INTERVAL: Duration = Duration::from_millis(10);
 /// Minimum number of datagrams to batch together, so long as we won't have to wait for more than
 /// [`MAX_BURST_INTERVAL`]
 const MIN_BURST_SIZE: u64 = 10;
+
+/// Maximum number of full-MTU datagrams permitted to send unpaced in the initial flight
+/// when no explicit outgoing byte rate limit is configured.
+const INITIAL_UNPACED_BURST: u64 = 10;
 
 /// Creating 256 packets took 1ms in a benchmark, so larger bursts don't make sense.
 const MAX_BURST_SIZE: u64 = 256;
@@ -497,9 +541,10 @@ mod tests {
             let window = packets * u64::from(mtu);
             let t0 = Instant::now();
             let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
-            // Spend the single initial packet allowed under 333ms RTT.
+            // Spend the initial packet and clear the unmeasured burst on the RTT sample.
             assert_eq!(pacer.delay(initial_rtt, mtu.into(), mtu, window, t0), None);
             pacer.on_transmit(mtu);
+            pacer.on_rtt_sample();
 
             // One RTT (1ms) later, RTT estimate updates to 1ms while window is unchanged.
             let mut now = t0 + low_rtt;
@@ -515,6 +560,43 @@ mod tests {
             assert!(
                 wakeups <= 1,
                 "expected O(1) pacing wakeups for {packets} packets after RTT drop, got {wakeups}"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_unpaced_burst_respects_window_and_limit() {
+        let initial_rtt = Duration::from_millis(333);
+        let mtu = 1200u16;
+        let t0 = Instant::now();
+
+        for (window, expected_packets) in [
+            (4 * u64::from(mtu), 4),
+            (10 * u64::from(mtu), INITIAL_UNPACED_BURST),
+            (20 * u64::from(mtu), INITIAL_UNPACED_BURST),
+        ] {
+            let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+            // Sit idle before sending the initial flight; idle time prior to
+            // the burst must not grant extra packets after the burst completes.
+            let send_time = t0 + Duration::from_millis(100);
+            for i in 0..expected_packets {
+                assert_eq!(
+                    pacer.delay(initial_rtt, u64::from(mtu), mtu, window, send_time),
+                    None,
+                    "packet {i} of {expected_packets} (window={window}) should send unpaced"
+                );
+                pacer.on_transmit(mtu);
+            }
+            let next = pacer
+                .delay(initial_rtt, u64::from(mtu), mtu, window, send_time)
+                .expect("packet after initial burst must be paced");
+            let expected_delay = Duration::from_nanos(
+                (initial_rtt.as_nanos() * u128::from(mtu) / u128::from(window) * 4 / 5) as u64,
+            );
+            assert!(
+                next.duration_since(send_time).abs_diff(expected_delay) < Duration::from_micros(1),
+                "expected ≈ {expected_delay:?}, got {:?}",
+                next.duration_since(send_time)
             );
         }
     }
@@ -546,6 +628,208 @@ mod tests {
                 let expected = optimal_capacity(rtt, window, mtu);
                 proptest::prop_assert_eq!(pacer.capacity, expected);
                 proptest::prop_assert!(pacer.tokens <= pacer.capacity);
+            }
+        }
+    }
+
+    #[test]
+    fn initial_unpaced_burst_gso_untracked_bytes() {
+        let initial_rtt = Duration::from_millis(333);
+        let mtu = 1200u16;
+        let window = 10 * u64::from(mtu);
+        let t0 = Instant::now();
+        let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+
+        // First datagram checks 1 MTU; each subsequent datagram in a GSO batch
+        // checks 2 MTUs (untracked predecessor + new segment) before finishing
+        // the predecessor.
+        assert_eq!(
+            pacer.delay(initial_rtt, u64::from(mtu), mtu, window, t0),
+            None
+        );
+        for _ in 1..INITIAL_UNPACED_BURST {
+            assert_eq!(
+                pacer.delay(initial_rtt, 2 * u64::from(mtu), mtu, window, t0),
+                None
+            );
+            pacer.on_transmit(mtu);
+        }
+        assert!(
+            pacer
+                .delay(initial_rtt, 2 * u64::from(mtu), mtu, window, t0)
+                .is_some()
+        );
+        pacer.on_transmit(mtu);
+        assert_eq!(pacer.burst_tokens, 0);
+    }
+
+    #[test]
+    fn initial_unpaced_burst_disabled_when_rate_limited() {
+        let initial_rtt = Duration::from_millis(333);
+        let mtu = 1200u16;
+        let window = 10 * u64::from(mtu);
+        let t0 = Instant::now();
+
+        let mut pacer = Pacer::new(initial_rtt, window, mtu, Some(12_000), t0);
+        assert_eq!(pacer.burst_tokens, 0);
+        assert_eq!(
+            pacer.delay(initial_rtt, u64::from(mtu), mtu, window, t0),
+            None
+        );
+        pacer.on_transmit(mtu);
+        let delay = pacer
+            .delay(initial_rtt, u64::from(mtu), mtu, window, t0)
+            .expect("rate-limited pacer must delay second datagram")
+            .duration_since(t0);
+        assert!(
+            delay.abs_diff(Duration::from_millis(100)) < Duration::from_millis(1),
+            "expected ≈ 100ms, got {delay:?}"
+        );
+    }
+
+    #[test]
+    fn initial_unpaced_burst_cleared_on_congestion_rtt_and_not_refilled_after_idle() {
+        let initial_rtt = Duration::from_millis(333);
+        let mtu = 1200u16;
+        let window = 10 * u64::from(mtu);
+        let t0 = Instant::now();
+
+        // Cleared on congestion event.
+        let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+        for _ in 0..2 {
+            assert_eq!(
+                pacer.delay(initial_rtt, u64::from(mtu), mtu, window, t0),
+                None
+            );
+            pacer.on_transmit(mtu);
+        }
+        pacer.on_congestion_event();
+        assert_eq!(pacer.burst_tokens, 0);
+        assert!(
+            pacer
+                .delay(initial_rtt, u64::from(mtu), mtu, window, t0)
+                .is_some()
+        );
+
+        // Cleared on first real RTT sample.
+        let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+        for _ in 0..2 {
+            assert_eq!(
+                pacer.delay(initial_rtt, u64::from(mtu), mtu, window, t0),
+                None
+            );
+            pacer.on_transmit(mtu);
+        }
+        pacer.on_rtt_sample();
+        assert_eq!(pacer.burst_tokens, 0);
+        assert!(
+            pacer
+                .delay(initial_rtt, u64::from(mtu), mtu, window, t0)
+                .is_some()
+        );
+
+        // Not refilled after quiescence (initial-only).
+        let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+        for _ in 0..INITIAL_UNPACED_BURST {
+            assert_eq!(
+                pacer.delay(initial_rtt, u64::from(mtu), mtu, window, t0),
+                None
+            );
+            pacer.on_transmit(mtu);
+        }
+        let after_idle = t0 + Duration::from_secs(10);
+        assert_eq!(
+            pacer.delay(initial_rtt, u64::from(mtu), mtu, window, after_idle),
+            None
+        );
+        pacer.on_transmit(mtu);
+        assert!(
+            pacer
+                .delay(initial_rtt, u64::from(mtu), mtu, window, after_idle)
+                .is_some(),
+            "quiescence must not refill initial burst tokens"
+        );
+    }
+
+    #[test]
+    fn initial_unpaced_burst_clamps_and_from_previous_preserves_remaining() {
+        let initial_rtt = Duration::from_millis(333);
+        let mtu = 1200u16;
+        let window = 10 * u64::from(mtu);
+        let t0 = Instant::now();
+
+        let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+        pacer.on_transmit(mtu);
+        assert_eq!(pacer.burst_tokens, 9 * u64::from(mtu));
+        // Shrinking window clamps remaining burst tokens.
+        assert_eq!(
+            pacer.delay(initial_rtt, u64::from(mtu), mtu, 3 * u64::from(mtu), t0),
+            None
+        );
+        assert_eq!(pacer.burst_tokens, 3 * u64::from(mtu));
+
+        // Migration sharing prior path state never grants a fresh burst.
+        let migrated = Pacer::from_previous(initial_rtt, window, mtu, &pacer, t0);
+        assert_eq!(migrated.burst_tokens, 3 * u64::from(mtu));
+
+        pacer.on_congestion_event();
+        let migrated_after_loss = Pacer::from_previous(initial_rtt, window, mtu, &pacer, t0);
+        assert_eq!(migrated_after_loss.burst_tokens, 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    proptest::proptest! {
+        #[test]
+        fn burst_tokens_invariants_hold_under_arbitrary_operations(
+            rate_limited in proptest::bool::ANY,
+            ops in proptest::collection::vec(
+                (0u8..6, 1u64..=100_000, 500u16..=1500, 1_200u64..=120_000, 0u64..=50_000),
+                1..60
+            )
+        ) {
+            let mut now = Instant::now();
+            let limit = rate_limited.then_some(50_000u64);
+            let mut pacer = Pacer::new(Duration::from_millis(333), 12_000, 1200, limit, now);
+            let mut prev_burst = pacer.burst_tokens;
+            if rate_limited {
+                proptest::prop_assert_eq!(pacer.burst_tokens, 0);
+            }
+            for (op, rtt_us, mtu, window, dt_us) in ops {
+                now += Duration::from_micros(dt_us);
+                let rtt = Duration::from_micros(rtt_us);
+                match op {
+                    0 => {
+                        let _ = pacer.delay(rtt, u64::from(mtu), mtu, window, now);
+                        proptest::prop_assert!(pacer.burst_tokens <= prev_burst);
+                        proptest::prop_assert!(pacer.burst_tokens <= window);
+                        proptest::prop_assert!(
+                            pacer.burst_tokens <= INITIAL_UNPACED_BURST * u64::from(mtu)
+                        );
+                    }
+                    1 => {
+                        pacer.on_transmit(mtu);
+                        proptest::prop_assert!(pacer.burst_tokens <= prev_burst);
+                    }
+                    2 => {
+                        pacer.on_congestion_event();
+                        proptest::prop_assert_eq!(pacer.burst_tokens, 0);
+                    }
+                    3 => {
+                        pacer.on_rtt_sample();
+                        proptest::prop_assert_eq!(pacer.burst_tokens, 0);
+                    }
+                    4 => {
+                        let _ = pacer.delay_at_rate(1_200_000, u64::from(mtu), mtu, rtt, now);
+                        proptest::prop_assert_eq!(pacer.burst_tokens, 0);
+                    }
+                    _ => {
+                        pacer.reset_for_retry(rtt, window, mtu, now, now);
+                    }
+                }
+                if rate_limited {
+                    proptest::prop_assert_eq!(pacer.burst_tokens, 0);
+                }
+                prev_burst = pacer.burst_tokens;
             }
         }
     }
@@ -716,6 +1000,25 @@ mod controller_rate_tests {
             assert!(next > idle);
             assert!(next <= idle + Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn delay_at_rate_clears_initial_burst() {
+        let t = Instant::now();
+        let rtt = Duration::from_millis(333);
+        let mtu = 1200u16;
+        let window = 12_000u64;
+        let mut p = Pacer::new(rtt, window, mtu, None, t);
+        assert_eq!(p.burst_tokens, window);
+        assert_eq!(p.delay_at_rate(1_200_000, mtu.into(), mtu, rtt, t), None);
+        assert_eq!(p.burst_tokens, 0);
+        p.on_transmit(mtu);
+        assert!(
+            p.delay_at_rate(1_200_000, mtu.into(), mtu, rtt, t)
+                .is_some()
+        );
+        // Returning to window-based pacing must not re-enable the initial burst.
+        assert!(p.delay(rtt, mtu.into(), mtu, window, t).is_some());
     }
 
     #[test]

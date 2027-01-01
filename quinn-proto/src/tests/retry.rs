@@ -23,7 +23,7 @@ fn retry_restarts_split_client_hello() {
         let retry = pair.time;
         pair.drive_client();
 
-        // Both datagrams leave on receipt of Retry, despite the old pacing deadline.
+        // Both datagrams leave immediately on receipt of Retry.
         assert_eq!(pair.server.inbound.len(), 2);
         for (arrival, _, datagram) in &pair.server.inbound {
             assert_eq!(*arrival, retry + pair.latency);
@@ -85,14 +85,9 @@ fn delayed_retry() {
         let start = pair.time - RTT;
         let (_, ecn, retry) = pair.client.inbound.pop_front().unwrap();
 
-        // Send the remainder of the original ClientHello. No usable response yet.
-        pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
-        pair.drive_client();
-        assert_eq!(pair.server.inbound.len(), 1);
         assert_eq!(pair.client_conn_mut(ch).rtt(), INITIAL_RTT);
-        let pto = pair.time + 3 * INITIAL_RTT;
+        let pto = start + 3 * INITIAL_RTT;
         assert_eq!(pair.client_conn_mut(ch).poll_timeout(), Some(pto));
-        pair.server.inbound.clear();
 
         let expected = if after_pto {
             // A Retry after a probe could be in response to either transmission.
@@ -103,7 +98,6 @@ fn delayed_retry() {
             pair.time += RTT;
             INITIAL_RTT
         } else {
-            // The second Initial is not the start of the measurement.
             let delay = Duration::from_millis(200);
             pair.time = start + delay;
             delay
@@ -111,16 +105,33 @@ fn delayed_retry() {
         pair.client.inbound.push_back((pair.time, ecn, retry));
         pair.drive_client();
         assert_eq!(pair.client_conn_mut(ch).rtt(), expected);
-        // Fresh credit for one packet. Normal pacing still applies at this RTT.
-        assert_eq!(pair.server.inbound.len(), 1);
-        pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
-        pair.drive_client();
+        // The retried ClientHello gets a fresh initial unpaced burst even at this RTT.
         assert_eq!(pair.server.inbound.len(), 2);
         assert_eq!(
             pair.client_conn_mut(ch).poll_timeout(),
             Some(pair.time + 3 * expected)
         );
     }
+
+    // When a configured rate cap delays the second Initial, Retry RTT is still
+    // measured from the first Initial.
+    let mut config = split_hello();
+    Arc::get_mut(&mut config.transport)
+        .unwrap()
+        .max_outgoing_bytes_per_second(Some(24_000));
+    let (mut pair, ch) = pending_retry(config, RTT);
+    let start = pair.time - RTT;
+    let (_, ecn, retry) = pair.client.inbound.pop_front().unwrap();
+    pair.time = pair.client_conn_mut(ch).poll_timeout().unwrap();
+    assert!((pair.time - start).abs_diff(Duration::from_millis(50)) < Duration::from_millis(1));
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    pair.server.inbound.clear();
+    let delay = Duration::from_millis(200);
+    pair.time = start + delay;
+    pair.client.inbound.push_back((pair.time, ecn, retry));
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(ch).rtt(), delay);
 }
 
 #[test]
@@ -136,7 +147,7 @@ fn invalid_retry_keeps_original_flight() {
         pair.drive_client();
         assert!(pair.server.inbound.is_empty());
         let conn = pair.client_conn_mut(ch);
-        assert_eq!(conn.bytes_in_flight(), 1200);
+        assert_eq!(conn.bytes_in_flight(), 2400);
         assert_eq!(conn.rtt(), INITIAL_RTT);
         conn.poll_timeout().unwrap() - pair.time
     };
@@ -255,7 +266,7 @@ fn retry_without_elapsed_time() {
     let (mut pair, ch) = pending_retry(config, Duration::ZERO);
     pair.drive_client();
     assert_eq!(pair.client_conn_mut(ch).rtt(), initial);
-    assert_eq!(pair.server.inbound.len(), 1);
+    assert_eq!(pair.server.inbound.len(), 2);
 }
 
 #[test]
@@ -461,10 +472,16 @@ fn pending_retry_after(
     // Connection creation and transmission need not be simultaneous.
     pair.time += delay;
     pair.drive_client();
-    assert_eq!(pair.server.inbound.len(), 1);
+    let sent = pair.server.inbound.len();
+    assert!(
+        matches!(sent, 1 | 2),
+        "unexpected initial flight size {sent}"
+    );
     pair.time += pair.latency;
     pair.drive_server();
-    assert_eq!(pair.client.inbound.len(), 1);
+    assert_eq!(pair.client.inbound.len(), sent);
+    // Keep a single stateless Retry for callers that inspect, delay, or mutate it.
+    pair.client.inbound.truncate(1);
     pair.time += pair.latency;
     (pair, ch)
 }
