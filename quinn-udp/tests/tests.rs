@@ -1077,3 +1077,337 @@ fn apple_connected_socket_rejects_a_different_destination() {
     }
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }
+
+#[cfg(apple)]
+#[test]
+fn apple_connected_socket_model_based_send_recv() {
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        V4,
+        V6,
+        DualStackV4Mapped,
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next() as usize) % n
+        }
+    }
+
+    fn bind_socket(mode: Mode) -> Socket {
+        match mode {
+            Mode::V4 => Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()),
+            Mode::V6 => Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap()),
+            Mode::DualStackV4Mapped => {
+                let s = Socket::new(
+                    socket2::Domain::IPV6,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )
+                .unwrap();
+                s.set_only_v6(false).unwrap();
+                s.bind(&socket2::SockAddr::from(
+                    "[::]:0".parse::<SocketAddr>().unwrap(),
+                ))
+                .unwrap();
+                s
+            }
+        }
+    }
+
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+
+    #[cfg(apple_fast)]
+    let fast_modes: &[(bool, bool)] = &[(false, false), (false, true), (true, false), (true, true)];
+    #[cfg(not(apple_fast))]
+    let fast_modes: &[(bool, bool)] = &[(false, false)];
+
+    for mode in [Mode::V4, Mode::V6, Mode::DualStackV4Mapped] {
+        for connected in [false, true] {
+            for &(tx_fast, rx_fast) in fast_modes {
+                let send = bind_socket(mode);
+                let peer = match mode {
+                    Mode::DualStackV4Mapped => {
+                        Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+                    }
+                    _ => bind_socket(mode),
+                };
+                let other = match mode {
+                    Mode::DualStackV4Mapped => {
+                        Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+                    }
+                    _ => bind_socket(mode),
+                };
+
+                let peer_addr = match mode {
+                    Mode::DualStackV4Mapped => SocketAddr::V6(SocketAddrV6::new(
+                        Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                        peer.local_addr().unwrap().as_socket().unwrap().port(),
+                        0,
+                        0,
+                    )),
+                    _ => peer.local_addr().unwrap().as_socket().unwrap(),
+                };
+                let other_addr = match mode {
+                    Mode::DualStackV4Mapped => SocketAddr::V6(SocketAddrV6::new(
+                        Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                        other.local_addr().unwrap().as_socket().unwrap().port(),
+                        0,
+                        0,
+                    )),
+                    _ => other.local_addr().unwrap().as_socket().unwrap(),
+                };
+                let local_src_ip = match mode {
+                    Mode::V4 => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    Mode::V6 => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                    Mode::DualStackV4Mapped => None,
+                };
+
+                if connected {
+                    send.connect(&socket2::SockAddr::from(peer_addr)).unwrap();
+                    if !matches!(mode, Mode::DualStackV4Mapped) {
+                        peer.connect(&send.local_addr().unwrap()).unwrap();
+                    }
+                }
+
+                let tx = UdpSocketState::new((&send).into()).unwrap();
+                let rx_peer = UdpSocketState::new((&peer).into()).unwrap();
+                let rx_other = UdpSocketState::new((&other).into()).unwrap();
+                #[cfg(apple_fast)]
+                {
+                    if tx_fast {
+                        // SAFETY: macOS/Apple test host with fast-apple-datapath feature.
+                        unsafe { tx.set_apple_fast_path() };
+                    }
+                    if rx_fast {
+                        // SAFETY: macOS/Apple test host with fast-apple-datapath feature.
+                        unsafe { rx_peer.set_apple_fast_path() };
+                        unsafe { rx_other.set_apple_fast_path() };
+                    }
+                }
+                #[cfg(not(apple_fast))]
+                let _ = (tx_fast, rx_fast);
+
+                peer.set_nonblocking(false).unwrap();
+                peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                other.set_nonblocking(false).unwrap();
+                other
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+
+                struct SendOp {
+                    to_peer: bool,
+                    len: usize,
+                    seg: Option<usize>,
+                    ecn: Option<EcnCodepoint>,
+                    use_src: bool,
+                }
+
+                // Always explicitly test empty datagram (matching peer + wrong peer) first,
+                // then randomized operations from the model space.
+                let mut ops = vec![
+                    SendOp {
+                        to_peer: true,
+                        len: 0,
+                        seg: None,
+                        ecn: None,
+                        use_src: false,
+                    },
+                    SendOp {
+                        to_peer: false,
+                        len: 0,
+                        seg: None,
+                        ecn: None,
+                        use_src: false,
+                    },
+                    SendOp {
+                        to_peer: true,
+                        len: 0,
+                        seg: Some(5),
+                        ecn: Some(EcnCodepoint::Ect0),
+                        use_src: true,
+                    },
+                    SendOp {
+                        to_peer: true,
+                        len: 13,
+                        seg: Some(5),
+                        ecn: Some(EcnCodepoint::Ect0),
+                        use_src: true,
+                    },
+                    SendOp {
+                        to_peer: false,
+                        len: 13,
+                        seg: Some(5),
+                        ecn: Some(EcnCodepoint::Ect1),
+                        use_src: false,
+                    },
+                ];
+                for _ in 0..16 {
+                    let to_peer = rng.pick(3) != 0;
+                    let len = [0, 1, 4, 5, 6, 13, 25][rng.pick(7)];
+                    let seg = match rng.pick(6) {
+                        0 => None,
+                        1 => Some(0),
+                        2 => Some(1),
+                        3 => Some(5),
+                        4 => Some(len.max(1)),
+                        _ => Some(len + 4),
+                    };
+                    let ecn = match rng.pick(3) {
+                        0 => None,
+                        1 => Some(EcnCodepoint::Ect0),
+                        _ => Some(EcnCodepoint::Ect1),
+                    };
+                    let use_src = rng.pick(2) == 0;
+                    ops.push(SendOp {
+                        to_peer,
+                        len,
+                        seg,
+                        ecn,
+                        use_src,
+                    });
+                }
+
+                for (step, op) in ops.into_iter().enumerate() {
+                    let SendOp {
+                        to_peer,
+                        len,
+                        seg,
+                        ecn,
+                        use_src,
+                    } = op;
+                    let dst = if to_peer { peer_addr } else { other_addr };
+                    let payload: Vec<u8> = (0..len)
+                        .map(|i| ((step * 17 + i * 7 + 1) & 0xff) as u8)
+                        .collect();
+
+                    // On apple_slow, max_gso_segments == 1 so callers pass segment_size: None.
+                    #[cfg(not(apple_fast))]
+                    let seg = {
+                        let _ = seg;
+                        None
+                    };
+
+                    let transmit = Transmit {
+                        destination: dst,
+                        ecn,
+                        contents: &payload,
+                        segment_size: seg,
+                        src_ip: if use_src { local_src_ip } else { None },
+                    };
+
+                    // Oracle prediction:
+                    let expect_invalid = (connected && !to_peer)
+                        || (cfg!(apple_fast) && seg == Some(0))
+                        || (cfg!(apple_fast)
+                            && seg
+                                .is_some_and(|s| s > 0 && len.div_ceil(s) > quinn_udp::BATCH_SIZE));
+
+                    let send_res = tx.try_send((&send).into(), &transmit);
+                    if expect_invalid {
+                        assert_eq!(
+                            send_res.unwrap_err().kind(),
+                            io::ErrorKind::InvalidInput,
+                            "mode={mode:?} connected={connected} tx_fast={tx_fast} rx_fast={rx_fast} step={step} to_peer={to_peer} len={len} seg={seg:?}"
+                        );
+                        // Verify zero datagrams leaked to either socket.
+                        for (sock, rx) in [(&peer, &rx_peer), (&other, &rx_other)] {
+                            sock.set_nonblocking(true).unwrap();
+                            let mut buf = [0u8; 64];
+                            let mut meta = [RecvMeta::default()];
+                            assert_eq!(
+                                rx.recv(sock.into(), &mut [IoSliceMut::new(&mut buf)], &mut meta)
+                                    .unwrap_err()
+                                    .kind(),
+                                io::ErrorKind::WouldBlock,
+                                "unexpected packet leaked after InvalidInput"
+                            );
+                            sock.set_nonblocking(false).unwrap();
+                            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                                .unwrap();
+                        }
+                        continue;
+                    }
+
+                    send_res.unwrap_or_else(|e| {
+                        panic!(
+                            "send failed unexpectedly: {e:?} (mode={mode:?} connected={connected} tx_fast={tx_fast} rx_fast={rx_fast} step={step} to_peer={to_peer} len={len} seg={seg:?} ecn={ecn:?})"
+                        )
+                    });
+
+                    // Compute expected datagram sequence from oracle.
+                    let expected_chunks: Vec<&[u8]> = if payload.is_empty() {
+                        vec![&[]]
+                    } else if let Some(s) = seg {
+                        if s < payload.len() {
+                            payload.chunks(s).collect()
+                        } else {
+                            vec![&payload[..]]
+                        }
+                    } else {
+                        vec![&payload[..]]
+                    };
+
+                    let (recv_sock, rx) = if to_peer {
+                        (&peer, &rx_peer)
+                    } else {
+                        (&other, &rx_other)
+                    };
+
+                    let mut received: Vec<(Vec<u8>, Option<EcnCodepoint>, SocketAddr)> = Vec::new();
+                    while received.len() < expected_chunks.len() {
+                        let mut b0 = [0u8; 64];
+                        let mut b1 = [0u8; 64];
+                        let mut b2 = [0u8; 64];
+                        let mut b3 = [0u8; 64];
+                        let mut slices = [
+                            IoSliceMut::new(&mut b0),
+                            IoSliceMut::new(&mut b1),
+                            IoSliceMut::new(&mut b2),
+                            IoSliceMut::new(&mut b3),
+                        ];
+                        let mut metas = [RecvMeta::default(); 4];
+                        let want = (expected_chunks.len() - received.len()).min(slices.len());
+                        let n = rx
+                            .recv(recv_sock.into(), &mut slices[..want], &mut metas[..want])
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "recv failed: {e:?} (mode={mode:?} connected={connected} tx_fast={tx_fast} rx_fast={rx_fast} step={step} len={len} seg={seg:?})"
+                                )
+                            });
+                        assert!(n >= 1 && n <= want);
+                        for i in 0..n {
+                            received.push((
+                                slices[i][..metas[i].len].to_vec(),
+                                metas[i].ecn,
+                                metas[i].addr,
+                            ));
+                        }
+                    }
+
+                    assert_eq!(received.len(), expected_chunks.len());
+                    let expected_port = send.local_addr().unwrap().as_socket().unwrap().port();
+                    for (got, expected) in received.iter().zip(expected_chunks.iter()) {
+                        assert_eq!(
+                            got.0.as_slice(),
+                            *expected,
+                            "payload mismatch mode={mode:?} connected={connected} tx_fast={tx_fast} rx_fast={rx_fast} step={step}"
+                        );
+                        assert_eq!(got.1, ecn);
+                        assert_eq!(got.2.port(), expected_port);
+                    }
+                }
+            }
+        }
+    }
+}

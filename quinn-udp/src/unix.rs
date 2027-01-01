@@ -622,6 +622,13 @@ pub(crate) fn send_single(
     io: SockRef<'_>,
     transmit: &Transmit<'_>,
 ) -> io::Result<()> {
+    #[cfg(apple)]
+    if state
+        .apple_peer
+        .is_some_and(|peer| peer != transmit.destination)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
     let mut iov: libc::iovec = unsafe { mem::zeroed() };
     let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
@@ -636,10 +643,7 @@ pub(crate) fn send_single(
         state.sendmsg_einval(),
     );
     #[cfg(apple)]
-    if let Some(peer) = state.apple_peer {
-        if peer != transmit.destination {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+    if state.apple_peer.is_some() {
         // Darwin sendmsg returns EISCONN even for the connected peer.
         hdr.msg_name = std::ptr::null_mut();
         hdr.msg_namelen = 0;
