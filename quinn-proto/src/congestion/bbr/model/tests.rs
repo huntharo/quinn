@@ -260,6 +260,130 @@ fn probe_up_exit_does_not_double_penalize_round_completion() {
         assert!(b.bounds.inflight_lo < u64::MAX, "{v:?}");
         assert_eq!(b.bounds.bw_lo < u64::MAX, v == BbrVersion::V2);
         assert_eq!(b.bandwidth() < bw, v == BbrVersion::V2);
+
+        // Loss (>2%) and ECN reported on the same probe-up ACK must not apply a
+        // second cwnd cut or trigger a third cut in finish_round.
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, rtt, 10);
+        let bw = b.bandwidth();
+        b.enter(t + rtt, Up);
+        let expected_cap = scale(b.cwnd, 0.7).max(b.floor());
+        b.on_congestion_event(t + rtt, t, false, false, 1200);
+        b.on_congestion_event(t + rtt, t, false, true, 0);
+        assert_eq!(b.phase(), Down, "{v:?}");
+        assert_eq!(b.cwnd, expected_cap, "{v:?}");
+        assert_eq!(b.bounds.inflight_hi, expected_cap, "{v:?}");
+        flight(&mut b, t + rtt, rtt, 4);
+        assert_eq!(b.bounds.inflight_hi, expected_cap, "{v:?}");
+        assert_eq!(b.bounds.inflight_lo, u64::MAX, "{v:?}");
+        assert_eq!(b.bounds.bw_lo, u64::MAX, "{v:?}");
+        assert_eq!(b.bandwidth(), bw, "{v:?}");
+
+        // A small loss (<=2%) in Up enters recovery without cutting; a later
+        // ECN mark in the same recovery epoch still performs one cut and exits.
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, rtt, 10);
+        b.cwnd = 100 * b.mtu;
+        b.enter(t + rtt, Up);
+        let expected_cap = scale(b.cwnd, 0.7).max(b.floor());
+        b.on_congestion_event(t + rtt, t, false, false, 1200);
+        assert_eq!(b.phase(), Up, "{v:?}");
+        b.on_congestion_event(t + rtt, t, false, true, 0);
+        assert_eq!(b.phase(), Down, "{v:?}");
+        assert_eq!(b.cwnd, expected_cap, "{v:?}");
+        assert_eq!(b.bounds.inflight_hi, expected_cap, "{v:?}");
+        b.on_congestion_event(t + rtt, t, false, true, 0);
+        assert_eq!(b.cwnd, expected_cap, "{v:?}");
+    }
+}
+
+#[test]
+fn ecn_cuts_at_most_once_per_recovery_epoch_and_does_not_compound_on_round_end() {
+    let rtt = Duration::from_millis(50);
+
+    // Repeated ECN marks within one RTT must only cut cwnd once across all versions,
+    // while a fresh ECN mark after recovery ends applies a new reduction.
+    for v in ALL {
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, rtt, 10);
+
+        // Send a multi-packet flight and acknowledge packets with repeated ECN marks
+        // before any post-recovery packet is acknowledged.
+        let ids: Vec<_> = (0..4)
+            .map(|i| {
+                b.on_packet_sent(t + rtt, 1200, 10 + i, i * 1200, false)
+                    .unwrap()
+            })
+            .collect();
+        let mut first_cut = 0;
+        for (idx, id) in ids.into_iter().enumerate() {
+            let now = t + 2 * rtt + Duration::from_millis(idx as u64);
+            b.on_delivery(id, t + rtt);
+            b.on_ack(now, t + rtt, 1200, false, &RttEstimator::new(rtt));
+            b.on_end_acks(now, (3 - idx as u64) * 1200, false, None);
+            let cwnd_before = b.cwnd;
+            let win_before = b.window();
+            b.on_congestion_event(now, t + rtt, false, true, 0);
+            if idx == 0 {
+                first_cut = scale(cwnd_before, 0.7).max(b.floor());
+                assert_eq!(b.cwnd, first_cut, "{v:?} ack={idx}");
+                assert_eq!(b.window(), first_cut, "{v:?} ack={idx}");
+            } else {
+                assert_eq!(b.cwnd, cwnd_before, "{v:?} ack={idx}");
+                assert_eq!(b.window(), win_before, "{v:?} ack={idx}");
+                assert_eq!(b.window(), first_cut, "{v:?} ack={idx}");
+            }
+        }
+
+        // A post-recovery packet ACK ends the recovery epoch, so a new ECN mark cuts again.
+        let post_t = t + 3 * rtt;
+        let post = b.on_packet_sent(post_t, 1200, 20, 0, false).unwrap();
+        b.on_delivery(post, post_t);
+        b.on_ack(post_t + rtt, post_t, 1200, false, &RttEstimator::new(rtt));
+        b.on_end_acks(post_t + rtt, 0, false, None);
+        let before_second = b.cwnd;
+        b.on_congestion_event(post_t + rtt, post_t, false, true, 0);
+        assert_eq!(b.cwnd, scale(before_second, 0.7).max(b.floor()), "{v:?}");
+    }
+
+    // In Cruise and Down, an ECN mark must set inflight_lo once (0.7x, not 0.49x).
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        for phase in [Cruise, Down] {
+            let t = Instant::now();
+            let mut b = sender(v, t);
+            flight(&mut b, t, rtt, 10);
+            let bw = b.bandwidth();
+            b.enter(t + rtt, Down);
+            if phase == Cruise {
+                b.enter(t + rtt, Cruise);
+            }
+            let before = b.cwnd;
+            let expected = scale(before, 0.7).max(b.floor());
+            b.on_congestion_event(t + rtt, t, false, true, 0);
+            b.on_congestion_event(t + rtt, t, false, true, 0);
+            assert_eq!(b.cwnd, expected, "{v:?} {phase:?}");
+            flight(&mut b, t + rtt, rtt, 4);
+            assert_eq!(b.bounds.inflight_lo, expected, "{v:?} {phase:?}");
+            assert_eq!(b.bounds.bw_lo < u64::MAX, v == BbrVersion::V2);
+            assert_eq!(b.bandwidth() < bw, v == BbrVersion::V2);
+        }
+
+        // In Refill, an ECN mark must set inflight_hi once (0.7x, not 0.49x).
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, rtt, 10);
+        b.enter(t + rtt, Refill);
+        b.cwnd = b.bdp();
+        let expected = scale(b.cwnd, 0.7).max(b.floor());
+        b.on_congestion_event(t + rtt, t, false, true, 0);
+        b.on_congestion_event(t + rtt, t, false, true, 0);
+        assert_eq!(b.cwnd, expected, "{v:?}");
+        flight(&mut b, t + rtt, rtt, 4);
+        assert_eq!(b.bounds.inflight_hi, expected, "{v:?}");
+        assert_eq!(b.bounds.inflight_lo, u64::MAX, "{v:?}");
     }
 }
 

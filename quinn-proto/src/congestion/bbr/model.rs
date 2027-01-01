@@ -108,6 +108,13 @@ struct Round {
     max_rate: u64,
     max_delivered: u64,
     ce: bool,
+    ce_cwnd: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Recovery {
+    end_id: u64,
+    cut: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -159,7 +166,7 @@ pub struct ModelBbr {
     stagnant: u8,
     filled: bool,
     bounds: Bounds,
-    recovery: Option<u64>,
+    recovery: Option<Recovery>,
     recovery_window: u64,
     ack_epoch: Instant,
     ack_bytes: u64,
@@ -325,8 +332,9 @@ impl ModelBbr {
                     || round.events >= if self.version == BbrVersion::V3 { 6 } else { 8 }));
         if self.modern() {
             let floor = self.floor();
+            let cwnd = round.ce_cwnd.unwrap_or(self.cwnd);
             if probing && congestion {
-                let safe = scale(self.bdp().min(self.cwnd), 0.7)
+                let safe = scale(self.bdp().min(cwnd), 0.7)
                     .max(round.max_delivered)
                     .max(floor);
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
@@ -334,7 +342,7 @@ impl ModelBbr {
                     self.enter(now, Down);
                 }
             } else if !probing && (round.lost > 0 || round.ce) && self.phase != ProbeRtt {
-                let baseline = self.bounds.inflight_lo.min(self.cwnd);
+                let baseline = self.bounds.inflight_lo.min(cwnd);
                 self.bounds.inflight_lo = scale(baseline, 0.7).max(round.max_delivered).max(floor);
                 // V3 constrains short-term inflight while continuing to
                 // measure the unrestricted bottleneck delivery rate.
@@ -587,7 +595,7 @@ impl Controller for ModelBbr {
         {
             self.min_rtt = Some((s.rtt, now));
         }
-        if self.recovery.is_some_and(|id| s.id > id) {
+        if self.recovery.is_some_and(|r| s.id > r.end_id) {
             self.recovery = None;
             self.recovery_window = u64::MAX;
         }
@@ -634,18 +642,29 @@ impl Controller for ModelBbr {
             self.cwnd = self.floor();
             return;
         }
-        self.round.ce |= ecn;
+        let fresh_ecn = ecn && !self.recovery.is_some_and(|r| r.cut);
+        self.round.ce |= fresh_ecn;
         self.round.lost = self.round.lost.saturating_add(lost);
-        self.round.events = self.round.events.saturating_add(1);
+        if fresh_ecn || lost > 0 {
+            self.round.events = self.round.events.saturating_add(1);
+        }
         if self.recovery.is_none() {
-            self.recovery = Some(self.delivery.last_id);
+            self.recovery = Some(Recovery {
+                end_id: self.delivery.last_id,
+                cut: false,
+            });
             self.recovery_window = self.cwnd;
         }
         self.recovery_window = self.recovery_window.saturating_sub(lost).max(self.floor());
-        if ecn || (self.phase == Up && self.modern() && self.round.lost > self.cwnd / 50) {
-            let safe = scale(self.cwnd, 0.7).max(self.floor());
+        let probe_loss = self.phase == Up && self.modern() && self.round.lost > self.cwnd / 50;
+        if fresh_ecn || probe_loss {
+            let pre_cut = self.cwnd;
+            let safe = scale(pre_cut, 0.7).max(self.floor());
             self.recovery_window = self.recovery_window.min(safe);
             self.cwnd = self.cwnd.min(safe);
+            if let Some(recovery) = self.recovery.as_mut() {
+                recovery.cut = true;
+            }
             if self.modern() && self.phase == Up {
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
                 // This probe-up congestion already capped inflight_hi and
@@ -655,7 +674,10 @@ impl Controller for ModelBbr {
                 self.round.lost = 0;
                 self.round.ce = false;
                 self.round.events = 0;
+                self.round.ce_cwnd = None;
                 self.enter(now, Down);
+            } else if fresh_ecn {
+                self.round.ce_cwnd.get_or_insert(pre_cut);
             }
         }
     }
