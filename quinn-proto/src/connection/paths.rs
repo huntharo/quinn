@@ -155,6 +155,7 @@ impl PathData {
     ) {
         let mtu = config.get_initial_mtu().min(peer_max_udp_payload_size);
         self.rtt = RttEstimator::new(config.initial_rtt);
+        self.first_packet_after_rtt_sample = None;
         self.congestion = config.congestion_controller_factory.clone().build(now, mtu);
         self.mtud.reset(mtu, config.min_mtu.min(mtu));
         self.pacing = Pacer::new(

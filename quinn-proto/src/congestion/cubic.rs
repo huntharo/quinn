@@ -105,6 +105,12 @@ impl Cubic {
     fn minimum_window(&self) -> u64 {
         2 * self.current_mtu
     }
+
+    fn update_startup_rate(&mut self, rtt: &RttEstimator) {
+        self.startup_rate = rtt.smoothed().filter(|rtt| !rtt.is_zero()).and_then(|rtt| {
+            std::num::NonZeroU64::new((2.0 * self.state.window as f64 / rtt.as_secs_f64()) as u64)
+        });
+    }
 }
 
 impl Controller for Cubic {
@@ -147,6 +153,11 @@ impl Controller for Cubic {
                 .map(|recovery_start_time| sent <= recovery_start_time)
                 .unwrap_or(false)
         {
+            // Keep an active initial slow-start pacing rate in sync with RTT changes
+            // during app-limited periods without growing cwnd.
+            if self.state.ssthresh == u64::MAX && self.startup_rate.is_some() {
+                self.update_startup_rate(rtt);
+            }
             return;
         }
 
@@ -217,11 +228,7 @@ impl Controller for Cubic {
         // up with that ACK clock. Retain the ordinary window-based pacer
         // after congestion and until a real non-zero RTT sample exists.
         if self.state.ssthresh == u64::MAX {
-            self.startup_rate = rtt.smoothed().filter(|rtt| !rtt.is_zero()).and_then(|rtt| {
-                std::num::NonZeroU64::new(
-                    (2.0 * self.state.window as f64 / rtt.as_secs_f64()) as u64,
-                )
-            });
+            self.update_startup_rate(rtt);
         }
     }
 
@@ -508,5 +515,111 @@ mod tests {
         }
         assert_eq!(c.window(), other.window());
         assert_eq!(c.state.cwnd_inc, other.state.cwnd_inc);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    proptest::proptest! {
+        #[test]
+        fn startup_pacing_matches_oracle_across_state_transitions(
+            ops in proptest::collection::vec(
+                (
+                    0u8..8,            // op kind
+                    1u64..=3000,       // bytes or mtu
+                    proptest::bool::ANY, // app_limited or persistent
+                    proptest::bool::ANY, // ecn or zero_rtt
+                    0u64..=500_000,    // rtt micros
+                    0u64..=50_000,     // dt micros
+                ),
+                1..120
+            )
+        ) {
+            let mut now = Instant::now();
+            let mut cubic = Cubic::new(Arc::new(CubicConfig::default()), now, 1200);
+            let mut rtt = RttEstimator::new(Duration::from_millis(333));
+
+            // Independent oracle for initial-slow-start pacing invariants.
+            let mut in_initial_slow_start = true;
+            let mut startup_active = false;
+            let mut saved_slow_start: Option<(bool, u64)> = None;
+            let mut recovery_start: Option<Instant> = None;
+
+            for (kind, val, flag_a, flag_b, rtt_us, dt_us) in ops {
+                now += Duration::from_micros(dt_us);
+                match kind {
+                    // 0..=3: ACK (optionally updating RTT first, optionally app_limited)
+                    0..=3 => {
+                        let sample = if flag_b {
+                            Some(Duration::ZERO)
+                        } else if kind != 0 {
+                            Some(Duration::from_micros(rtt_us.max(1)))
+                        } else {
+                            None
+                        };
+                        if let Some(d) = sample {
+                            rtt.update(Duration::ZERO, d);
+                        }
+                        let sent = now.checked_sub(Duration::from_micros(1)).unwrap_or(now);
+                        let in_recovery = recovery_start.is_some_and(|t| sent <= t);
+                        cubic.on_ack(now, sent, val, flag_a, &rtt);
+
+                        if in_initial_slow_start && !in_recovery {
+                            if !flag_a {
+                                startup_active = rtt.smoothed().is_some_and(|d| !d.is_zero());
+                            } else if startup_active {
+                                startup_active = rtt.smoothed().is_some_and(|d| !d.is_zero());
+                            }
+                        }
+                    }
+                    // 4: Congestion event
+                    4 => {
+                        let sent = now;
+                        if !recovery_start.is_some_and(|t| sent <= t) {
+                            let prev_window = cubic.window();
+                            saved_slow_start = (!flag_b).then_some((in_initial_slow_start, prev_window));
+                            in_initial_slow_start = false;
+                            startup_active = false;
+                            recovery_start = if flag_a { None } else { Some(now) };
+                        }
+                        cubic.on_congestion_event(now, sent, flag_a, flag_b, val);
+                    }
+                    // 5: Spurious congestion event
+                    5 => {
+                        let cur_window = cubic.window();
+                        cubic.on_spurious_congestion_event();
+                        if let Some((was_slow_start, prior_window)) = saved_slow_start.take()
+                            && cur_window < prior_window
+                        {
+                            in_initial_slow_start = was_slow_start;
+                            // Spurious restoration does not synthesize a startup rate until the next ACK.
+                            startup_active = false;
+                            recovery_start = cubic.state.recovery_start_time;
+                        }
+                    }
+                    // 6: Packet sent (idle pause check)
+                    6 => {
+                        cubic.on_packet_sent(now, val, 1, if flag_a { 0 } else { 1200 }, flag_b);
+                    }
+                    // 7: Reset RTT estimator (like path_changed without CC reset / fresh estimator)
+                    _ => {
+                        rtt = RttEstimator::new(Duration::from_millis(333));
+                    }
+                }
+
+                // Oracle check after every step.
+                if !in_initial_slow_start {
+                    proptest::prop_assert_eq!(cubic.pacing_bytes_per_second(), None);
+                } else if startup_active {
+                    let smoothed = rtt.smoothed().filter(|d| !d.is_zero());
+                    if let Some(smoothed) = smoothed {
+                        let expected = std::num::NonZeroU64::new(
+                            (2.0 * cubic.window() as f64 / smoothed.as_secs_f64()) as u64,
+                        );
+                        proptest::prop_assert_eq!(cubic.pacing_bytes_per_second(), expected);
+                    }
+                } else {
+                    proptest::prop_assert_eq!(cubic.pacing_bytes_per_second(), None);
+                }
+            }
+        }
     }
 }

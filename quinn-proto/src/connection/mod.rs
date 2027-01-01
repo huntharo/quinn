@@ -711,6 +711,7 @@ impl Connection {
                         trace!("blocked by pacing");
                         break;
                     }
+                    self.timers.stop(Timer::Pacing);
                 }
 
                 // Finish current packet
@@ -1539,6 +1540,7 @@ impl Connection {
         self.resume_enabled = false;
         self.path
             .reset(now, &self.config, self.peer_max_udp_payload_size());
+        self.timers.stop(Timer::Pacing);
         self.ack_frequency.reset_path();
         self.datagrams().drop_oversized();
     }
@@ -1585,19 +1587,20 @@ impl Connection {
         if ack.largest >= self.spaces[space].next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
-        let new_largest = {
+        let (new_largest, largest_newly_acked) = {
             let space = &mut self.spaces[space];
             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
                 space.largest_acked_packet = Some(ack.largest);
                 if let Some(info) = space.sent_packets.get(ack.largest) {
-                    // This should always succeed, but a misbehaving peer might ACK a packet we
-                    // haven't sent. At worst, that will result in us spuriously reducing the
-                    // congestion window.
                     space.largest_acked_packet_sent = info.time_sent;
+                    (true, true)
+                } else {
+                    // A packet already forgotten from sent_packets (or never tracked) cannot
+                    // provide a valid RTT sample (RFC 9002 §5.1).
+                    (true, false)
                 }
-                true
             } else {
-                false
+                (false, false)
             }
         };
 
@@ -1631,7 +1634,7 @@ impl Connection {
         // controllers observe the current RTT sample rather than the initial placeholder or the
         // previous ACK's estimate (RFC 9002 §A.7).
         let mut sample = None;
-        if new_largest && ack_eliciting_acked {
+        if largest_newly_acked && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
@@ -4040,6 +4043,40 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn disable_peer_ack_frequency(&mut self) {
         self.peer_params.min_ack_delay = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smoothed_rtt(&self) -> Option<Duration> {
+        self.path.rtt.smoothed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_first_packet_after_rtt_sample(&self) -> bool {
+        self.path.first_packet_after_rtt_sample.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_ack_for_test(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        ack: frame::Ack,
+    ) -> Result<(), TransportError> {
+        self.on_ack_received(now, space, ack)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data_space_forgotten_and_ack_eliciting_pns(&self) -> Option<(u64, u64)> {
+        let space = &self.spaces[SpaceId::Data];
+        let largest_acked = space.largest_acked_packet?;
+        let forgotten_pn = (largest_acked + 1..space.next_packet_number)
+            .find(|&pn| space.sent_packets.get(pn).is_none())?;
+        let ack_eliciting_pn = space
+            .sent_packets
+            .range(..)
+            .find(|(_, info)| info.ack_eliciting)
+            .map(|(pn, _)| pn)?;
+        Some((forgotten_pn, ack_eliciting_pn))
     }
 
     /// Send an IMMEDIATE_ACK frame to the remote endpoint
