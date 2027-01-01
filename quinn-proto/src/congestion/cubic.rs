@@ -215,15 +215,13 @@ impl Controller for Cubic {
         // In initial slow start, each delivered byte releases a byte of
         // flight credit and adds another byte to cwnd. Let the pacer keep
         // up with that ACK clock. Retain the ordinary window-based pacer
-        // after congestion and when there is no usable RTT sample.
+        // after congestion and until a real non-zero RTT sample exists.
         if self.state.ssthresh == u64::MAX {
-            self.startup_rate = if rtt.get().is_zero() {
-                None
-            } else {
+            self.startup_rate = rtt.smoothed().filter(|rtt| !rtt.is_zero()).and_then(|rtt| {
                 std::num::NonZeroU64::new(
-                    (2.0 * self.state.window as f64 / rtt.get().as_secs_f64()) as u64,
+                    (2.0 * self.state.window as f64 / rtt.as_secs_f64()) as u64,
                 )
-            };
+            });
         }
     }
 
@@ -364,18 +362,18 @@ mod tests {
         let now = Instant::now();
         let mut c = Cubic::new(Arc::new(CubicConfig::default()), now, 1200);
         let rtt = Duration::from_millis(80);
+        let mut estimator = RttEstimator::new(Duration::from_millis(333));
         assert_eq!(c.pacing_bytes_per_second(), None);
-        c.on_ack(now + rtt, now, 1200, false, &RttEstimator::new(rtt));
+        // Without a real RTT sample, do not pace from the initial_rtt placeholder.
+        c.on_ack(now + rtt, now, 1200, false, &estimator);
+        assert_eq!(c.pacing_bytes_per_second(), None);
+
+        estimator.update(Duration::ZERO, rtt);
+        c.on_ack(now + rtt, now, 1200, false, &estimator);
         assert_eq!(c.pacing_bytes_per_second().unwrap().get(), 25 * c.window());
         c.on_congestion_event(now + rtt, now, false, false, 1200);
         assert_eq!(c.pacing_bytes_per_second(), None);
-        c.on_ack(
-            now + 3 * rtt,
-            now + 2 * rtt,
-            1200,
-            false,
-            &RttEstimator::new(rtt),
-        );
+        c.on_ack(now + 3 * rtt, now + 2 * rtt, 1200, false, &estimator);
         assert_eq!(c.pacing_bytes_per_second(), None);
     }
 

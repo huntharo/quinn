@@ -146,8 +146,10 @@ impl SentPackets {
 pub(super) struct Acked(tinyvec::TinyVec<[std::ops::Range<u64>; 2]>);
 
 impl Acked {
-    pub(super) fn add(&mut self, sent: &SentPackets, range: std::ops::RangeInclusive<u64>) {
-        for (pn, _) in sent.range(range).rev() {
+    pub(super) fn add(&mut self, sent: &SentPackets, range: std::ops::RangeInclusive<u64>) -> bool {
+        let mut ack_eliciting = false;
+        for (pn, info) in sent.range(range).rev() {
+            ack_eliciting |= info.ack_eliciting;
             if let Some(last) = self.0.last_mut()
                 && last.start == pn + 1
             {
@@ -157,6 +159,11 @@ impl Acked {
                 self.0.push(pn..pn + 1);
             }
         }
+        ack_eliciting
+    }
+
+    pub(super) fn contains(&self, pn: u64) -> bool {
+        self.0.iter().any(|range| range.contains(&pn))
     }
 
     pub(super) fn is_empty(&self) -> bool {

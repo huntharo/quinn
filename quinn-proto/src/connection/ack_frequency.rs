@@ -122,6 +122,11 @@ impl AckFrequencyState {
         self.in_flight_ack_frequency_frame = Some((pn, requested_max_ack_delay));
     }
 
+    /// Returns the packet number carrying an in-flight ACK_FREQUENCY frame, if any
+    pub(super) fn in_flight_packet(&self) -> Option<u64> {
+        self.in_flight_ack_frequency_frame.map(|(pn, _)| pn)
+    }
+
     /// Notifies the [`AckFrequencyState`] that a packet has been ACKed
     pub(super) fn on_acked(&mut self, pn: u64) {
         match self.in_flight_ack_frequency_frame {

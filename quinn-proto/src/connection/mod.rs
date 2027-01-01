@@ -1608,58 +1608,28 @@ impl Connection {
 
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = sent_packets::Acked::default();
+        let mut ack_eliciting_acked = false;
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            newly_acked.add(&self.spaces[space].sent_packets, range);
+            ack_eliciting_acked |= newly_acked.add(&self.spaces[space].sent_packets, range);
         }
 
         if newly_acked.is_empty() {
             return Ok(());
         }
 
-        let mut ack_eliciting_acked = false;
-        // ECN counters count packets, even when a single range covers many.
-        let mut acked_packets = 0;
-        let mut delivered = 0u64;
-        // Keep delivery callbacks in ascending order.
-        for packet in newly_acked.iter() {
-            acked_packets += 1;
-            if let Some(info) = self.spaces[space].take(packet) {
-                if let Some(acked) = info.largest_acked {
-                    // Assume ACKs for all packets below the largest acknowledged in `packet` have
-                    // been received. This can cause the peer to spuriously retransmit if some of
-                    // our earlier ACKs were lost, but allows for simpler state tracking. See
-                    // discussion at
-                    // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
-                    self.spaces[space].pending_acks.subtract_below(acked);
-                }
-                ack_eliciting_acked |= info.ack_eliciting;
-                if self.resume_enabled && info.ack_eliciting {
-                    delivered += u64::from(info.size);
-                }
-
-                // Notify MTU discovery that a packet was acked, because it might be an MTU probe
-                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
-                if mtu_updated {
-                    self.path
-                        .congestion
-                        .on_mtu_update(self.path.mtud.current_mtu());
-                }
-
-                // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
-                self.ack_frequency.on_acked(packet);
-
-                self.on_packet_acked(now, info);
-            }
+        // Notify ack frequency before computing ack_delay, because this ACK might confirm an
+        // in-flight ACK_FREQUENCY frame whose requested max_ack_delay the peer already applied.
+        if space == SpaceId::Data
+            && let Some(pn) = self.ack_frequency.in_flight_packet()
+            && newly_acked.contains(pn)
+        {
+            self.ack_frequency.on_acked(pn);
         }
 
-        self.path.congestion.on_end_acks(
-            now,
-            self.path.in_flight.bytes,
-            self.app_limited,
-            self.spaces[space].largest_acked_packet,
-        );
-
+        // Update RTT before passing newly acknowledged packets to the congestion controller so
+        // controllers observe the current RTT sample rather than the initial placeholder or the
+        // previous ACK's estimate (RFC 9002 §A.7).
         let mut sample = None;
         if new_largest && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
@@ -1678,6 +1648,44 @@ impl Connection {
                     Some((space, self.spaces[space].next_packet_number));
             }
         }
+
+        // ECN counters count packets, even when a single range covers many.
+        let mut acked_packets = 0;
+        let mut delivered = 0u64;
+        // Keep delivery callbacks in ascending order.
+        for packet in newly_acked.iter() {
+            acked_packets += 1;
+            if let Some(info) = self.spaces[space].take(packet) {
+                if let Some(acked) = info.largest_acked {
+                    // Assume ACKs for all packets below the largest acknowledged in `packet` have
+                    // been received. This can cause the peer to spuriously retransmit if some of
+                    // our earlier ACKs were lost, but allows for simpler state tracking. See
+                    // discussion at
+                    // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
+                    self.spaces[space].pending_acks.subtract_below(acked);
+                }
+                if self.resume_enabled && info.ack_eliciting {
+                    delivered += u64::from(info.size);
+                }
+
+                // Notify MTU discovery that a packet was acked, because it might be an MTU probe
+                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
+                if mtu_updated {
+                    self.path
+                        .congestion
+                        .on_mtu_update(self.path.mtud.current_mtu());
+                }
+
+                self.on_packet_acked(now, info);
+            }
+        }
+
+        self.path.congestion.on_end_acks(
+            now,
+            self.path.in_flight.bytes,
+            self.app_limited,
+            self.spaces[space].largest_acked_packet,
+        );
 
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, true);

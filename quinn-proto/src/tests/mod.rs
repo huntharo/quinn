@@ -5789,3 +5789,217 @@ fn bbr_resume_over_simulated_path() {
         assert_eq!(pair.server_conn_mut(server).stats().path.lost_packets, 0);
     }
 }
+
+#[test]
+fn cubic_startup_pacing_split_client_hello_no_first_ack_stall() {
+    use rustls::NamedGroup;
+
+    let _guard = subscribe();
+    const RTT: Duration = Duration::from_millis(2);
+
+    // Ensure the ClientHello spans two Initial datagrams regardless of whether the
+    // default key exchange group is hybrid (e.g. X25519MLKEM768).
+    let mut protocols = vec![b"test".to_vec()];
+    if default_provider().kx_groups[0].name() != NamedGroup::X25519MLKEM768 {
+        protocols.extend((0..6).map(|i| vec![i; 200]));
+    }
+    let mut client = ClientConfig::new(Arc::new(client_crypto_with_alpn(protocols)));
+    Arc::get_mut(&mut client.transport)
+        .unwrap()
+        .congestion_controller_factory(Arc::new(congestion::CubicConfig::default()));
+
+    let server =
+        ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![b"test".to_vec()])));
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = RTT / 2;
+
+    let start = pair.time;
+    let client_ch = pair.begin_connect(client);
+
+    // First Initial leaves immediately; the second half of the split ClientHello is
+    // pacing-blocked under the 333ms initial_rtt, keeping app_limited == false.
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    assert!(
+        pair.client_conn_mut(client_ch).poll_timeout().unwrap() > start + Duration::from_millis(20)
+    );
+
+    // Server receives the first Initial fragment and immediately sends an Initial ACK.
+    pair.time += pair.latency;
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    assert_eq!(pair.client.inbound.len(), 1);
+
+    // Client processes the first ACK at t = RTT. RTT must be updated before CUBIC
+    // computes startup_rate so the second Initial fragment leaves immediately without
+    // a ~11-12ms pacing stall from the stale 333ms initial_rtt placeholder.
+    pair.time += pair.latency;
+    pair.drive_client();
+    assert_eq!(pair.server.inbound.len(), 1);
+    assert_eq!(pair.server.inbound[0].0, start + RTT + pair.latency);
+
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(conn.rtt(), RTT);
+    let expected_rate = (2.0 * conn.congestion_state().window() as f64 / RTT.as_secs_f64()) as u64;
+    assert_eq!(
+        conn.congestion_state()
+            .pacing_bytes_per_second()
+            .unwrap()
+            .get(),
+        expected_rate
+    );
+
+    // Handshake completes promptly without any pacing stall:
+    // t = 3ms server gets 2nd Initial & sends ServerHello+Handshake,
+    // t = 4ms client connects & sends Handshake Finished,
+    // t = 5ms server confirms & sends HANDSHAKE_DONE,
+    // t = 6ms client confirms.
+    let mut client_connected_at = None;
+    let mut server_connected_at = None;
+    let mut client_confirmed_at = None;
+    while client_confirmed_at.is_none() {
+        let now = pair.time;
+        assert!(pair.step());
+        while let Some(event) = pair.client_conn_mut(client_ch).poll() {
+            match event {
+                Event::Connected => client_connected_at = Some(now - start),
+                Event::HandshakeConfirmed => client_confirmed_at = Some(now - start),
+                _ => {}
+            }
+        }
+        while let Some(event) = pair.server_conn_mut(server_ch).poll() {
+            if matches!(event, Event::Connected) {
+                server_connected_at = Some(now - start);
+            }
+        }
+    }
+    assert_eq!(client_connected_at, Some(2 * RTT));
+    assert_eq!(server_connected_at, Some(2 * RTT + pair.latency));
+    assert_eq!(client_confirmed_at, Some(3 * RTT));
+    assert!(!pair.drive_bounded());
+}
+
+#[test]
+fn cubic_startup_pacing_ignores_initial_rtt_on_reordered_ack_after_path_changed() {
+    let _guard = subscribe();
+    const RTT: Duration = Duration::from_millis(20);
+
+    let mut client = client_config();
+    Arc::get_mut(&mut client.transport)
+        .unwrap()
+        .congestion_controller_factory(Arc::new(congestion::CubicConfig::default()))
+        .mtu_discovery_config(None);
+
+    let mut server = server_config();
+    let mut server_transport = TransportConfig::default();
+    server_transport.mtu_discovery_config(None);
+    server.transport_config(Arc::new(server_transport));
+
+    let mut pair = Pair::new(Default::default(), server);
+    pair.latency = RTT / 2;
+    let (client_ch, _server_ch) = pair.connect_with(client);
+
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    // Hold one packet while delivering two immediately following packets so the server
+    // ACKs them right away without declaring the held packet lost (gap < 3 packets and
+    // elapsed < 9/8 * RTT).
+    pair.client_send(client_ch, stream)
+        .write(&[1; 200])
+        .unwrap();
+    pair.drive_client();
+    let held: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert_eq!(held.len(), 1);
+
+    for byte in [2u8, 3u8] {
+        pair.time += Duration::from_millis(1);
+        pair.client_send(client_ch, stream)
+            .write(&[byte; 200])
+            .unwrap();
+        pair.drive_client();
+    }
+    assert_eq!(pair.server.inbound.len(), 2);
+    pair.time = pair.server.inbound[1].0;
+    pair.drive_server();
+    assert!(!pair.client.inbound.is_empty());
+    pair.time = pair.client.inbound[0].0;
+    pair.drive_client();
+    assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+
+    // Reset path state: RTT reverts to the 333ms initial_rtt placeholder and CUBIC restarts.
+    let now = pair.time;
+    pair.client_conn_mut(client_ch).path_changed(now);
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .congestion_state()
+            .pacing_bytes_per_second(),
+        None
+    );
+
+    // Queue enough data to become pacing-blocked under the 333ms placeholder so app_limited
+    // is false when the reordered ACK arrives.
+    pair.client_send(client_ch, stream)
+        .write(&[4; 4000])
+        .unwrap();
+    pair.drive_client();
+    // Hold the new-path packet so only the old reordered packet is ACKed first.
+    let new_path_packets: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!new_path_packets.is_empty());
+
+    // Deliver the earlier held packet; server ACKs it without advancing largest_acked_packet.
+    let cwnd_before_reordered_ack = pair.client_conn_mut(client_ch).congestion_state().window();
+    for (_, ecn, data) in held {
+        pair.server
+            .inbound
+            .push_back((pair.time + pair.latency, ecn, data));
+    }
+    pair.time += pair.latency;
+    pair.drive_server();
+    if pair.client.inbound.is_empty() {
+        pair.time = pair.server.next_wakeup().unwrap();
+        pair.drive_server();
+    }
+    assert!(!pair.client.inbound.is_empty());
+    pair.time = pair.client.inbound[0].0;
+    pair.drive_client();
+
+    // The reordered ACK grew cwnd (non-app-limited), but no RTT sample exists on the reset
+    // path yet, so CUBIC must leave startup_rate unset rather than computing a slow rate
+    // from the 333ms initial_rtt placeholder.
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(conn.congestion_state().window() > cwnd_before_reordered_ack);
+    assert_eq!(conn.congestion_state().pacing_bytes_per_second(), None);
+
+    // Now deliver a packet sent after path_changed so a real RTT sample is taken.
+    let sent_at = new_path_packets[0].0 - pair.latency;
+    for (_, ecn, data) in new_path_packets {
+        pair.server
+            .inbound
+            .push_back((pair.time + pair.latency, ecn, data));
+    }
+    pair.time += pair.latency;
+    pair.drive_server();
+    if pair.client.inbound.is_empty() {
+        pair.time = pair.server.next_wakeup().unwrap();
+        pair.drive_server();
+    }
+    assert!(!pair.client.inbound.is_empty());
+    pair.time = pair.client.inbound[0].0;
+    pair.drive_client();
+
+    assert!(pair.time >= sent_at + RTT);
+    let conn = pair.client_conn_mut(client_ch);
+    let measured_rtt = conn.rtt();
+    assert!(
+        measured_rtt < Duration::from_millis(100),
+        "rtt={measured_rtt:?}"
+    );
+    let expected_rate =
+        (2.0 * conn.congestion_state().window() as f64 / measured_rtt.as_secs_f64()) as u64;
+    assert_eq!(
+        conn.congestion_state()
+            .pacing_bytes_per_second()
+            .unwrap()
+            .get(),
+        expected_rate
+    );
+}
