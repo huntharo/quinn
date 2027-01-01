@@ -74,7 +74,10 @@ fn send_via_sendmsg_x(
         .apple_peer
         .is_none()
         .then(|| socket2::SockAddr::from(transmit.destination));
-    let (msg_name, msg_namelen) = msg_name_for_peer(addr.as_ref());
+    let (msg_name, msg_namelen) = match &addr {
+        Some(addr) => (addr.as_ptr() as *mut _, addr.len()),
+        None => (std::ptr::null_mut(), 0),
+    };
     let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
     let mut template = msghdr_x {
         msg_name,
@@ -110,13 +113,6 @@ fn send_via_sendmsg_x(
         })
         .map(|n| n as usize)
     })
-}
-
-fn msg_name_for_peer(addr: Option<&socket2::SockAddr>) -> (*mut libc::c_void, libc::socklen_t) {
-    match addr {
-        Some(addr) => (addr.as_ptr() as *mut _, addr.len()),
-        None => (std::ptr::null_mut(), 0),
-    }
 }
 
 // A short sendmsg_x result counts datagrams. Never return WouldBlock after
@@ -433,14 +429,70 @@ mod simulation_tests {
 
     #[test]
     fn connected_sendmsg_x_omits_msg_name() {
-        let addr = socket2::SockAddr::from(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 4433)));
-        let (name, len) = msg_name_for_peer(Some(&addr));
-        assert!(!name.is_null());
-        assert_eq!(len, addr.len());
+        use std::cell::RefCell;
+        use std::net::Ipv6Addr;
 
-        let (connected_name, connected_len) = msg_name_for_peer(None);
-        assert!(connected_name.is_null());
-        assert_eq!(connected_len, 0);
+        thread_local! {
+            static CAPTURED: RefCell<Vec<(bool, libc::socklen_t, usize)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        unsafe extern "C" fn capture_sendmsg_x(
+            _fd: libc::c_int,
+            hdrs: *const msghdr_x,
+            cnt: libc::c_uint,
+            _flags: libc::c_int,
+        ) -> isize {
+            let slice = unsafe { std::slice::from_raw_parts(hdrs, cnt as usize) };
+            CAPTURED.with(|captured| {
+                let mut captured = captured.borrow_mut();
+                captured.extend(
+                    slice
+                        .iter()
+                        .map(|h| (h.msg_name.is_null(), h.msg_namelen, h.msg_datalen)),
+                );
+            });
+            cnt as isize
+        }
+
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let peer = UdpSocket::bind((ip, 0)).unwrap();
+            let dst = peer.local_addr().unwrap();
+            let expected_namelen = socket2::SockAddr::from(dst).len();
+
+            for connected in [false, true] {
+                let send = UdpSocket::bind((ip, 0)).unwrap();
+                if connected {
+                    send.connect(dst).unwrap();
+                }
+                let state = UdpSocketState::new((&send).into()).unwrap();
+                let transmit = Transmit {
+                    destination: dst,
+                    ecn: Some(crate::EcnCodepoint::Ect0),
+                    contents: b"firstotherend",
+                    segment_size: Some(5),
+                    src_ip: None,
+                };
+
+                CAPTURED.with(|captured| captured.borrow_mut().clear());
+                send_via_sendmsg_x(&state, SockRef::from(&send), &transmit, capture_sendmsg_x)
+                    .unwrap();
+
+                let observed = CAPTURED.with(|captured| captured.borrow().clone());
+                let expected = if connected {
+                    vec![(true, 0, 5), (true, 0, 5), (true, 0, 3)]
+                } else {
+                    vec![
+                        (false, expected_namelen, 5),
+                        (false, expected_namelen, 5),
+                        (false, expected_namelen, 3),
+                    ]
+                };
+                assert_eq!(observed, expected, "ip={ip} connected={connected}");
+            }
+        }
     }
 
     #[test]
