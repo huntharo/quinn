@@ -1666,6 +1666,9 @@ fn linux_batch_bounds() {
 }
 
 #[cfg(all(test, feature = "runtime-tokio", feature = "rustls-ring"))]
+mod drain_audit;
+
+#[cfg(all(test, feature = "runtime-tokio", feature = "rustls-ring"))]
 mod initial_retry;
 
 #[cfg(all(
