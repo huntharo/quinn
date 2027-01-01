@@ -956,7 +956,10 @@ fn apple_segment_boundaries_and_ecn_survive_fallback() {
             let rx = UdpSocketState::new((&recv).into()).unwrap();
             if fast {
                 // SAFETY: same macOS test host requirement as apple_fast_datapath.
-                unsafe { tx.set_apple_fast_path() };
+                unsafe {
+                    tx.set_apple_fast_path();
+                    rx.set_apple_fast_path();
+                }
             }
             recv.set_nonblocking(false).unwrap();
             recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -988,66 +991,88 @@ fn apple_segment_boundaries_and_ecn_survive_fallback() {
 #[cfg(apple_fast)]
 #[test]
 fn apple_empty_datagram_and_invalid_batches() {
-    let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let tx = UdpSocketState::new((&send).into()).unwrap();
-    // SAFETY: same macOS test host requirement as apple_fast_datapath.
-    unsafe { tx.set_apple_fast_path() };
-    let mut packet = Transmit {
-        destination: recv.local_addr().unwrap(),
-        ecn: None,
-        contents: &[],
-        segment_size: None,
-        src_ip: None,
-    };
-    recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
-    tx.try_send((&send).into(), &packet).unwrap();
-    assert_eq!(recv.recv_from(&mut [0; 1]).unwrap().0, 0);
+    for connected in [false, true] {
+        let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        if connected {
+            send.connect(recv.local_addr().unwrap()).unwrap();
+            recv.connect(send.local_addr().unwrap()).unwrap();
+        }
+        let tx = UdpSocketState::new((&send).into()).unwrap();
+        // SAFETY: same macOS test host requirement as apple_fast_datapath.
+        unsafe { tx.set_apple_fast_path() };
+        let mut packet = Transmit {
+            destination: recv.local_addr().unwrap(),
+            ecn: None,
+            contents: &[],
+            segment_size: None,
+            src_ip: None,
+        };
+        recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        tx.try_send((&send).into(), &packet).unwrap();
+        assert_eq!(recv.recv_from(&mut [0; 1]).unwrap().0, 0);
 
-    packet.contents = &[0; quinn_udp::BATCH_SIZE + 1];
-    for size in [0, 1] {
-        packet.segment_size = Some(size);
+        packet.contents = &[0; quinn_udp::BATCH_SIZE + 1];
+        for size in [0, 1] {
+            packet.segment_size = Some(size);
+            assert_eq!(
+                tx.try_send((&send).into(), &packet).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        recv.set_nonblocking(true).unwrap();
         assert_eq!(
-            tx.try_send((&send).into(), &packet).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
+            recv.recv_from(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
         );
     }
-    recv.set_nonblocking(true).unwrap();
-    assert_eq!(
-        recv.recv_from(&mut [0; 1]).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
 }
 
 #[cfg(apple)]
 #[test]
 fn apple_connected_sendmsg_uses_only_the_connected_peer() {
-    let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    send.connect(peer.local_addr().unwrap()).unwrap();
-    let state = UdpSocketState::new((&send).into()).unwrap();
-    let mut packet = Transmit {
-        destination: other.local_addr().unwrap(),
-        ecn: Some(EcnCodepoint::Ect0),
-        contents: b"wrong peer",
-        segment_size: None,
-        src_ip: None,
-    };
-    assert_eq!(
-        state.try_send((&send).into(), &packet).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
-    packet.destination = peer.local_addr().unwrap();
-    packet.contents = b"right peer";
-    state.try_send((&send).into(), &packet).unwrap();
-    peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .unwrap();
-    let mut buf = [0; 32];
-    let (len, from) = peer.recv_from(&mut buf).unwrap();
-    assert_eq!(from, send.local_addr().unwrap());
-    assert_eq!(&buf[..len], packet.contents);
+    for ip in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+    ] {
+        let send = UdpSocket::bind((ip, 0)).unwrap();
+        let peer = UdpSocket::bind((ip, 0)).unwrap();
+        let other = UdpSocket::bind((ip, 0)).unwrap();
+        send.connect(peer.local_addr().unwrap()).unwrap();
+        let state = UdpSocketState::new((&send).into()).unwrap();
+        let mut packet = Transmit {
+            destination: other.local_addr().unwrap(),
+            ecn: Some(EcnCodepoint::Ect0),
+            contents: b"wrong peer",
+            segment_size: None,
+            src_ip: None,
+        };
+        assert_eq!(
+            state.try_send((&send).into(), &packet).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        for socket in [&peer, &other] {
+            socket.set_nonblocking(true).unwrap();
+            assert_eq!(
+                socket.recv_from(&mut [0; 32]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        packet.destination = peer.local_addr().unwrap();
+        for payload in [b"right peer".as_slice(), b"".as_slice()] {
+            packet.contents = payload;
+            state.try_send((&send).into(), &packet).unwrap();
+            let mut buf = [0; 32];
+            let (len, from) = peer.recv_from(&mut buf).unwrap();
+            assert_eq!(from, send.local_addr().unwrap());
+            assert_eq!(&buf[..len], payload);
+        }
+    }
 }
 
 #[cfg(apple_fast)]

@@ -76,12 +76,21 @@ fn send_via_sendmsg_x(
     }
 
     // Destination, traffic class and source address are common to all
-    // segments. The kernel only reads their storage on send.
-    let addr = socket2::SockAddr::from(transmit.destination);
+    // segments. The kernel only reads their storage on send. Omit msg_name on
+    // connected sockets so we avoid per-header destination copies and match
+    // Darwin sendmsg's connected-socket contract.
+    let addr = state
+        .apple_peer
+        .is_none()
+        .then(|| socket2::SockAddr::from(transmit.destination));
+    let (msg_name, msg_namelen) = match &addr {
+        Some(addr) => (addr.as_ptr() as *mut _, addr.len()),
+        None => (std::ptr::null_mut(), 0),
+    };
     let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
     let mut template = msghdr_x {
-        msg_name: addr.as_ptr() as *mut _,
-        msg_namelen: addr.len(),
+        msg_name,
+        msg_namelen,
         msg_iov: std::ptr::null_mut(),
         msg_iovlen: 1,
         msg_control: std::ptr::null_mut(),
@@ -540,6 +549,74 @@ mod simulation_tests {
             0,
             "off-peer rejection must fail before symbol resolution or sending"
         );
+    }
+
+    #[test]
+    fn connected_sendmsg_x_omits_msg_name() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static CAPTURED: RefCell<Vec<(bool, libc::socklen_t, usize)>> =
+                const { RefCell::new(Vec::new()) };
+        }
+
+        unsafe extern "C" fn capture_sendmsg_x(
+            _fd: libc::c_int,
+            hdrs: *const msghdr_x,
+            cnt: libc::c_uint,
+            _flags: libc::c_int,
+        ) -> isize {
+            let slice = unsafe { std::slice::from_raw_parts(hdrs, cnt as usize) };
+            CAPTURED.with(|captured| {
+                let mut captured = captured.borrow_mut();
+                captured.extend(
+                    slice
+                        .iter()
+                        .map(|h| (h.msg_name.is_null(), h.msg_namelen, h.msg_datalen)),
+                );
+            });
+            cnt as isize
+        }
+
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let peer = UdpSocket::bind((ip, 0)).unwrap();
+            let dst = peer.local_addr().unwrap();
+            let expected_namelen = socket2::SockAddr::from(dst).len();
+
+            for connected in [false, true] {
+                let send = UdpSocket::bind((ip, 0)).unwrap();
+                if connected {
+                    send.connect(dst).unwrap();
+                }
+                let state = UdpSocketState::new((&send).into()).unwrap();
+                let transmit = Transmit {
+                    destination: dst,
+                    ecn: Some(crate::EcnCodepoint::Ect0),
+                    contents: b"firstotherend",
+                    segment_size: Some(5),
+                    src_ip: None,
+                };
+
+                CAPTURED.with(|captured| captured.borrow_mut().clear());
+                send_via_sendmsg_x(&state, SockRef::from(&send), &transmit, capture_sendmsg_x)
+                    .unwrap();
+
+                let observed = CAPTURED.with(|captured| captured.borrow().clone());
+                let expected = if connected {
+                    vec![(true, 0, 5), (true, 0, 5), (true, 0, 3)]
+                } else {
+                    vec![
+                        (false, expected_namelen, 5),
+                        (false, expected_namelen, 5),
+                        (false, expected_namelen, 3),
+                    ]
+                };
+                assert_eq!(observed, expected, "ip={ip} connected={connected}");
+            }
+        }
     }
 }
 
