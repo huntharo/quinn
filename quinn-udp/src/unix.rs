@@ -51,7 +51,7 @@ pub struct UdpSocketState {
 
     // A connected socket can ignore (sendmsg_x) or reject (sendmsg) a
     // per-message destination. Check the peer before relying on the connection.
-    #[cfg(any(apple_fast, target_os = "macos"))]
+    #[cfg(apple)]
     pub(crate) apple_peer: Option<SocketAddr>,
 
     /// Cached `SO_SNDBUF`.
@@ -219,7 +219,7 @@ impl UdpSocketState {
             sendmsg_einval: AtomicBool::new(false),
             #[cfg(apple_fast)]
             apple_fast_path: AtomicBool::new(false),
-            #[cfg(any(apple_fast, target_os = "macos"))]
+            #[cfg(apple)]
             apple_peer: match io.peer_addr() {
                 Ok(peer) => Some(peer.as_socket().ok_or(io::ErrorKind::InvalidInput)?),
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => None,
@@ -635,7 +635,7 @@ pub(crate) fn send_single(
         cfg!(apple) || cfg!(target_os = "openbsd") || cfg!(target_os = "netbsd"),
         state.sendmsg_einval(),
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(apple)]
     if let Some(peer) = state.apple_peer {
         if peer != transmit.destination {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -1130,5 +1130,60 @@ mod tests {
         );
         assert_eq!(&buffer[..meta[0].len], b"ok");
         assert_eq!(meta[0].addr, sender.local_addr().unwrap());
+    }
+
+    #[cfg(apple)]
+    #[test]
+    fn apple_connected_send_single_tracks_peer_and_clears_destination() {
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let unconnected = UdpSocket::bind((ip, 0)).unwrap();
+            let unconnected_state = UdpSocketState::new((&unconnected).into()).unwrap();
+            assert_eq!(unconnected_state.apple_peer, None);
+
+            let send = UdpSocket::bind((ip, 0)).unwrap();
+            let peer = UdpSocket::bind((ip, 0)).unwrap();
+            let other = UdpSocket::bind((ip, 0)).unwrap();
+            let peer_addr = peer.local_addr().unwrap();
+            let other_addr = other.local_addr().unwrap();
+            send.connect(peer_addr).unwrap();
+            let state = UdpSocketState::new((&send).into()).unwrap();
+            assert_eq!(state.apple_peer, Some(peer_addr));
+
+            let mut packet = Transmit {
+                destination: other_addr,
+                ecn: Some(EcnCodepoint::Ect0),
+                contents: b"wrong peer",
+                segment_size: None,
+                src_ip: None,
+            };
+            assert_eq!(
+                send_single(&state, SockRef::from(&send), &packet)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            for socket in [&peer, &other] {
+                socket.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    socket.recv_from(&mut [0; 32]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            packet.destination = peer_addr;
+            for payload in [b"right peer".as_slice(), b"".as_slice()] {
+                packet.contents = payload;
+                send_single(&state, SockRef::from(&send), &packet).unwrap();
+                let mut buf = [0; 32];
+                let (len, from) = peer.recv_from(&mut buf).unwrap();
+                assert_eq!(from, send.local_addr().unwrap());
+                assert_eq!(&buf[..len], payload);
+            }
+        }
     }
 }
