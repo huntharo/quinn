@@ -713,6 +713,7 @@ pub struct MtuDiscoveryConfig {
     pub(crate) upper_bound: u16,
     pub(crate) minimum_change: u16,
     pub(crate) black_hole_cooldown: Duration,
+    pub(crate) probe_upper_bound_first: bool,
 }
 
 impl MtuDiscoveryConfig {
@@ -754,6 +755,19 @@ impl MtuDiscoveryConfig {
         self.minimum_change = value;
         self
     }
+
+    /// Try the effective upper bound first when starting a search.
+    ///
+    /// Enable this when the configured upper bound usually fits the path, e.g. on a controlled
+    /// network with a known MTU. A successful first probe completes the search in one round trip.
+    /// If the upper-bound probes are lost, discovery continues with the binary search.
+    /// The peer's advertised UDP payload limit still applies.
+    ///
+    /// Defaults to false.
+    pub fn probe_upper_bound_first(&mut self, enabled: bool) -> &mut Self {
+        self.probe_upper_bound_first = enabled;
+        self
+    }
 }
 
 impl Default for MtuDiscoveryConfig {
@@ -763,6 +777,7 @@ impl Default for MtuDiscoveryConfig {
             upper_bound: 1452,
             black_hole_cooldown: Duration::from_secs(60),
             minimum_change: 20,
+            probe_upper_bound_first: false,
         }
     }
 }

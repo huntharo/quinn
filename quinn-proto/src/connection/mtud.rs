@@ -289,6 +289,8 @@ struct SearchState {
     upper_bound: u16,
     /// The minimum change to stop the current binary search
     minimum_change: u16,
+    /// Whether to try the effective upper bound before taking a binary-search step
+    probe_upper_bound_first: bool,
     /// The UDP payload size we last sent a probe for
     last_probed_mtu: u16,
     /// Packet number of an in-flight probe (if any)
@@ -316,6 +318,7 @@ impl SearchState {
             lower_bound,
             upper_bound,
             minimum_change: config.minimum_change,
+            probe_upper_bound_first: config.probe_upper_bound_first,
             // During initialization, we consider the lower bound to have already been
             // successfully probed
             last_probed_mtu: lower_bound,
@@ -332,7 +335,18 @@ impl SearchState {
             self.upper_bound = self.last_probed_mtu - 1;
         }
 
-        let next_mtu = (self.lower_bound as i32 + self.upper_bound as i32) / 2;
+        if self.upper_bound <= self.lower_bound {
+            return None;
+        }
+        if std::mem::take(&mut self.probe_upper_bound_first)
+            && self.upper_bound - self.lower_bound >= self.minimum_change
+        {
+            return Some(self.upper_bound);
+        }
+
+        let lower = i32::from(self.lower_bound);
+        let upper = i32::from(self.upper_bound);
+        let next_mtu = ((lower + upper) / 2).max(lower + i32::from(self.minimum_change == 0));
 
         // Binary search stopping condition
         if ((next_mtu - self.last_probed_mtu as i32).unsigned_abs() as u16) < self.minimum_change {
@@ -795,6 +809,50 @@ mod tests {
 
         assert_eq!(mtud.current_mtu, 65527);
         assert!(completed(&mtud));
+    }
+
+    #[test]
+    fn mtu_discovery_upper_bound_first_reaches_peer_limit_in_one_probe() {
+        let mut config = MtuDiscoveryConfig::default();
+        config.upper_bound(9_000).probe_upper_bound_first(true);
+        let mut mtud = MtuDiscovery::new(1_200, 1_200, Some(8_192), config);
+
+        assert_eq!(
+            drive_to_completion(&mut mtud, Instant::now(), 8_192),
+            [8_192]
+        );
+        assert_eq!(mtud.current_mtu(), 8_192);
+    }
+
+    #[test]
+    fn mtu_discovery_upper_bound_first_falls_back_after_probe_losses() {
+        let mut config = MtuDiscoveryConfig::default();
+        config.upper_bound(8_192).probe_upper_bound_first(true);
+        let mut mtud = MtuDiscovery::new(1_200, 1_200, None, config);
+
+        let probes = drive_to_completion(&mut mtud, Instant::now(), 1_452);
+        assert_eq!(probes[..3], [8_192; 3]);
+        assert!(probes[3] < 8_192);
+        assert!((1_433..=1_452).contains(&mtud.current_mtu()));
+        assert!(completed(&mtud));
+    }
+
+    #[test]
+    fn mtu_discovery_zero_minimum_change_terminates_at_each_exact_limit() {
+        let now = Instant::now();
+        for upper_bound_first in [false, true] {
+            for path_limit in 1_200..=1_280 {
+                let mut config = MtuDiscoveryConfig::default();
+                config
+                    .upper_bound(1_280)
+                    .minimum_change(0)
+                    .probe_upper_bound_first(upper_bound_first);
+                let mut mtud = MtuDiscovery::new(1_200, 1_200, None, config);
+                drive_to_completion(&mut mtud, now, path_limit);
+                assert!(completed(&mtud));
+                assert_eq!(mtud.current_mtu(), path_limit);
+            }
+        }
     }
 
     #[test]
