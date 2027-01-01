@@ -51,7 +51,7 @@ pub struct UdpSocketState {
 
     // A connected socket can ignore (sendmsg_x) or reject (sendmsg) a
     // per-message destination. Check the peer before relying on the connection.
-    #[cfg(any(apple_fast, target_os = "macos"))]
+    #[cfg(apple)]
     pub(crate) apple_peer: Option<SocketAddr>,
 
     /// Cached `SO_SNDBUF`.
@@ -219,7 +219,7 @@ impl UdpSocketState {
             sendmsg_einval: AtomicBool::new(false),
             #[cfg(apple_fast)]
             apple_fast_path: AtomicBool::new(false),
-            #[cfg(any(apple_fast, target_os = "macos"))]
+            #[cfg(apple)]
             apple_peer: match io.peer_addr() {
                 Ok(peer) => Some(peer.as_socket().ok_or(io::ErrorKind::InvalidInput)?),
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => None,
@@ -622,6 +622,13 @@ pub(crate) fn send_single(
     io: SockRef<'_>,
     transmit: &Transmit<'_>,
 ) -> io::Result<()> {
+    #[cfg(apple)]
+    if state
+        .apple_peer
+        .is_some_and(|peer| peer != transmit.destination)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut hdr: libc::msghdr = unsafe { mem::zeroed() };
     let mut iov: libc::iovec = unsafe { mem::zeroed() };
     let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
@@ -635,11 +642,8 @@ pub(crate) fn send_single(
         cfg!(apple) || cfg!(target_os = "openbsd") || cfg!(target_os = "netbsd"),
         state.sendmsg_einval(),
     );
-    #[cfg(target_os = "macos")]
-    if let Some(peer) = state.apple_peer {
-        if peer != transmit.destination {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+    #[cfg(apple)]
+    if state.apple_peer.is_some() {
         // Darwin sendmsg returns EISCONN even for the connected peer.
         hdr.msg_name = std::ptr::null_mut();
         hdr.msg_namelen = 0;
