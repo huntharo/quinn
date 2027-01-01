@@ -313,6 +313,20 @@ impl ModelBbr {
         }
     }
 
+    /// Exit `Up`/`Refill` to `Down` on congestion while keeping recovery active
+    /// through the entire pre-exit probe flight (`self.delivery.last_id`).
+    fn exit_probe_on_congestion(&mut self, now: Instant) {
+        if self.recovery.is_none() {
+            self.recovery_window = self.cwnd;
+        }
+        self.recovery = Some(Recovery {
+            end_id: self.delivery.last_id,
+            cut: true,
+            probe_exit: Some(now),
+        });
+        self.enter(now, Down);
+    }
+
     fn finish_round(&mut self, now: Instant, limited: bool, inflight: u64) {
         let round = std::mem::take(&mut self.round);
         let excessive = round.lost > round.delivered.saturating_add(round.lost) / 50;
@@ -349,11 +363,7 @@ impl ModelBbr {
                     .max(floor);
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
                 if self.phase != Startup {
-                    if let Some(recovery) = self.recovery.as_mut() {
-                        recovery.cut = true;
-                        recovery.probe_exit.get_or_insert(now);
-                    }
-                    self.enter(now, Down);
+                    self.exit_probe_on_congestion(now);
                 }
             } else if !probing && (round.lost > 0 || round.ce) && self.phase != ProbeRtt {
                 let baseline = self.bounds.inflight_lo.min(cwnd);
@@ -691,15 +701,12 @@ impl Controller for ModelBbr {
             }
             if self.modern() && self.phase == Up {
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
-                if let Some(recovery) = self.recovery.as_mut() {
-                    recovery.probe_exit = Some(now);
-                }
                 // This probe-up congestion already capped inflight_hi and
                 // exited Up; clear it so finish_round does not penalize it
                 // again as Down-phase congestion while still recording any new
                 // Down-phase congestion in the remainder of the round.
                 self.round.clear_congestion();
-                self.enter(now, Down);
+                self.exit_probe_on_congestion(now);
             } else if fresh_ecn {
                 self.round.ce_cwnd.get_or_insert(pre_cut);
             }

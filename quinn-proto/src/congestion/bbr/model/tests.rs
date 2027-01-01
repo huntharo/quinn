@@ -469,6 +469,214 @@ fn round_end_probe_exit_suppresses_stale_probe_flight_congestion() {
 }
 
 #[test]
+fn probe_up_exit_extends_recovery_end_id_for_inflight_probe_packets() {
+    let rtt = Duration::from_millis(50);
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        for exit_by_ecn in [false, true] {
+            let t = Instant::now();
+            let mut b = sender(v, t);
+            flight(&mut b, t, rtt, 10);
+            let bw = b.bandwidth();
+            b.cwnd = 100 * b.mtu;
+            b.enter(t + rtt, Up);
+
+            // An initial small loss (<= cwnd/50) opens recovery with end_id = p1
+            // while remaining in Up.
+            let _p1 = b.on_packet_sent(t + rtt, 1200, 10, 0, false).unwrap();
+            b.on_congestion_event(
+                t + rtt + Duration::from_millis(1),
+                t + rtt,
+                false,
+                false,
+                1200,
+            );
+            assert_eq!(b.phase(), Up, "{v:?} ecn={exit_by_ecn}");
+
+            // More probe packets are transmitted in Up after recovery opened.
+            let probe_sent = t + rtt + Duration::from_millis(5);
+            let p2 = b.on_packet_sent(probe_sent, 1200, 11, 1200, false).unwrap();
+            let p3 = b.on_packet_sent(probe_sent, 1200, 12, 2400, false).unwrap();
+
+            // A later loss (> cwnd/50 cumulative) or ECN exits Up -> Down.
+            let exit_at = t + rtt + Duration::from_millis(10);
+            if exit_by_ecn {
+                b.on_congestion_event(exit_at, probe_sent, false, true, 0);
+            } else {
+                b.on_congestion_event(exit_at, probe_sent, false, false, 2 * 1200);
+            }
+            assert_eq!(b.phase(), Down, "{v:?} ecn={exit_by_ecn}");
+            let recovery = b.recovery.expect("probe exit must keep recovery active");
+            assert_eq!(recovery.end_id, p3.get(), "{v:?} ecn={exit_by_ecn}");
+            assert!(recovery.cut, "{v:?} ecn={exit_by_ecn}");
+            assert_eq!(
+                recovery.probe_exit,
+                Some(exit_at),
+                "{v:?} ecn={exit_by_ecn}"
+            );
+
+            // ACKing p2 (> p1, <= p3) must not end recovery while p3 is still in flight.
+            let ack_at = t + 2 * rtt;
+            b.on_delivery(p2, probe_sent);
+            b.on_ack(ack_at, probe_sent, 1200, false, &RttEstimator::new(rtt));
+            let above_bdp = b.bdp() + 1200;
+            b.on_end_acks(ack_at, above_bdp, false, None);
+            assert!(
+                b.recovery.is_some(),
+                "{v:?} ecn={exit_by_ecn}: recovery ended before pre-exit probe flight drained"
+            );
+
+            // Losing p3 (sent before exit_at) in the same ACK's detect_lost_packets
+            // must debit recovery_window without penalizing inflight_lo or bw_lo.
+            let rec_before = b.recovery_window;
+            b.on_congestion_event(ack_at, probe_sent, false, false, 1200);
+            assert_eq!(
+                b.recovery_window,
+                rec_before.saturating_sub(1200).max(b.floor()),
+                "{v:?} ecn={exit_by_ecn}"
+            );
+
+            flight(&mut b, t + 3 * rtt, rtt, 4);
+            assert_eq!(b.bounds.inflight_lo, u64::MAX, "{v:?} ecn={exit_by_ecn}");
+            assert_eq!(b.bounds.bw_lo, u64::MAX, "{v:?} ecn={exit_by_ecn}");
+            assert_eq!(b.bandwidth(), bw, "{v:?} ecn={exit_by_ecn}");
+
+            // After the post-exit flight ends recovery, a genuine new loss still
+            // lowers inflight_lo (and bw_lo in V2).
+            assert!(b.recovery.is_none(), "{v:?} ecn={exit_by_ecn}");
+            b.on_congestion_event(t + 4 * rtt, t + 3 * rtt, false, false, 1200);
+            flight(&mut b, t + 4 * rtt, rtt, 4);
+            assert!(b.bounds.inflight_lo < u64::MAX, "{v:?} ecn={exit_by_ecn}");
+            assert_eq!(b.bounds.bw_lo < u64::MAX, v == BbrVersion::V2);
+        }
+    }
+}
+
+#[test]
+fn round_end_probe_exit_preserves_recovery_across_prior_recovery_end() {
+    let rtt = Duration::from_millis(50);
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        // Case A: an ACK both clears an earlier recovery (s.id > r.end_id) and
+        // completes an Up or Refill round with excessive loss or ECN.
+        for (start_phase, ecn) in [(Up, false), (Refill, false), (Refill, true)] {
+            let t = Instant::now();
+            let mut b = sender(v, t);
+            flight(&mut b, t, rtt, 10);
+            let bw = b.bandwidth();
+            b.cwnd = 100 * b.mtu;
+            b.enter(t + rtt, start_phase);
+
+            // Initial small loss or ECN opens recovery with end_id = p1 without
+            // leaving start_phase yet.
+            let _p1 = b.on_packet_sent(t + rtt, 1200, 10, 0, false).unwrap();
+            b.on_congestion_event(
+                t + rtt + Duration::from_millis(1),
+                t + rtt,
+                false,
+                ecn,
+                if ecn { 0 } else { 1200 },
+            );
+            assert_eq!(b.phase(), start_phase, "{v:?} {start_phase:?} ecn={ecn}");
+
+            // More probe packets are sent before the round finishes.
+            let probe_sent = t + rtt + Duration::from_millis(5);
+            let p2 = b.on_packet_sent(probe_sent, 1200, 11, 1200, false).unwrap();
+            let p3 = b.on_packet_sent(probe_sent, 1200, 12, 2400, false).unwrap();
+
+            // ACKing p2 clears the old recovery (p2 > p1) and triggers finish_round
+            // (p2 > round_end), which exits to Down on congestion.
+            let exit_at = t + 2 * rtt;
+            b.on_delivery(p2, probe_sent);
+            b.on_ack(exit_at, probe_sent, 1200, false, &RttEstimator::new(rtt));
+            let above_bdp = b.bdp() + 1200;
+            b.on_end_acks(exit_at, above_bdp, false, None);
+            assert_eq!(b.phase(), Down, "{v:?} {start_phase:?} ecn={ecn}");
+            let recovery = b
+                .recovery
+                .expect("round-end probe exit must establish recovery");
+            assert_eq!(recovery.end_id, p3.get(), "{v:?} {start_phase:?} ecn={ecn}");
+            assert!(recovery.cut, "{v:?} {start_phase:?} ecn={ecn}");
+            assert_eq!(
+                recovery.probe_exit,
+                Some(exit_at),
+                "{v:?} {start_phase:?} ecn={ecn}"
+            );
+
+            // Losses/ECN declared in detect_lost_packets / process_ecn during the
+            // same on_ack_received call for pre-exit probe packet p3 must debit
+            // recovery_window for packet conservation without cutting cwnd again
+            // or penalizing inflight_lo / bw_lo.
+            assert!(
+                b.recovery_window < u64::MAX,
+                "{v:?} {start_phase:?} ecn={ecn}: new recovery epoch must initialize recovery_window"
+            );
+            let rec_before = b.recovery_window;
+            let cwnd_after_exit = b.cwnd;
+            b.on_congestion_event(exit_at, probe_sent, false, false, 1200);
+            assert_eq!(
+                b.recovery_window,
+                rec_before.saturating_sub(1200).max(b.floor()),
+                "{v:?} {start_phase:?} ecn={ecn}"
+            );
+            b.on_congestion_event(exit_at, probe_sent, false, true, 0);
+            assert_eq!(b.cwnd, cwnd_after_exit, "{v:?} {start_phase:?} ecn={ecn}");
+
+            flight(&mut b, t + 3 * rtt, rtt, 4);
+            assert_eq!(
+                b.bounds.inflight_lo,
+                u64::MAX,
+                "{v:?} {start_phase:?} ecn={ecn}"
+            );
+            assert_eq!(b.bounds.bw_lo, u64::MAX, "{v:?} {start_phase:?} ecn={ecn}");
+            assert_eq!(b.bandwidth(), bw, "{v:?} {start_phase:?} ecn={ecn}");
+        }
+
+        // Case B: recovery was still active when finish_round exited Up -> Down,
+        // but new probe packets were sent after the old recovery.end_id.
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, rtt, 10);
+        let bw = b.bandwidth();
+        b.cwnd = 100 * b.mtu;
+        b.enter(t + rtt, Up);
+
+        let p1 = b.on_packet_sent(t + rtt, 1200, 10, 0, false).unwrap();
+        b.on_congestion_event(
+            t + rtt + Duration::from_millis(1),
+            t + rtt,
+            false,
+            false,
+            1200,
+        );
+        let probe_sent = t + rtt + Duration::from_millis(5);
+        let p2 = b.on_packet_sent(probe_sent, 1200, 11, 1200, false).unwrap();
+        let p3 = b.on_packet_sent(probe_sent, 1200, 12, 2400, false).unwrap();
+
+        // ACKing p1 (== old end_id) finishes the round while recovery is still Some.
+        let exit_at = t + 2 * rtt;
+        b.on_delivery(p1, t + rtt);
+        b.on_ack(exit_at, t + rtt, 1200, false, &RttEstimator::new(rtt));
+        let above_bdp = b.bdp() + 1200;
+        b.on_end_acks(exit_at, above_bdp, false, None);
+        assert_eq!(b.phase(), Down, "{v:?}");
+        assert_eq!(b.recovery.unwrap().end_id, p3.get(), "{v:?}");
+
+        // Next ACK acknowledges p2 (> old end_id, <= p3); p3 loss afterwards
+        // must still be suppressed.
+        let ack2_at = exit_at + Duration::from_millis(1);
+        b.on_delivery(p2, probe_sent);
+        b.on_ack(ack2_at, probe_sent, 1200, false, &RttEstimator::new(rtt));
+        b.on_end_acks(ack2_at, above_bdp, false, None);
+        assert!(b.recovery.is_some(), "{v:?}");
+        b.on_congestion_event(ack2_at, probe_sent, false, false, 1200);
+
+        flight(&mut b, t + 3 * rtt, rtt, 4);
+        assert_eq!(b.bounds.inflight_lo, u64::MAX, "{v:?}");
+        assert_eq!(b.bounds.bw_lo, u64::MAX, "{v:?}");
+        assert_eq!(b.bandwidth(), bw, "{v:?}");
+    }
+}
+
+#[test]
 fn probe_rtt_exit_clears_round_congestion() {
     let rtt = Duration::from_millis(50);
     for v in [BbrVersion::V2, BbrVersion::V3] {
@@ -567,6 +775,100 @@ fn ecn_and_probe_loss_bursts_scale_constantly() {
     }
 }
 
+#[test]
+fn probe_exit_flight_drain_scales_constantly() {
+    let rtt = Duration::from_millis(50);
+    // Across growing pre-exit probe flights (n = 4, 16, 64, 256 packets sent
+    // after an initial small loss), draining alternating ACKs and losses of the
+    // remaining pre-exit flight must leave inflight_lo and bw_lo untouched for
+    // both on_congestion_event and finish_round exits.
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        for round_end_exit in [false, true] {
+            for flight_len in [4usize, 16, 64, 256] {
+                let t = Instant::now();
+                let mut b = sender(v, t);
+                flight(&mut b, t, rtt, 10);
+                let bw = b.bandwidth();
+                b.cwnd = 100 * b.mtu;
+                b.enter(t + rtt, Up);
+
+                let _initial = b.on_packet_sent(t + rtt, 1200, 10, 0, false).unwrap();
+                b.on_congestion_event(
+                    t + rtt + Duration::from_millis(1),
+                    t + rtt,
+                    false,
+                    false,
+                    1200,
+                );
+                assert_eq!(b.phase(), Up);
+
+                let probe_sent = t + rtt + Duration::from_millis(5);
+                let packets: Vec<_> = (0..flight_len)
+                    .map(|i| {
+                        b.on_packet_sent(
+                            probe_sent,
+                            1200,
+                            11 + i as u64,
+                            (1 + i as u64) * 1200,
+                            false,
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let last_probe_id = packets.last().unwrap().get();
+
+                let exit_at = t + 2 * rtt;
+                let above_bdp = b.bdp() + 1200;
+                let start_idx = if round_end_exit {
+                    b.on_delivery(packets[0], probe_sent);
+                    b.on_ack(exit_at, probe_sent, 1200, false, &RttEstimator::new(rtt));
+                    b.on_end_acks(exit_at, above_bdp, false, None);
+                    1
+                } else {
+                    b.on_congestion_event(exit_at, probe_sent, false, false, 2 * 1200);
+                    0
+                };
+                assert_eq!(
+                    b.phase(),
+                    Down,
+                    "{v:?} round_end={round_end_exit} n={flight_len}"
+                );
+                assert_eq!(b.recovery.unwrap().end_id, last_probe_id);
+
+                // Interleave partial ACKs and losses across the entire pre-exit flight.
+                for (offset, &pkt) in packets[start_idx..].iter().enumerate() {
+                    let now = exit_at + Duration::from_micros(offset as u64 + 1);
+                    if offset % 2 == 0 {
+                        b.on_delivery(pkt, probe_sent);
+                        b.on_ack(now, probe_sent, 1200, false, &RttEstimator::new(rtt));
+                        b.on_end_acks(now, above_bdp, false, None);
+                    } else {
+                        b.on_congestion_event(now, probe_sent, false, false, 1200);
+                    }
+                    assert!(
+                        b.recovery.is_some(),
+                        "{v:?} round_end={round_end_exit} n={flight_len} offset={offset}"
+                    );
+                }
+
+                flight(&mut b, t + 3 * rtt, rtt, 4);
+                assert!(b.recovery.is_none());
+                assert_eq!(
+                    b.bounds.inflight_lo,
+                    u64::MAX,
+                    "{v:?} round_end={round_end_exit} n={flight_len}"
+                );
+                assert_eq!(
+                    b.bounds.bw_lo,
+                    u64::MAX,
+                    "{v:?} round_end={round_end_exit} n={flight_len}"
+                );
+                assert!(b.bandwidth() >= bw);
+            }
+        }
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 proptest::proptest! {
     #[test]
@@ -582,7 +884,7 @@ proptest::proptest! {
             let mut inflight: Vec<(NonZeroU64, Instant)> = Vec::new();
             let mut pn = 10u64;
 
-            // Independent oracle state for single-cut-per-recovery-epoch ECN.
+            // Independent oracle state for recovery-epoch lifetime and single-cut ECN.
             let mut oracle_recovery_end: Option<u64> = None;
             let mut oracle_cut_in_epoch = false;
 
@@ -624,14 +926,15 @@ proptest::proptest! {
                             if oracle_recovery_end.is_some_and(|end| max_id > end) {
                                 oracle_recovery_end = None;
                                 oracle_cut_in_epoch = false;
-                            } else if oracle_recovery_end.is_some()
-                                && v != BbrVersion::V1
+                            }
+                            if v != BbrVersion::V1
                                 && was_probe
                                 && max_id > round_end_before
                                 && (round_ce
                                     || round_lost
                                         > round_delivered_after.saturating_add(round_lost) / 50)
                             {
+                                oracle_recovery_end = Some(b.delivery.last_id);
                                 oracle_cut_in_epoch = true;
                             }
                         }
@@ -644,6 +947,7 @@ proptest::proptest! {
                             .map_or_else(|| t.checked_sub(base_rtt).unwrap_or(t), |&(_, s)| s);
                         for k in 0..burst {
                             let cwnd_before = b.cwnd;
+                            let was_up = b.phase() == Up;
                             let already_cut = oracle_cut_in_epoch;
                             b.on_congestion_event(t + Duration::from_millis(k), sent, false, true, 0);
                             if oracle_recovery_end.is_none() {
@@ -655,6 +959,9 @@ proptest::proptest! {
                                 let expected = scale(cwnd_before, 0.7).max(b.floor());
                                 proptest::prop_assert_eq!(b.cwnd, expected, "{:?} k={}", v, k);
                                 oracle_cut_in_epoch = true;
+                                if was_up && v != BbrVersion::V1 {
+                                    oracle_recovery_end = Some(b.delivery.last_id);
+                                }
                             }
                         }
                     }
@@ -697,6 +1004,7 @@ proptest::proptest! {
                             oracle_recovery_end = Some(b.delivery.last_id);
                         }
                         if was_up && v != BbrVersion::V1 && b.phase() == Down {
+                            oracle_recovery_end = Some(b.delivery.last_id);
                             oracle_cut_in_epoch = true;
                         }
                     }
@@ -708,12 +1016,188 @@ proptest::proptest! {
                         oracle_cut_in_epoch = false;
                     }
                 }
+                proptest::prop_assert_eq!(
+                    b.recovery.map(|r| (r.end_id, r.cut)),
+                    oracle_recovery_end.map(|end| (end, oracle_cut_in_epoch)),
+                    "{:?} op={}",
+                    v,
+                    op
+                );
                 proptest::prop_assert!(b.cwnd >= b.floor());
                 proptest::prop_assert!(b.window() >= b.floor());
                 proptest::prop_assert!(b.window() <= b.cwnd);
                 proptest::prop_assert!(b.phase() != ProbeRtt || b.window() <= b.probe_window());
                 proptest::prop_assert!(b.bandwidth() == 0 || b.rate > 0);
             }
+        }
+    }
+
+    #[test]
+    fn probe_exit_recovery_protects_entire_pre_exit_flight(
+        start_in_refill in proptest::bool::ANY,
+        cwnd_mtus in 55..150u64,
+        pre_steps in proptest::collection::vec((0..5u8, 1..5u64, 1..10u64), 2..16),
+        post_ops in proptest::collection::vec((0..4u8, 1..4usize, 1..5u64), 1..16),
+    ) {
+        let rtt = Duration::from_millis(50);
+        for v in [BbrVersion::V2, BbrVersion::V3] {
+            let mut t = Instant::now();
+            let mut b = sender(v, t);
+            flight(&mut b, t, rtt, 10);
+            let bw = b.bandwidth();
+            t += rtt;
+            b.cwnd = cwnd_mtus * b.mtu;
+            b.enter(t, if start_in_refill { Refill } else { Up });
+
+            let mut inflight: Vec<(NonZeroU64, Instant)> = Vec::new();
+            let mut pn = 10u64;
+            let mut exited_on_congestion: Option<(Instant, u64)> = None;
+
+            for &(op, count, dt_ms) in &pre_steps {
+                if exited_on_congestion.is_some() {
+                    break;
+                }
+                t += Duration::from_millis(dt_ms);
+                match op {
+                    0 | 1 => {
+                        for _ in 0..count {
+                            let id = b
+                                .on_packet_sent(t, 1200, pn, inflight.len() as u64 * 1200, false)
+                                .unwrap();
+                            pn += 1;
+                            inflight.push((id, t));
+                        }
+                    }
+                    2 => {
+                        // Small loss (1 packet <= cwnd/50) or multi-packet loss.
+                        if let Some(&(_, sent)) = inflight.first() {
+                            let was_probe = matches!(b.phase(), Up | Refill);
+                            let hi_before = b.bounds.inflight_hi;
+                            b.on_congestion_event(t, sent, false, false, count * 1200);
+                            if was_probe && b.phase() == Down && b.bounds.inflight_hi <= hi_before {
+                                exited_on_congestion = Some((t, b.delivery.last_id));
+                            }
+                        }
+                    }
+                    3 => {
+                        // ECN mark.
+                        if let Some(&(_, sent)) = inflight.first() {
+                            let was_probe = matches!(b.phase(), Up | Refill);
+                            b.on_congestion_event(t, sent, false, true, 0);
+                            if was_probe && b.phase() == Down {
+                                exited_on_congestion = Some((t, b.delivery.last_id));
+                            }
+                        }
+                    }
+                    _ => {
+                        // Partial ACK that may clear an earlier recovery and finish the round.
+                        if !inflight.is_empty() {
+                            let take = (count as usize).min(inflight.len());
+                            let acked: Vec<_> = inflight.drain(..take).collect();
+                            let was_probe = matches!(b.phase(), Up | Refill);
+                            let round_ce = b.round.ce;
+                            let round_lost = b.round.lost;
+                            let round_delivered_after =
+                                b.round.delivered.saturating_add(acked.len() as u64 * 1200);
+                            let round_end_before = b.round_end;
+                            let mut max_id = 0u64;
+                            for (id, sent) in acked {
+                                max_id = max_id.max(id.get());
+                                b.on_delivery(id, sent);
+                                b.on_ack(t, sent, 1200, false, &RttEstimator::new(rtt));
+                            }
+                            let above_bdp = b.bdp() + 1200;
+                            b.on_end_acks(t, above_bdp, false, None);
+                            let round_congestion = was_probe
+                                && max_id > round_end_before
+                                && (round_ce
+                                    || round_lost
+                                        > round_delivered_after.saturating_add(round_lost) / 50);
+                            if round_congestion {
+                                proptest::prop_assert_eq!(b.phase(), Down);
+                                exited_on_congestion = Some((t, b.delivery.last_id));
+                            } else if !matches!(b.phase(), Up | Refill) {
+                                // Exited Up/Refill for a non-congestion reason; stop this sample.
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some((exit_at, pre_exit_end_id)) = exited_on_congestion else {
+                continue;
+            };
+
+            let rec = b.recovery.expect("congestion probe exit must keep recovery");
+            proptest::prop_assert!(b.recovery_window < u64::MAX);
+            proptest::prop_assert_eq!(rec.end_id, pre_exit_end_id);
+            proptest::prop_assert!(rec.cut);
+            proptest::prop_assert_eq!(rec.probe_exit, Some(exit_at));
+
+            let pre_exit_inflight: Vec<_> = inflight
+                .into_iter()
+                .filter(|&(id, sent)| id.get() <= pre_exit_end_id && sent < exit_at)
+                .collect();
+            let mut remaining = pre_exit_inflight;
+            let inflight_lo_before = b.bounds.inflight_lo;
+            let bw_lo_before = b.bounds.bw_lo;
+
+            // Drain remaining pre-exit probe packets through arbitrary ACK, loss,
+            // same-ACK detect_lost_packets, and ECN sequences without double-penalizing.
+            for &(op, take_n, dt_ms) in &post_ops {
+                if remaining.is_empty() {
+                    break;
+                }
+                t += Duration::from_millis(dt_ms);
+                match op {
+                    0 => {
+                        // ACK a subset of pre-exit packets, then declare another pre-exit
+                        // packet lost in the same on_ack_received call.
+                        let take = take_n.min(remaining.len());
+                        for (id, sent) in remaining.drain(..take) {
+                            b.on_delivery(id, sent);
+                            b.on_ack(t, sent, 1200, false, &RttEstimator::new(rtt));
+                        }
+                        b.on_end_acks(t, b.bdp() + 1200, false, None);
+                        proptest::prop_assert!(b.recovery.is_some());
+                        if let Some((_, lost_sent)) = remaining.pop() {
+                            b.on_congestion_event(t, lost_sent, false, false, 1200);
+                        }
+                    }
+                    1 => {
+                        // Out-of-order ACK of the newest remaining pre-exit packet.
+                        let (id, sent) = remaining.pop().unwrap();
+                        b.on_delivery(id, sent);
+                        b.on_ack(t, sent, 1200, false, &RttEstimator::new(rtt));
+                        b.on_end_acks(t, b.bdp() + 1200, false, None);
+                        proptest::prop_assert!(b.recovery.is_some());
+                    }
+                    2 => {
+                        // Loss of a pre-exit packet.
+                        let (_, sent) = remaining.remove(0);
+                        b.on_congestion_event(t, sent, false, false, 1200);
+                    }
+                    _ => {
+                        // Duplicate ECN from the pre-exit flight.
+                        let (_, sent) = remaining[0];
+                        let cwnd_before = b.cwnd;
+                        b.on_congestion_event(t, sent, false, true, 0);
+                        proptest::prop_assert_eq!(b.cwnd, cwnd_before);
+                    }
+                }
+                proptest::prop_assert!(b.cwnd >= b.floor());
+                proptest::prop_assert!(b.window() >= b.floor());
+                proptest::prop_assert!(b.window() <= b.cwnd);
+            }
+
+            // Finish the round with a clean post-exit flight; recovery ends and
+            // short-term bounds remain untouched.
+            flight(&mut b, t + rtt, rtt, 4);
+            proptest::prop_assert!(b.recovery.is_none());
+            proptest::prop_assert_eq!(b.bounds.inflight_lo, inflight_lo_before);
+            proptest::prop_assert_eq!(b.bounds.bw_lo, bw_lo_before);
+            proptest::prop_assert!(b.bandwidth() >= bw);
         }
     }
 }
