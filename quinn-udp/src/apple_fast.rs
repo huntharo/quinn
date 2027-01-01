@@ -67,12 +67,18 @@ fn send_via_sendmsg_x(
     }
 
     // Destination, traffic class and source address are common to all
-    // segments. The kernel only reads their storage on send.
-    let addr = socket2::SockAddr::from(transmit.destination);
+    // segments. The kernel only reads their storage on send. Omit msg_name on
+    // connected sockets so we avoid per-header destination copies and match
+    // Darwin sendmsg's connected-socket contract.
+    let addr = state
+        .apple_peer
+        .is_none()
+        .then(|| socket2::SockAddr::from(transmit.destination));
+    let (msg_name, msg_namelen) = msg_name_for_peer(addr.as_ref());
     let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
     let mut template = msghdr_x {
-        msg_name: addr.as_ptr() as *mut _,
-        msg_namelen: addr.len(),
+        msg_name,
+        msg_namelen,
         msg_iov: std::ptr::null_mut(),
         msg_iovlen: 1,
         msg_control: std::ptr::null_mut(),
@@ -104,6 +110,13 @@ fn send_via_sendmsg_x(
         })
         .map(|n| n as usize)
     })
+}
+
+fn msg_name_for_peer(addr: Option<&socket2::SockAddr>) -> (*mut libc::c_void, libc::socklen_t) {
+    match addr {
+        Some(addr) => (addr.as_ptr() as *mut _, addr.len()),
+        None => (std::ptr::null_mut(), 0),
+    }
 }
 
 // A short sendmsg_x result counts datagrams. Never return WouldBlock after
@@ -202,6 +215,284 @@ fn enobufs_preserves_every_reported_prefix() {
     })
     .unwrap_err();
     assert!(crate::send_retry(&err).is_none());
+}
+
+#[cfg(test)]
+mod simulation_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    #[test]
+    fn deterministic_send_batch_retry_simulation() {
+        use io::ErrorKind::{InvalidData, WouldBlock, WriteZero};
+
+        let mut saw_short_write = false;
+        let mut saw_full_would_block = false;
+        let mut saw_partial_would_block = false;
+        let mut saw_partial_enobufs = false;
+
+        for seed in 0..64u64 {
+            let mut rng = SplitMix64(seed ^ 0xA5A5_5A5A_1234_5678);
+            let count = 1 + rng.gen_range(BATCH_SIZE);
+            let seg_size = [1usize, 5, 64, 1200][rng.gen_range(4)];
+            let tail = 1 + rng.gen_range(seg_size);
+            let total_len = (count - 1) * seg_size + tail;
+            let payload: Vec<u8> = (0..total_len)
+                .map(|i| (i.wrapping_mul(31) ^ (seed as usize)) as u8)
+                .collect();
+            let expected_chunks: Vec<&[u8]> = payload.chunks(seg_size).collect();
+            assert_eq!(expected_chunks.len(), count);
+
+            let mut offset = 0usize;
+            let mut delivered: Vec<Vec<u8>> = Vec::new();
+            let mut faults_remaining = 8usize;
+            let mut total_calls = 0usize;
+
+            while offset < payload.len() {
+                let remaining_slice = &payload[offset..];
+                let remaining_chunks: Vec<&[u8]> = remaining_slice.chunks(seg_size).collect();
+                let res = send_batch(remaining_chunks.len(), seg_size, |sent| {
+                    total_calls += 1;
+                    let left = remaining_chunks.len() - sent;
+                    if faults_remaining > 0 && rng.gen_range(3) == 0 {
+                        faults_remaining -= 1;
+                        let fault = rng.gen_range(2);
+                        if fault == 0 {
+                            if sent == 0 {
+                                saw_full_would_block = true;
+                            } else {
+                                saw_partial_would_block = true;
+                            }
+                            return Err(WouldBlock.into());
+                        }
+                        if cfg!(target_os = "macos") && sent != 0 {
+                            saw_partial_enobufs = true;
+                            return Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+                        }
+                        if sent == 0 {
+                            saw_full_would_block = true;
+                        } else {
+                            saw_partial_would_block = true;
+                        }
+                        return Err(WouldBlock.into());
+                    }
+                    let accept = 1 + rng.gen_range(left);
+                    if accept < left {
+                        saw_short_write = true;
+                    }
+                    for chunk in &remaining_chunks[sent..sent + accept] {
+                        delivered.push(chunk.to_vec());
+                    }
+                    Ok(accept)
+                });
+
+                // Safety: delivered datagrams are always an exact prefix of expected_chunks.
+                assert_eq!(
+                    delivered.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                    expected_chunks[..delivered.len()].to_vec(),
+                    "seed={seed}: prefix mismatch"
+                );
+
+                match res {
+                    Ok(()) => {
+                        offset = payload.len();
+                    }
+                    Err(err) if err.kind() == WouldBlock => {
+                        // Must never return plain WouldBlock after progress in this attempt.
+                        assert_eq!(
+                            delivered.len() * seg_size,
+                            offset,
+                            "seed={seed}: plain WouldBlock returned after partial progress"
+                        );
+                    }
+                    Err(err) if err.kind() == WriteZero => {
+                        let partial = err
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<crate::PartialSend>())
+                            .expect("partial retry error must carry PartialSend");
+                        assert!(partial.bytes > 0 && partial.bytes < remaining_slice.len());
+                        assert_eq!(offset + partial.bytes, delivered.len() * seg_size);
+                        offset += partial.bytes;
+                    }
+                    Err(err) => panic!("seed={seed}: unexpected error {err:?}"),
+                }
+            }
+
+            assert_eq!(
+                delivered.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+                expected_chunks,
+                "seed={seed}: final delivery mismatch"
+            );
+            // Linear work bound: each call either advances >= 1 datagram or consumes 1 fault.
+            assert!(
+                total_calls <= count + 8,
+                "seed={seed}: excessive calls {total_calls} > {}",
+                count + 8
+            );
+        }
+
+        assert!(saw_short_write, "witness: short write not exercised");
+        assert!(
+            saw_full_would_block,
+            "witness: full WouldBlock not exercised"
+        );
+        assert!(
+            saw_partial_would_block,
+            "witness: partial WouldBlock not exercised"
+        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                saw_partial_enobufs,
+                "witness: partial ENOBUFS not exercised"
+            );
+        }
+
+        // Terminal fault contracts.
+        assert_eq!(
+            send_batch(3, 10, |sent| if sent == 0 { Ok(1) } else { Ok(0) })
+                .unwrap_err()
+                .kind(),
+            WriteZero
+        );
+        assert_eq!(
+            send_batch(3, 10, |sent| if sent == 0 { Ok(1) } else { Ok(5) })
+                .unwrap_err()
+                .kind(),
+            InvalidData
+        );
+    }
+
+    #[test]
+    fn send_batch_scaling_is_linear_across_n_2n_4n() {
+        for n in [8usize, 16, 32] {
+            // Clean sendmsg_x: O(1) syscall per batch.
+            let mut clean_calls = 0;
+            send_batch(n, 1200, |sent| {
+                clean_calls += 1;
+                Ok(n - sent)
+            })
+            .unwrap();
+            assert_eq!(clean_calls, 1);
+
+            // send_single fallback: O(n) syscalls (1 per datagram).
+            let mut fallback_calls = 0;
+            send_batch(n, 1200, |_| {
+                fallback_calls += 1;
+                Ok(1)
+            })
+            .unwrap();
+            assert_eq!(fallback_calls, n);
+
+            // Worst-case partial-send retry drain (1 accepted, then WouldBlock):
+            // total calls = 2n - 1 (strictly linear, never O(n^2)).
+            let mut remaining = n;
+            let mut retry_calls = 0;
+            while remaining > 0 {
+                let mut accepted_this_round = false;
+                let res = send_batch(remaining, 1200, |_| {
+                    retry_calls += 1;
+                    if !accepted_this_round {
+                        accepted_this_round = true;
+                        Ok(1)
+                    } else {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                });
+                match res {
+                    Ok(()) => remaining = 0,
+                    Err(err) => {
+                        let partial = err
+                            .get_ref()
+                            .unwrap()
+                            .downcast_ref::<crate::PartialSend>()
+                            .unwrap();
+                        assert_eq!(partial.bytes, 1200);
+                        remaining -= 1;
+                    }
+                }
+            }
+            assert_eq!(retry_calls, 2 * n - 1);
+        }
+    }
+
+    #[test]
+    fn connected_sendmsg_x_omits_msg_name() {
+        let addr = socket2::SockAddr::from(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 4433)));
+        let (name, len) = msg_name_for_peer(Some(&addr));
+        assert!(!name.is_null());
+        assert_eq!(len, addr.len());
+
+        let (connected_name, connected_len) = msg_name_for_peer(None);
+        assert!(connected_name.is_null());
+        assert_eq!(connected_len, 0);
+    }
+
+    #[test]
+    fn connected_fast_path_fallback_on_missing_symbol_disables_batching_and_sends() {
+        let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let recv = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        send.connect(recv.local_addr().unwrap()).unwrap();
+        let state = UdpSocketState::new((&send).into()).unwrap();
+        // SAFETY: macOS test host supports sendmsg_x; we simulate fallback via resolver returning None.
+        unsafe { state.set_apple_fast_path() };
+        assert!(state.is_apple_fast_path_enabled());
+        assert_eq!(state.max_gso_segments(), BATCH_SIZE);
+
+        // Simulate symbol lookup failure disabling the fast path mid-stream.
+        assert!(state.resolve_apple_fast_fn::<fn()>(|| None).is_none());
+        assert!(!state.is_apple_fast_path_enabled());
+        assert_eq!(state.max_gso_segments(), 1);
+
+        // Off-peer transmit queued before fallback must still be rejected with InvalidInput.
+        let wrong = Transmit {
+            destination: other.local_addr().unwrap(),
+            ecn: None,
+            contents: b"firstother",
+            segment_size: Some(5),
+            src_ip: None,
+        };
+        assert_eq!(
+            super::send(&state, SockRef::from(&send), &wrong)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // In-flight multi-segment batch queued before fallback must still split cleanly via send_single.
+        recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let packet = Transmit {
+            destination: recv.local_addr().unwrap(),
+            ecn: Some(crate::EcnCodepoint::Ect0),
+            contents: b"firstotherend",
+            segment_size: Some(5),
+            src_ip: None,
+        };
+        super::send(&state, SockRef::from(&send), &packet).unwrap();
+        for expected in packet.contents.chunks(5) {
+            let mut buf = [0u8; 32];
+            let (len, from) = recv.recv_from(&mut buf).unwrap();
+            assert_eq!(from, send.local_addr().unwrap());
+            assert_eq!(&buf[..len], expected);
+        }
+    }
 }
 
 fn prepare_control(

@@ -956,7 +956,10 @@ fn apple_segment_boundaries_and_ecn_survive_fallback() {
             let rx = UdpSocketState::new((&recv).into()).unwrap();
             if fast {
                 // SAFETY: same macOS test host requirement as apple_fast_datapath.
-                unsafe { tx.set_apple_fast_path() };
+                unsafe {
+                    tx.set_apple_fast_path();
+                    rx.set_apple_fast_path();
+                }
             }
             recv.set_nonblocking(false).unwrap();
             recv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
@@ -1098,4 +1101,262 @@ fn apple_connected_socket_rejects_a_different_destination() {
         );
     }
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[cfg(apple)]
+#[test]
+fn apple_connected_model_across_families_and_paths() {
+    #[derive(Copy, Clone, Debug)]
+    enum Family {
+        V4,
+        V6,
+        DualStackV4Mapped,
+    }
+
+    let fast_modes: &[bool] = if cfg!(apple_fast) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    for family in [Family::V4, Family::V6, Family::DualStackV4Mapped] {
+        for connected in [false, true] {
+            for &fast in fast_modes {
+                let (send, peer, other, peer_dst, other_dst, src_ip) = match family {
+                    Family::V4 => {
+                        let send = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+                        let peer = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+                        let other =
+                            Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+                        let peer_dst = peer.local_addr().unwrap().as_socket().unwrap();
+                        let other_dst = other.local_addr().unwrap().as_socket().unwrap();
+                        (
+                            send,
+                            peer,
+                            other,
+                            peer_dst,
+                            other_dst,
+                            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                        )
+                    }
+                    Family::V6 => {
+                        let send = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+                        let peer = Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+                        let other =
+                            Socket::from(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap());
+                        let peer_dst = peer.local_addr().unwrap().as_socket().unwrap();
+                        let other_dst = other.local_addr().unwrap().as_socket().unwrap();
+                        (
+                            send,
+                            peer,
+                            other,
+                            peer_dst,
+                            other_dst,
+                            Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                        )
+                    }
+                    Family::DualStackV4Mapped => {
+                        let send = Socket::new(
+                            socket2::Domain::IPV6,
+                            socket2::Type::DGRAM,
+                            Some(socket2::Protocol::UDP),
+                        )
+                        .unwrap();
+                        send.set_only_v6(false).unwrap();
+                        send.bind(&socket2::SockAddr::from(
+                            "[::]:0".parse::<SocketAddr>().unwrap(),
+                        ))
+                        .unwrap();
+                        let peer = Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+                        let other =
+                            Socket::from(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+                        let peer_dst = SocketAddr::V6(SocketAddrV6::new(
+                            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                            peer.local_addr().unwrap().as_socket().unwrap().port(),
+                            0,
+                            0,
+                        ));
+                        let other_dst = SocketAddr::V6(SocketAddrV6::new(
+                            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                            other.local_addr().unwrap().as_socket().unwrap().port(),
+                            0,
+                            0,
+                        ));
+                        (send, peer, other, peer_dst, other_dst, None)
+                    }
+                };
+
+                if connected {
+                    send.connect(&socket2::SockAddr::from(peer_dst)).unwrap();
+                }
+
+                let tx = UdpSocketState::new((&send).into()).unwrap();
+                let rx_peer = UdpSocketState::new((&peer).into()).unwrap();
+                let rx_other = UdpSocketState::new((&other).into()).unwrap();
+
+                #[cfg(apple_fast)]
+                if fast {
+                    // SAFETY: macOS test host supports sendmsg_x/recvmsg_x.
+                    unsafe {
+                        tx.set_apple_fast_path();
+                        rx_peer.set_apple_fast_path();
+                        rx_other.set_apple_fast_path();
+                    }
+                }
+                #[cfg(not(apple_fast))]
+                let _ = fast;
+
+                // 1. Sends to `other_dst` (non-empty and empty): oracle requires rejection
+                //    with zero leakage when connected, and delivery to `other` when unconnected.
+                for payload in [b"off-peer".as_slice(), b"".as_slice()] {
+                    let pkt = Transmit {
+                        destination: other_dst,
+                        ecn: Some(EcnCodepoint::Ect0),
+                        contents: payload,
+                        segment_size: None,
+                        src_ip,
+                    };
+                    let res = tx.try_send((&send).into(), &pkt);
+                    if connected {
+                        assert_eq!(
+                            res.unwrap_err().kind(),
+                            io::ErrorKind::InvalidInput,
+                            "family={family:?} fast={fast} payload_len={}",
+                            payload.len()
+                        );
+                        for (sock, state) in [(&peer, &rx_peer), (&other, &rx_other)] {
+                            sock.set_nonblocking(true).unwrap();
+                            let mut buf = [0u8; 64];
+                            let mut meta = [RecvMeta::default()];
+                            assert_eq!(
+                                state
+                                    .recv(sock.into(), &mut [IoSliceMut::new(&mut buf)], &mut meta)
+                                    .unwrap_err()
+                                    .kind(),
+                                io::ErrorKind::WouldBlock
+                            );
+                        }
+                    } else {
+                        res.unwrap();
+                        other.set_nonblocking(false).unwrap();
+                        other
+                            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                            .unwrap();
+                        let mut buf = [0u8; 64];
+                        let mut meta = [RecvMeta::default()];
+                        let n = rx_other
+                            .recv((&other).into(), &mut [IoSliceMut::new(&mut buf)], &mut meta)
+                            .unwrap();
+                        assert_eq!(n, 1);
+                        assert_eq!(&buf[..meta[0].len], payload);
+                        assert_eq!(meta[0].ecn, pkt.ecn);
+                    }
+                }
+
+                // 2. Sends to `peer_dst` across ECN codepoints and empty/non-empty payloads.
+                peer.set_nonblocking(false).unwrap();
+                peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                for (payload, ecn) in [
+                    (b"hello-peer".as_slice(), None),
+                    (b"ecn-ect0".as_slice(), Some(EcnCodepoint::Ect0)),
+                    (b"ecn-ect1".as_slice(), Some(EcnCodepoint::Ect1)),
+                    (b"".as_slice(), Some(EcnCodepoint::Ect0)),
+                ] {
+                    let pkt = Transmit {
+                        destination: peer_dst,
+                        ecn,
+                        contents: payload,
+                        segment_size: None,
+                        src_ip,
+                    };
+                    tx.try_send((&send).into(), &pkt).unwrap();
+                    let mut buf = [0u8; 64];
+                    let mut meta = [RecvMeta::default()];
+                    let n = rx_peer
+                        .recv((&peer).into(), &mut [IoSliceMut::new(&mut buf)], &mut meta)
+                        .unwrap();
+                    assert_eq!(n, 1);
+                    assert_eq!(
+                        &buf[..meta[0].len],
+                        payload,
+                        "family={family:?} connected={connected} fast={fast}"
+                    );
+                    assert_eq!(
+                        meta[0].ecn, ecn,
+                        "family={family:?} connected={connected} fast={fast}"
+                    );
+                }
+
+                // 3. Under apple_fast, verify maximal BATCH_SIZE batch delivery (with a short tail)
+                //    and BATCH_SIZE + 1 rejection with zero leakage on both connected and unconnected sockets.
+                #[cfg(apple_fast)]
+                {
+                    let seg_size = 7usize;
+                    let total_len = (quinn_udp::BATCH_SIZE - 1) * seg_size + 3;
+                    let batch_payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+                    let batch_pkt = Transmit {
+                        destination: peer_dst,
+                        ecn: Some(EcnCodepoint::Ect0),
+                        contents: &batch_payload,
+                        segment_size: Some(seg_size),
+                        src_ip,
+                    };
+                    tx.try_send((&send).into(), &batch_pkt).unwrap();
+
+                    let mut received = Vec::with_capacity(quinn_udp::BATCH_SIZE);
+                    while received.len() < quinn_udp::BATCH_SIZE {
+                        let mut storage = [[0u8; 32]; quinn_udp::BATCH_SIZE];
+                        let mut iovs: Vec<IoSliceMut<'_>> = storage
+                            .iter_mut()
+                            .map(|b| IoSliceMut::new(&mut b[..]))
+                            .collect();
+                        let mut metas = [RecvMeta::default(); quinn_udp::BATCH_SIZE];
+                        let n = rx_peer.recv((&peer).into(), &mut iovs, &mut metas).unwrap();
+                        assert!(n >= 1);
+                        for i in 0..n {
+                            assert_eq!(
+                                metas[i].ecn,
+                                Some(EcnCodepoint::Ect0),
+                                "family={family:?} connected={connected} fast={fast}"
+                            );
+                            received.push(storage[i][..metas[i].len].to_vec());
+                        }
+                    }
+                    let expected: Vec<Vec<u8>> = batch_payload
+                        .chunks(seg_size)
+                        .map(|chunk| chunk.to_vec())
+                        .collect();
+                    assert_eq!(
+                        received, expected,
+                        "family={family:?} connected={connected} fast={fast}"
+                    );
+
+                    // Over-sized batch (BATCH_SIZE + 1 segments) must be rejected with zero leakage.
+                    let oversized = vec![0x5Au8; quinn_udp::BATCH_SIZE + 1];
+                    let bad_batch = Transmit {
+                        destination: peer_dst,
+                        ecn: None,
+                        contents: &oversized,
+                        segment_size: Some(1),
+                        src_ip,
+                    };
+                    assert_eq!(
+                        tx.try_send((&send).into(), &bad_batch).unwrap_err().kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    peer.set_nonblocking(true).unwrap();
+                    let mut buf = [0u8; 32];
+                    let mut meta = [RecvMeta::default()];
+                    assert_eq!(
+                        rx_peer
+                            .recv((&peer).into(), &mut [IoSliceMut::new(&mut buf)], &mut meta)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                }
+            }
+        }
+    }
 }
