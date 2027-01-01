@@ -2010,6 +2010,11 @@ impl Connection {
                             time_sent: info.time_sent,
                         },
                     );
+                } else if info.size == 0 {
+                    self.stats.path.lost_ack_only_packets += 1;
+                } else {
+                    debug_assert_ne!(info.path_generation, self.path.generation());
+                    self.stats.path.lost_old_path_packets += 1;
                 }
             }
 
