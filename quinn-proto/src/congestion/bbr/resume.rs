@@ -112,6 +112,7 @@ pub(super) struct Resume {
     initial_bytes: u64,
     first_probe: Option<u64>,
     last_probe: Option<u64>,
+    entry_flight: u64,
     pipe: u64,
     jump: u64,
     start: Instant,
@@ -140,6 +141,7 @@ impl Resume {
             initial_bytes: 0,
             first_probe: None,
             last_probe: None,
+            entry_flight: 0,
             pipe: 0,
             jump: 0,
             start: now,
@@ -323,8 +325,9 @@ impl Bbr {
 
     fn validate_flight(&mut self, flight: u64) {
         let r = self.resume.as_mut().unwrap();
-        if flight < self.init_cwnd || flight <= r.pipe || r.first_probe.is_none() {
-            self.cwnd = r.pipe.max(self.init_cwnd).min(self.cwnd);
+        let baseline = r.pipe.max(r.entry_flight);
+        if flight < self.init_cwnd || flight <= baseline || r.first_probe.is_none() {
+            self.cwnd = baseline.max(self.init_cwnd).min(self.cwnd);
             self.pacing_rate = 0;
             r.finish(ResumeOutcome::Underused);
         } else {
@@ -378,7 +381,8 @@ impl Bbr {
                 return;
             }
             r.phase = Unvalidated;
-            r.pipe = flight;
+            r.entry_flight = flight;
+            r.pipe = 0;
             r.start = now;
             r.jump = jump;
             r.rtt = rtt;

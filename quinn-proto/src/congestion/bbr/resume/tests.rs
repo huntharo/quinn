@@ -214,6 +214,145 @@ fn partially_acked_flight_retreats_to_half_pipe() {
     assert!(b.resume_phase().is_none());
 }
 
+fn jumped_with_flight(now: Instant, saved_bytes: u64, entry_flight: u64) -> Bbr {
+    let mut b = prepared(now, saved_bytes);
+    let extra_packets = entry_flight / 1200;
+    for i in 1..=extra_packets {
+        b.resume_sent(10 + i, 1200, IW + i * 1200);
+    }
+    b.resume_ack(
+        now,
+        Some(RTT),
+        RTT,
+        IW,
+        10,
+        (extra_packets > 0).then_some(11),
+        entry_flight,
+    );
+    assert_eq!(b.resume_phase(), Some(Unvalidated));
+    assert_eq!(b.window(), saved_bytes / 2);
+    b
+}
+
+#[test]
+fn nonzero_entry_flight_validates_without_false_underuse() {
+    let now = Instant::now();
+    let entry_flight = 2 * IW;
+
+    // jump = 36_000 <= 2 * entry_flight (48_000): exiting Unvalidated by filling cwnd
+    // after pre-jump packets are ACKed must validate rather than abort as Underused.
+    let mut b = jumped_with_flight(now, 6 * IW, entry_flight);
+    let jump = 3 * IW;
+    let expected_pacing = BandwidthEstimation::bw_from_delta(jump, RTT).unwrap();
+    // Acknowledge all pre-jump in-flight packets (pn 11..=30).
+    b.resume_ack(now + RTT / 2, Some(RTT), RTT, entry_flight, 30, None, 0);
+    assert_eq!(b.resume_phase(), Some(Unvalidated));
+    // Fill the jump window with probe packets.
+    b.resume_sent(31, IW, IW);
+    b.resume_sent(32, IW, 2 * IW);
+    b.resume_sent(33, IW, jump);
+    assert_eq!(b.resume_phase(), Some(Validating));
+    assert_eq!(b.window(), jump);
+    assert_eq!(b.pacing_rate, expected_pacing);
+    b.resume_ack(now + RTT, Some(RTT), RTT, jump, 33, None, 0);
+    assert_eq!(b.resume_phase(), Some(Normal));
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Validated));
+    assert_eq!(b.max_bandwidth.get_estimate(), expected_pacing);
+
+    // Exiting Unvalidated via ACK of first_probe after pre-jump packets are ACKed
+    // must also validate when flight exceeds the single-counted pipe.
+    let mut b = jumped_with_flight(now, 8 * IW, entry_flight);
+    b.resume_sent(31, 1200, entry_flight + 1200);
+    b.resume_ack(
+        now + RTT / 2,
+        Some(RTT),
+        RTT,
+        entry_flight,
+        30,
+        Some(31),
+        1200,
+    );
+    b.resume_sent(32, 3 * IW - 1200, 3 * IW);
+    assert_eq!(b.resume_phase(), Some(Unvalidated));
+    // ACK first_probe (1200 bytes): pipe = 24_000 + 1_200 = 25_200 < flight = 34_800.
+    // With double-counting, pipe would have been 49_200 >= 34_800 and aborted Underused.
+    b.resume_ack(now + RTT, Some(RTT), RTT, 1200, 31, Some(32), 3 * IW - 1200);
+    assert_eq!(b.resume_phase(), Some(Validating));
+    assert_eq!(b.window(), 3 * IW - 1200);
+    b.resume_ack(now + RTT, Some(RTT), RTT, 3 * IW - 1200, 32, None, 0);
+    assert_eq!(b.resume_phase(), Some(Normal));
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Validated));
+
+    // App-limited flight that stays at or below entry_flight is still classified Underused
+    // and keeps the pre-jump entry_flight window rather than shrinking to init_cwnd.
+    let mut b = jumped_with_flight(now, 20 * IW, entry_flight);
+    b.resume_sent(31, 1200, entry_flight + 1200);
+    b.resume_ack(now + RTT / 2, Some(RTT), RTT, IW, 20, Some(21), IW + 1200);
+    assert_eq!(b.resume_delay(now + RTT, 1200, IW + 1200), None);
+    assert_eq!(b.resume_phase(), Some(Normal));
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Underused));
+    assert_eq!(b.window(), entry_flight);
+    assert_eq!(b.pacing_rate, 0);
+}
+
+#[test]
+fn nonzero_entry_flight_safe_retreat_does_not_double_count_or_credit_unacked() {
+    let now = Instant::now();
+    let entry_flight = 2 * IW;
+
+    // 1. Congestion before any post-entry ACK must not credit unacknowledged entry_flight.
+    let mut b = jumped_with_flight(now, 20 * IW, entry_flight);
+    b.resume_sent(31, 1200, entry_flight + 1200);
+    b.on_congestion_event(now, now, false, false, 1200);
+    assert_eq!(b.resume_phase(), Some(SafeRetreat));
+    assert_eq!(b.window(), 2400);
+    b.resume_ack(now + RTT, Some(RTT), RTT, entry_flight + 1200, 31, None, 0);
+    assert_eq!(b.resume_phase(), Some(Normal));
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Retreated));
+    assert_eq!(b.window(), 2400);
+
+    // 2. Congestion after all pre-jump in-flight packets are ACKed credits them once
+    // (entry_flight / 2), not twice (entry_flight).
+    let mut b = jumped_with_flight(now, 20 * IW, entry_flight);
+    b.resume_sent(31, IW, entry_flight + IW);
+    b.resume_ack(
+        now + RTT / 2,
+        Some(RTT),
+        RTT,
+        entry_flight,
+        30,
+        Some(31),
+        IW,
+    );
+    b.on_congestion_event(now + RTT / 2, now, false, true, 0);
+    assert_eq!(b.resume_phase(), Some(SafeRetreat));
+    assert_eq!(b.window(), entry_flight / 2);
+    b.resume_ack(now + RTT, Some(RTT), RTT, IW, 31, None, 0);
+    assert_eq!(b.resume_phase(), Some(Normal));
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Retreated));
+    assert_eq!(b.window(), entry_flight / 2);
+
+    // 3. Congestion after partial pre-jump ACK credits only the acknowledged portion,
+    // and SafeRetreat exit also uses single-counted pipe (verified across an MTU bump).
+    let mut b = jumped_with_flight(now, 20 * IW, entry_flight);
+    b.resume_sent(31, 1200, entry_flight + 1200);
+    // Only half of entry_flight (IW = 12_000) is ACKed before congestion.
+    b.resume_ack(now + RTT / 4, Some(RTT), RTT, IW, 20, Some(21), IW + 1200);
+    b.interrupt_resume();
+    assert_eq!(b.resume_phase(), Some(SafeRetreat));
+    assert_eq!(b.window(), IW / 2);
+    // Simulate an MTU update raising cwnd during SafeRetreat (min_cwnd = 4 * 1200 = 4800),
+    // or a larger MTU whose min_cwnd exceeds single-counted pipe / 2.
+    b.on_mtu_update(2400);
+    assert_eq!(b.window(), 4 * 2400);
+    // Remaining packets are lost except 1200 bytes; total acked pipe = IW + 1200 = 13_200,
+    // so SafeRetreat exit clamps cwnd to pipe / 2 = 6600 (not (entry_flight + IW + 1200) / 2 = 18_600).
+    b.resume_ack(now + RTT, Some(RTT), RTT, 1200, 31, None, 0);
+    assert_eq!(b.resume_phase(), Some(Normal));
+    assert_eq!(b.resume_outcome(), Some(ResumeOutcome::Retreated));
+    assert_eq!(b.window(), (IW + 1200) / 2);
+}
+
 proptest! {
     #[test]
     fn arbitrary_windows_never_exceed_half_or_cap(bytes in any::<u64>(), cap in any::<u64>()) {
