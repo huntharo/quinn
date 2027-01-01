@@ -263,9 +263,9 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
-        let bdpf = bdp as f64;
-        let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
+        // Preserve sub-microsecond samples and avoid overflowing an integer
+        // duration * rate intermediate before applying the gain.
+        let cwnd = (self.min_rtt.as_secs_f64() * bw as f64 * f64::from(gain)) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
             return self.init_cwnd;
@@ -674,5 +674,39 @@ mod tests {
             .on_ack(start + interval * 3, start + interval, 1200, 0, false);
 
         assert_eq!(bbr.metrics().bandwidth_estimate, Some(960_000));
+    }
+}
+
+#[cfg(test)]
+mod target_window_tests {
+    use super::*;
+
+    fn target(bytes_per_us: u64, min_rtt: Duration, gain: f32) -> u64 {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let start = Instant::now();
+        let us = Duration::from_micros(1);
+        for i in 0..2 {
+            let sent = start + us * i;
+            bbr.max_bandwidth.on_sent(sent, bytes_per_us);
+            bbr.max_bandwidth
+                .on_ack(sent + us, sent, bytes_per_us, 0, false);
+        }
+        assert_eq!(bbr.max_bandwidth.get_estimate(), bytes_per_us * 1_000_000);
+        bbr.min_rtt = min_rtt;
+        bbr.get_target_cwnd(gain)
+    }
+
+    #[test]
+    fn target_preserves_fractional_microseconds() {
+        assert_eq!(target(12_000, Duration::from_nanos(500), 2.0), 12_000);
+    }
+
+    #[test]
+    fn target_handles_large_rate_duration_product() {
+        // The final byte count fits in u64, but microseconds times bytes/s does not.
+        assert_eq!(
+            target(1_000_000, Duration::from_secs(20), 1.0),
+            20_000_000_000_000
+        );
     }
 }
