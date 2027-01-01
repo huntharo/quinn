@@ -77,11 +77,11 @@ impl UdpSenderHelperSocket for Arc<UdpSocketInner> {
 
     fn try_send(&self, transmit: &udp::Transmit<'_>) -> io::Result<()> {
         let send = || self.inner.try_send((&self.io).into(), transmit);
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         {
             try_send_io(&self.io, send)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(target_vendor = "apple"))]
         {
             self.io.try_io(Interest::WRITABLE, send)
         }
@@ -130,7 +130,7 @@ impl AsyncUdpSocket for Arc<UdpSocketInner> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn try_send_io(
     socket: &tokio::net::UdpSocket,
     send: impl FnOnce() -> io::Result<()>,
@@ -151,7 +151,7 @@ fn try_send_io(
     partial.map_or(result, Err)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_vendor = "apple"))]
 #[tokio::test]
 async fn partial_would_block_clears_cached_writability() {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -159,6 +159,20 @@ async fn partial_would_block_clears_cached_writability() {
     // ENOBUFS waits on a timer. It must leave the cached readiness intact.
     let full = try_send_io(&socket, || Err(io::Error::from_raw_os_error(55))).unwrap_err();
     assert_eq!(full.raw_os_error(), Some(55));
+    let partial_enobufs = try_send_io(&socket, || {
+        Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            udp::PartialSend {
+                bytes: 3,
+                error: io::Error::from_raw_os_error(55),
+            },
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(
+        udp::send_retry(&partial_enobufs).map(|(n, e)| (n, e.raw_os_error())),
+        Some((3, Some(55)))
+    );
     let error = try_send_io(&socket, || {
         Err(io::Error::new(
             io::ErrorKind::WriteZero,

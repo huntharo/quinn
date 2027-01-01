@@ -285,12 +285,12 @@ impl std::error::Error for PartialSend {
     }
 }
 
-/// Return the accepted prefix length and the cause of a retryable macOS send failure.
+/// Return the accepted prefix length and the cause of a retryable Apple send failure.
 ///
 /// Retry only `transmit.contents[prefix..]` with the original addressing and
 /// segmentation. Wait for writability after a partial `WouldBlock`. Back off
 /// after `ENOBUFS`, since the socket can stay writable while the interface is full.
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 pub fn send_retry(error: &io::Error) -> Option<(usize, &io::Error)> {
     if error.raw_os_error() == Some(libc::ENOBUFS) {
         return Some((0, error));
@@ -438,6 +438,76 @@ mod tests {
             Some(5),
             "segment_size < content_len should yield effective segment_size"
         );
+    }
+
+    #[cfg(apple)]
+    #[test]
+    fn send_retry_classifies_apple_errors() {
+        let enobufs = io::Error::from_raw_os_error(libc::ENOBUFS);
+        assert_eq!(
+            send_retry(&enobufs).map(|(n, e)| (n, e.raw_os_error())),
+            Some((0, Some(libc::ENOBUFS)))
+        );
+
+        let would_block = io::Error::from(io::ErrorKind::WouldBlock);
+        assert!(send_retry(&would_block).is_none());
+
+        let zero_partial_wb = io::Error::new(
+            io::ErrorKind::WriteZero,
+            PartialSend {
+                bytes: 0,
+                error: io::ErrorKind::WouldBlock.into(),
+            },
+        );
+        assert!(send_retry(&zero_partial_wb).is_none());
+
+        let zero_partial_enobufs = io::Error::new(
+            io::ErrorKind::WriteZero,
+            PartialSend {
+                bytes: 0,
+                error: io::Error::from_raw_os_error(libc::ENOBUFS),
+            },
+        );
+        assert!(send_retry(&zero_partial_enobufs).is_none());
+
+        let partial_wb = io::Error::new(
+            io::ErrorKind::WriteZero,
+            PartialSend {
+                bytes: 1200,
+                error: io::ErrorKind::WouldBlock.into(),
+            },
+        );
+        assert_eq!(
+            send_retry(&partial_wb).map(|(n, e)| (n, e.kind())),
+            Some((1200, io::ErrorKind::WouldBlock))
+        );
+
+        let partial_enobufs = io::Error::new(
+            io::ErrorKind::WriteZero,
+            PartialSend {
+                bytes: 1200,
+                error: io::Error::from_raw_os_error(libc::ENOBUFS),
+            },
+        );
+        assert_eq!(
+            send_retry(&partial_enobufs).map(|(n, e)| (n, e.raw_os_error())),
+            Some((1200, Some(libc::ENOBUFS)))
+        );
+
+        let partial_emsgsize = io::Error::new(
+            io::ErrorKind::WriteZero,
+            PartialSend {
+                bytes: 1200,
+                error: io::Error::from_raw_os_error(libc::EMSGSIZE),
+            },
+        );
+        assert!(send_retry(&partial_emsgsize).is_none());
+
+        let plain_write_zero = io::Error::from(io::ErrorKind::WriteZero);
+        assert!(send_retry(&plain_write_zero).is_none());
+
+        let permission_denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(send_retry(&permission_denied).is_none());
     }
 
     fn make_transmit(contents: &[u8], segment_size: Option<usize>) -> Transmit<'_> {

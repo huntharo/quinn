@@ -1210,7 +1210,7 @@ pub(crate) struct State {
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
     buffered_transmit: Option<BufferedTransmit>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     send_retry: crate::runtime::SendRetry,
     remote_address: watch::Sender<SocketAddr>,
 }
@@ -1255,7 +1255,7 @@ impl State {
             runtime,
             send_buffer: Vec::new(),
             buffered_transmit: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             send_retry: Default::default(),
             remote_address: watch::Sender::new(remote_address),
         }
@@ -1263,7 +1263,7 @@ impl State {
 
     fn discard_buffered_transmit(&mut self) {
         self.buffered_transmit = None;
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         self.send_retry.reset();
     }
 
@@ -1316,11 +1316,11 @@ impl State {
             };
 
             let transmit = udp_transmit(&t, &self.send_buffer[..t.size]);
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             let result =
                 self.send_retry
                     .poll_send(sender.as_mut(), self.runtime.as_ref(), transmit, cx);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(target_vendor = "apple"))]
             let result = sender.as_mut().poll_send(&transmit, cx);
             match result {
                 Poll::Pending => {
@@ -1654,7 +1654,7 @@ mod initial_retry;
 
 #[cfg(all(
     test,
-    target_os = "macos",
+    target_vendor = "apple",
     feature = "runtime-tokio",
     feature = "rustls-ring"
 ))]

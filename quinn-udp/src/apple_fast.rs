@@ -140,8 +140,7 @@ fn send_batch(
             Err(error)
                 if sent != 0
                     && (error.kind() == io::ErrorKind::WouldBlock
-                        || (cfg!(target_os = "macos")
-                            && error.raw_os_error() == Some(libc::ENOBUFS))) =>
+                        || error.raw_os_error() == Some(libc::ENOBUFS)) =>
             {
                 // Only the final datagram may be short, and it is still unsent.
                 let partial = crate::PartialSend {
@@ -181,7 +180,6 @@ fn short_send_retries_only_unsent_datagrams() {
     })
     .unwrap_err();
     assert_eq!(err.kind(), WriteZero);
-    #[cfg(target_os = "macos")]
     assert_eq!(
         crate::send_retry(&err).map(|(n, e)| (n, e.kind())),
         Some((1452, WouldBlock))
@@ -192,7 +190,6 @@ fn short_send_retries_only_unsent_datagrams() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn enobufs_preserves_every_reported_prefix() {
     for count in 1..=BATCH_SIZE {
@@ -385,10 +382,8 @@ mod simulation_tests {
                         }
                         // WouldBlock
                         6..=7 => Err(io::ErrorKind::WouldBlock.into()),
-                        // ENOBUFS (macOS retryable partial error)
-                        8 if cfg!(target_os = "macos") => {
-                            Err(io::Error::from_raw_os_error(libc::ENOBUFS))
-                        }
+                        // ENOBUFS (Apple retryable partial error)
+                        8 => Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
                         _ => {
                             let left = rem_count - sent;
                             for chunk in &rem_chunks[sent..sent + left] {
@@ -405,16 +400,26 @@ mod simulation_tests {
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         // Must never return raw WouldBlock after advancing within this send_batch call.
+                        assert!(crate::send_retry(&e).is_none());
                         assert_eq!(delivered.len(), byte_offset / seg_size);
                     }
                     Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                        assert_eq!(
+                            crate::send_retry(&e).map(|(n, cause)| (n, cause.raw_os_error())),
+                            Some((0, Some(libc::ENOBUFS)))
+                        );
                         assert_eq!(delivered.len(), byte_offset / seg_size);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WriteZero => {
+                        let (retry_bytes, retry_cause) = crate::send_retry(&e)
+                            .expect("WriteZero from backpressure must be retryable via send_retry");
                         let partial = e
                             .get_ref()
                             .and_then(|inner| inner.downcast_ref::<crate::PartialSend>())
                             .expect("WriteZero from backpressure must carry PartialSend");
+                        assert_eq!(retry_bytes, partial.bytes);
+                        assert_eq!(retry_cause.kind(), partial.error.kind());
+                        assert_eq!(retry_cause.raw_os_error(), partial.error.raw_os_error());
                         assert!(partial.bytes > 0);
                         assert!(partial.bytes < remaining.len());
                         assert_eq!(partial.bytes % seg_size, 0);
@@ -452,9 +457,7 @@ mod simulation_tests {
         assert_eq!(err.raw_os_error(), Some(libc::EMSGSIZE));
 
         assert!(saw_partial_would_block);
-        if cfg!(target_os = "macos") {
-            assert!(saw_partial_enobufs);
-        }
+        assert!(saw_partial_enobufs);
     }
 
     #[test]

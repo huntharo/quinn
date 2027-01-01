@@ -1,4 +1,4 @@
-//! Backpressure for macOS interface queues, independent of socket writability.
+//! Backpressure for Apple interface queues and partial sends, independent of socket writability.
 
 use std::{
     io,

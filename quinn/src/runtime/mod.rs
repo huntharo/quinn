@@ -181,7 +181,7 @@ where
             match this.socket.try_send(transmit) {
                 // The connection owns the pending bytes across polls and socket
                 // rebinds. Let it decide when to retry the unsent suffix.
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Err(e) if udp::send_retry(&e).is_some() => return Poll::Ready(Err(e)),
                 // We thought the socket was writable, but it wasn't, then retry so that either another
                 // `writable().await` call determines that the socket is indeed not writable and
@@ -202,9 +202,9 @@ where
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 mod send_retry;
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) use send_retry::SendRetry;
 
 /// Limits I/O error logging to one message per minute.
@@ -311,6 +311,81 @@ mod tests {
 
         assert!(matches!(result, Poll::Ready(Ok(()))));
         assert!(sender.last_send_error.is_some());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn apple_retryable_send_errors_propagate_without_logging() {
+        let transmit = Transmit {
+            destination: SocketAddr::from(([127, 0, 0, 1], 4433)),
+            ecn: None,
+            contents: b"abcdef",
+            segment_size: Some(3),
+            src_ip: None,
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for make_error in [
+            || {
+                io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    udp::PartialSend {
+                        bytes: 3,
+                        error: io::ErrorKind::WouldBlock.into(),
+                    },
+                )
+            },
+            || {
+                io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    udp::PartialSend {
+                        bytes: 3,
+                        error: io::Error::from_raw_os_error(55),
+                    },
+                )
+            },
+            || io::Error::from_raw_os_error(55),
+        ] {
+            let mut sender = Box::pin(UdpSenderHelper::new(ErrorSocket(make_error), |_| {
+                future::ready(Ok(()))
+            }));
+            let result = sender.as_mut().poll_send(&transmit, &mut cx);
+            match result {
+                Poll::Ready(Err(e)) => assert!(udp::send_retry(&e).is_some()),
+                other => panic!("expected retryable Err, got {other:?}"),
+            }
+            assert!(sender.last_send_error.is_none());
+        }
+
+        // Plain WriteZero (not a retryable PartialSend) is still logged and ignored.
+        let mut sender = Box::pin(UdpSenderHelper::new(
+            ErrorSocket(|| io::Error::from(io::ErrorKind::WriteZero)),
+            |_| future::ready(Ok(())),
+        ));
+        let result = sender.as_mut().poll_send(&transmit, &mut cx);
+        assert!(matches!(result, Poll::Ready(Ok(()))));
+        assert!(sender.last_send_error.is_some());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    struct ErrorSocket(fn() -> io::Error);
+
+    #[cfg(target_vendor = "apple")]
+    impl Debug for ErrorSocket {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("ErrorSocket")
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    impl UdpSenderHelperSocket for ErrorSocket {
+        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
+            Err((self.0)())
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            2
+        }
     }
 
     #[derive(Debug)]

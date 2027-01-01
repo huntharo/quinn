@@ -13,19 +13,19 @@ async fn retry_while_pending_and_duplicate_retry() {
     retry_while_blocked(Backpressure::Pending, false).await;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[tokio::test(start_paused = true)]
 async fn retry_during_send_backoff() {
     retry_while_blocked(Backpressure::PartialSend, false).await;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[tokio::test(start_paused = true)]
 async fn retried_flight_gets_fresh_backoff() {
     retry_while_blocked(Backpressure::Enobufs, false).await;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 #[tokio::test(start_paused = true)]
 async fn invalid_retry_preserves_pending_suffix() {
     retry_while_blocked(Backpressure::PartialSend, true).await;
@@ -108,7 +108,7 @@ async fn retry_while_blocked(pressure: Backpressure, corrupt: bool) {
     let first = sends
         .try_recv()
         .expect("fresh Initial before backoff expires");
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if matches!(pressure, Backpressure::Enobufs) {
         // The first fresh send also hit ENOBUFS. It gets the first 1 ms delay,
         // even if a duplicate Retry arrives while the new timer is armed.
@@ -205,9 +205,9 @@ fn decode(cursor: &mut io::Cursor<&[u8]>) -> ProtectedHeader {
 #[derive(Debug, Copy, Clone)]
 enum Backpressure {
     Pending,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     PartialSend,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     Enobufs,
 }
 
@@ -232,11 +232,11 @@ impl UdpSender for Sender {
             self.count += 1;
             match self.pressure {
                 Backpressure::Pending if matches!(self.count, 2 | 4) => return Poll::Pending,
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Backpressure::Enobufs if matches!(self.count, 2 | 3) => {
                     return Poll::Ready(Err(io::Error::from_raw_os_error(55)));
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(target_vendor = "apple")]
                 Backpressure::PartialSend if self.count == 2 => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -254,7 +254,7 @@ impl UdpSender for Sender {
 
     fn max_transmit_segments(&self) -> usize {
         match self.pressure {
-            #[cfg(target_os = "macos")]
+            #[cfg(target_vendor = "apple")]
             Backpressure::PartialSend => 2,
             _ => 1,
         }
