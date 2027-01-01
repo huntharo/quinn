@@ -941,13 +941,7 @@ fn draining_error_queue_before_send_prevents_absorption() {
 #[test]
 fn apple_segment_boundaries_and_ecn_survive_fallback() {
     // A batch can be queued before fast-path symbol resolution disables batching.
-    for (fast, connected) in [
-        (false, false),
-        #[cfg(target_os = "macos")]
-        (false, true),
-        (true, false),
-        (true, true),
-    ] {
+    for (fast, connected) in [(false, false), (false, true), (true, false), (true, true)] {
         for ip in [
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -1026,9 +1020,9 @@ fn apple_empty_datagram_and_invalid_batches() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 #[test]
-fn macos_connected_sendmsg_uses_only_the_connected_peer() {
+fn apple_connected_sendmsg_uses_only_the_connected_peer() {
     let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
