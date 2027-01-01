@@ -170,6 +170,8 @@ pub struct Connection {
     /// The value that the server included in the Source Connection ID field of a Retry packet, if
     /// one was received
     retry_src_cid: Option<ConnectionId>,
+    /// Whether we are awaiting the first real RTT sample after accepting a Retry packet
+    awaiting_post_retry_rtt: bool,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<EndpointEventInner>,
     /// Whether the spin bit is in use for this connection
@@ -319,6 +321,7 @@ impl Connection {
             orig_rem_cid: rem_cid,
             initial_dst_cid: init_cid,
             retry_src_cid: None,
+            awaiting_post_retry_rtt: false,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
@@ -1538,6 +1541,7 @@ impl Connection {
     /// configuration in the [`TransportConfig`].
     pub fn path_changed(&mut self, now: Instant) {
         self.resume_enabled = false;
+        self.awaiting_post_retry_rtt = false;
         self.path
             .reset(now, &self.config, self.peer_max_udp_payload_size());
         self.timers.stop(Timer::Pacing);
@@ -1645,6 +1649,7 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            self.awaiting_post_retry_rtt = false;
             sample = Some(rtt.saturating_sub(ack_delay).max(self.path.rtt.min()));
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
@@ -2066,8 +2071,7 @@ impl Connection {
     // that window up to a whole byte.
     fn retry_rate_limit(&self) -> Option<u64> {
         let rate = self.config.max_outgoing_bytes_per_second?.max(1);
-        (self.retry_src_cid.is_some()
-            && self.path.first_packet_after_rtt_sample.is_none()
+        (self.awaiting_post_retry_rtt
             && rate as f64 * self.path.rtt.get().as_secs_f64()
                 <= self.path.congestion.window() as f64 * 1.25)
             .then_some(rate)
@@ -2168,7 +2172,7 @@ impl Connection {
             SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
         };
         let mut base = self.path.rtt.pto_base();
-        if self.path.first_packet_after_rtt_sample.is_none() && self.retry_src_cid.is_some() {
+        if self.awaiting_post_retry_rtt {
             // A stateless Retry can be much faster than processing the ClientHello.
             // Allow at least one configured initial RTT until we have an ACK sample.
             base = base.max(self.config.initial_rtt);
@@ -3050,6 +3054,7 @@ impl Connection {
             .filter(|rtt| !rtt.is_zero());
         self.path
             .reset_for_retry(now, &self.config, retry_rtt, first_sent.unwrap_or(now));
+        self.awaiting_post_retry_rtt = true;
         self.pto_count = 0;
         self.app_limited = false;
         self.timers.stop(Timer::Pacing);

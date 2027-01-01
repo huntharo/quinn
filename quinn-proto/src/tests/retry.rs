@@ -379,6 +379,60 @@ fn retry_preserves_careful_resume() {
     assert_eq!(bbr.resume_outcome(), None);
 }
 
+#[test]
+fn path_changed_after_retry_does_not_reenable_retry_overrides() {
+    // Compare an established connection that underwent Retry against one that did not.
+    // Using a low rate limit makes current_mtu / rate (1200 / 1000 = 1.2s) exceed the
+    // normal 3 * initial_rtt (999ms) PTO if Retry-only overrides were falsely re-enabled.
+    let run = |with_retry: bool| {
+        let mut config =
+            ClientConfig::new(Arc::new(client_crypto_with_alpn(vec![b"test".to_vec()])));
+        Arc::get_mut(&mut config.transport)
+            .unwrap()
+            .max_outgoing_bytes_per_second(Some(1_000))
+            .mtu_discovery_config(None);
+
+        let mut server =
+            ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(vec![b"test".to_vec()])));
+        let mut server_transport = TransportConfig::default();
+        server_transport.mtu_discovery_config(None);
+        server.transport_config(Arc::new(server_transport));
+
+        let mut pair = Pair::new(Default::default(), server);
+        if with_retry {
+            pair.server.handle_incoming = Box::new(validate_incoming);
+        }
+        pair.latency = RTT / 2;
+        let (ch, _) = pair.connect_with(config);
+
+        let now = pair.time;
+        pair.client_conn_mut(ch).path_changed(now);
+
+        // Send a stream packet so pacer tokens are consumed, then drop it to arm PTO.
+        let stream = pair.client_streams(ch).open(Dir::Uni).unwrap();
+        pair.client_send(ch, stream).write(&[0x55; 1000]).unwrap();
+        pair.drive_client();
+        assert_eq!(pair.server.inbound.len(), 1);
+        pair.server.inbound.clear();
+
+        let pto_deadline = pair.client_conn_mut(ch).poll_timeout().unwrap();
+        let pto_delay = pto_deadline - now;
+
+        // When PTO fires, the tail loss probe must be emitted immediately (exempt from pacing),
+        // even though 1000 B/s has not yet refilled a full 1200-byte MTU.
+        pair.time = pto_deadline;
+        pair.drive_client();
+        let probes_sent = pair.server.inbound.len();
+        (pto_delay, probes_sent)
+    };
+
+    let (without_retry_pto, without_retry_probes) = run(false);
+    let (with_retry_pto, with_retry_probes) = run(true);
+    assert_eq!(with_retry_pto, without_retry_pto);
+    assert_eq!(without_retry_probes, 2);
+    assert_eq!(with_retry_probes, 2);
+}
+
 // Exercise the same two-datagram flight with or without a hybrid key share.
 fn split_hello() -> ClientConfig {
     let mut protocols = vec![b"test".to_vec()];
