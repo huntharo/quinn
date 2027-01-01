@@ -31,6 +31,18 @@ async fn invalid_retry_preserves_pending_suffix() {
     retry_while_blocked(Backpressure::PartialSend, true).await;
 }
 
+#[cfg(target_vendor = "apple")]
+#[tokio::test(start_paused = true)]
+async fn retry_during_partial_would_block_discards_suffix() {
+    retry_while_blocked(Backpressure::PartialWouldBlock, false).await;
+}
+
+#[cfg(target_vendor = "apple")]
+#[tokio::test(start_paused = true)]
+async fn invalid_retry_preserves_partial_would_block_suffix() {
+    retry_while_blocked(Backpressure::PartialWouldBlock, true).await;
+}
+
 async fn retry_while_blocked(pressure: Backpressure, corrupt: bool) {
     let (client_config, server_config) = split_hello();
     let mut server = proto::Endpoint::new(Arc::default(), Some(Arc::new(server_config)), true);
@@ -52,6 +64,8 @@ async fn retry_while_blocked(pressure: Backpressure, corrupt: bool) {
             pressure,
             attempts,
             count: 0,
+            #[cfg(target_vendor = "apple")]
+            blocked_suffix: false,
         }),
         Arc::new(TokioRuntime),
     );
@@ -97,6 +111,14 @@ async fn retry_while_blocked(pressure: Backpressure, corrupt: bool) {
     queue_retry();
     poll();
     if corrupt {
+        #[cfg(target_vendor = "apple")]
+        if matches!(pressure, Backpressure::PartialWouldBlock) {
+            // Partial WouldBlock arms no timer, so the preserved suffix sends
+            // immediately once the socket becomes writable again.
+            assert_eq!(sends.try_recv().unwrap(), blocked);
+            assert!(sends.is_empty());
+            return;
+        }
         assert!(sends.is_empty());
         tokio::time::advance(Duration::from_millis(1)).await;
         poll();
@@ -208,6 +230,8 @@ enum Backpressure {
     #[cfg(target_vendor = "apple")]
     PartialSend,
     #[cfg(target_vendor = "apple")]
+    PartialWouldBlock,
+    #[cfg(target_vendor = "apple")]
     Enobufs,
 }
 
@@ -216,6 +240,8 @@ struct Sender {
     pressure: Backpressure,
     attempts: mpsc::UnboundedSender<Vec<u8>>,
     count: usize,
+    #[cfg(target_vendor = "apple")]
+    blocked_suffix: bool,
 }
 
 impl UdpSender for Sender {
@@ -224,6 +250,11 @@ impl UdpSender for Sender {
         tx: &udp::Transmit<'_>,
         _: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
+        #[cfg(target_vendor = "apple")]
+        if self.blocked_suffix {
+            self.blocked_suffix = false;
+            return Poll::Pending;
+        }
         for datagram in tx
             .contents
             .chunks(tx.segment_size.unwrap_or(tx.contents.len()))
@@ -246,6 +277,17 @@ impl UdpSender for Sender {
                         },
                     )));
                 }
+                #[cfg(target_vendor = "apple")]
+                Backpressure::PartialWouldBlock if self.count == 2 => {
+                    self.blocked_suffix = true;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        udp::PartialSend {
+                            bytes: tx.segment_size.unwrap(),
+                            error: io::ErrorKind::WouldBlock.into(),
+                        },
+                    )));
+                }
                 _ => {}
             }
         }
@@ -255,7 +297,7 @@ impl UdpSender for Sender {
     fn max_transmit_segments(&self) -> usize {
         match self.pressure {
             #[cfg(target_vendor = "apple")]
-            Backpressure::PartialSend => 2,
+            Backpressure::PartialSend | Backpressure::PartialWouldBlock => 2,
             _ => 1,
         }
     }

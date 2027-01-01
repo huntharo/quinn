@@ -1764,4 +1764,115 @@ mod retry_tests {
     async fn close_replaces_pending_suffix_and_retries_close() {
         interrupt_pending_batch(false).await;
     }
+
+    #[derive(Clone, Debug, Default)]
+    struct PartialWouldBlockSender {
+        sends: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        block_next: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl UdpSender for PartialWouldBlockSender {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            transmit: &udp::Transmit<'_>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.block_next.swap(false, Ordering::Relaxed) {
+                return Poll::Pending;
+            }
+            let mut sends = self.sends.lock().unwrap();
+            sends.push(transmit.contents.to_vec());
+            match sends.len() {
+                1 => {
+                    self.block_next.store(true, Ordering::Relaxed);
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        udp::PartialSend {
+                            bytes: 3,
+                            error: io::ErrorKind::WouldBlock.into(),
+                        },
+                    )))
+                }
+                // Keep the replacement packet buffered so we can compare it byte-for-byte
+                // against `state.send_buffer` before `drive_transmit` clears the buffer.
+                2 => Poll::Pending,
+                _ => Poll::Ready(Ok(())),
+            }
+        }
+
+        fn max_transmit_segments(&self) -> usize {
+            2
+        }
+    }
+
+    async fn interrupt_partial_would_block_batch(rebind: bool) {
+        let mut roots = rustls::RootCertStore::empty();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        roots.add(cert.cert.into()).unwrap();
+        let config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let mut endpoint = proto::Endpoint::new(Arc::default(), None, true);
+        let destination = ([127, 0, 0, 1], 4433).into();
+        let (handle, conn) = endpoint
+            .connect(TokioRuntime.now(), config, destination, "localhost")
+            .unwrap();
+        let (events, rx) = mpsc::unbounded_channel();
+        let sender = PartialWouldBlockSender::default();
+        let mut state = State::new(
+            conn,
+            handle,
+            mpsc::unbounded_channel().0,
+            rx,
+            oneshot::channel().0,
+            Box::pin(sender.clone()),
+            Arc::new(TokioRuntime),
+        );
+        let shared = Shared::default();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // First send accepts "old" (3 bytes), hits partial WouldBlock, and yields Pending on suffix.
+        state.send_buffer = b"oldip".to_vec();
+        state.buffered_transmit = Some(BufferedTransmit {
+            after_retry: false,
+            closing: false,
+            transmit: proto::Transmit {
+                destination,
+                size: 5,
+                segment_size: Some(3),
+                src_ip: None,
+                ecn: None,
+            },
+        });
+        state.drive_transmit(&mut cx).unwrap();
+        assert_eq!(
+            sender.sends.lock().unwrap().as_slice(),
+            &[b"oldip".to_vec()]
+        );
+        assert!(state.buffered_transmit.is_some());
+
+        if rebind {
+            events
+                .send(ConnectionEvent::Rebind(Box::pin(sender.clone())))
+                .unwrap();
+            state.process_conn_events(&shared, &mut cx).unwrap();
+        } else {
+            state.close(0u32.into(), Bytes::new(), &shared);
+        }
+
+        // Next transmit must start at offset 0 (no stale partial WouldBlock offset).
+        state.drive_transmit(&mut cx).unwrap();
+        let sends = sender.sends.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        assert!(sends[1].len() > 5);
+        assert_eq!(sends[1], state.send_buffer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rebind_discards_partial_would_block_suffix() {
+        interrupt_partial_would_block_batch(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_replaces_partial_would_block_suffix() {
+        interrupt_partial_would_block_batch(false).await;
+    }
 }

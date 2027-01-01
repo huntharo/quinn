@@ -188,3 +188,113 @@ async fn partial_would_block_clears_cached_writability() {
     let blocked = try_send_io(&socket, || panic!("retried before fresh readiness")).unwrap_err();
     assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
 }
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[tokio::test(start_paused = true)]
+async fn dst_real_tokio_socket_send_retry_clears_readiness_and_retries_suffix() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::Waker;
+
+    #[derive(Debug)]
+    struct FaultyTokioSocket {
+        io: tokio::net::UdpSocket,
+        step: AtomicUsize,
+        observed: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl UdpSenderHelperSocket for Arc<FaultyTokioSocket> {
+        fn max_transmit_segments(&self) -> usize {
+            4
+        }
+
+        fn try_send(&self, transmit: &udp::Transmit<'_>) -> io::Result<()> {
+            try_send_io(&self.io, || {
+                self.observed
+                    .lock()
+                    .unwrap()
+                    .push(transmit.contents.to_vec());
+                match self.step.fetch_add(1, Ordering::Relaxed) {
+                    // Accept datagram 1 ("aaa"), hit ENOBUFS on datagram 2.
+                    // Cached writability must remain intact across the 1ms timer.
+                    0 => Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        udp::PartialSend {
+                            bytes: 3,
+                            error: io::Error::from_raw_os_error(55),
+                        },
+                    )),
+                    // Accept datagram 2 ("bbb"), hit WouldBlock on datagram 3.
+                    // Cached writability must be cleared immediately.
+                    1 => Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        udp::PartialSend {
+                            bytes: 3,
+                            error: io::ErrorKind::WouldBlock.into(),
+                        },
+                    )),
+                    _ => panic!("try_send must not run again while cached writability is cleared"),
+                }
+            })
+        }
+    }
+
+    let io = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    io.writable().await.unwrap();
+    let sock = Arc::new(FaultyTokioSocket {
+        io,
+        step: AtomicUsize::new(0),
+        observed: Mutex::new(Vec::new()),
+    });
+    let mut sender = Box::pin(UdpSenderHelper::new(
+        sock.clone(),
+        |s: &Arc<FaultyTokioSocket>| {
+            let s = s.clone();
+            async move { s.io.writable().await }
+        },
+    ));
+    let mut retry = super::SendRetry::default();
+    let transmit = udp::Transmit {
+        destination: ([127, 0, 0, 1], 4433).into(),
+        ecn: None,
+        contents: b"aaabbbcccd",
+        segment_size: Some(3),
+        src_ip: None,
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    // Poll 1: hits partial ENOBUFS after "aaa", keeps cached writability, arms 1ms timer.
+    assert!(
+        retry
+            .poll_send(sender.as_mut(), &TokioRuntime, transmit.clone(), &mut cx)
+            .is_pending()
+    );
+    assert_eq!(
+        sock.observed.lock().unwrap().as_slice(),
+        &[b"aaabbbcccd".to_vec()]
+    );
+
+    // Advance paused timer by 1ms: cached writability is still set, so Poll 2 sends
+    // suffix "bbbcccd", hits partial WouldBlock after "bbb", clears Tokio's cached
+    // writability, and yields Pending without invoking try_send again.
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    for _ in 0..5 {
+        assert!(
+            retry
+                .poll_send(sender.as_mut(), &TokioRuntime, transmit.clone(), &mut cx)
+                .is_pending()
+        );
+    }
+    assert_eq!(
+        sock.observed.lock().unwrap().as_slice(),
+        &[b"aaabbbcccd".to_vec(), b"bbbcccd".to_vec()]
+    );
+    // Confirm the underlying Tokio socket's cached writability bit is truly cleared.
+    let blocked = try_send_io(&sock.io, || {
+        panic!("stale cached writability survived partial WouldBlock")
+    })
+    .unwrap_err();
+    assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+}
