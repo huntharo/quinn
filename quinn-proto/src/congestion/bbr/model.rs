@@ -148,6 +148,30 @@ impl Default for Bounds {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ModelBbrAuditSnapshot {
+    pub(crate) version: BbrVersion,
+    pub(crate) phase: BbrPhase,
+    pub(crate) cwnd: u64,
+    pub(crate) window: u64,
+    pub(crate) floor: u64,
+    pub(crate) probe_window: u64,
+    pub(crate) bandwidth: u64,
+    pub(crate) rate: u64,
+    pub(crate) inflight_hi: u64,
+    pub(crate) inflight_lo: u64,
+    pub(crate) bw_lo: u64,
+    pub(crate) recovery: Option<(u64, bool, Option<Instant>)>,
+    pub(crate) recovery_window: u64,
+    pub(crate) round_end: u64,
+    pub(crate) round_lost: u64,
+    pub(crate) round_ce: bool,
+    pub(crate) round_delivered: u64,
+    pub(crate) last_id: u64,
+    pub(crate) delivery_history_len: usize,
+}
+
 /// Delivery-rate based BBR sender. Rates inside the model are bytes/second.
 #[derive(Clone, Debug)]
 pub struct ModelBbr {
@@ -234,6 +258,31 @@ impl ModelBbr {
     /// Inspect the current algorithm state.
     pub fn phase(&self) -> BbrPhase {
         self.phase
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audit_snapshot(&self) -> ModelBbrAuditSnapshot {
+        ModelBbrAuditSnapshot {
+            version: self.version,
+            phase: self.phase,
+            cwnd: self.cwnd,
+            window: self.window(),
+            floor: self.floor(),
+            probe_window: self.probe_window(),
+            bandwidth: self.bandwidth(),
+            rate: self.rate,
+            inflight_hi: self.bounds.inflight_hi,
+            inflight_lo: self.bounds.inflight_lo,
+            bw_lo: self.bounds.bw_lo,
+            recovery: self.recovery.map(|r| (r.end_id, r.cut, r.probe_exit)),
+            recovery_window: self.recovery_window,
+            round_end: self.round_end,
+            round_lost: self.round.lost,
+            round_ce: self.round.ce,
+            round_delivered: self.round.delivered,
+            last_id: self.delivery.last_id,
+            delivery_history_len: self.delivery.history_len(),
+        }
     }
 
     fn modern(&self) -> bool {
