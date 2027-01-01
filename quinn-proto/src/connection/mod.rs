@@ -1649,6 +1649,7 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            self.path.pacing.on_rtt_sample();
             self.awaiting_post_retry_rtt = false;
             sample = Some(rtt.saturating_sub(ack_delay).max(self.path.rtt.min()));
             if self.path.first_packet_after_rtt_sample.is_none() {
@@ -1813,6 +1814,7 @@ impl Connection {
             Ok(false) => {}
             Ok(true) => {
                 self.stats.path.congestion_events += 1;
+                self.path.pacing.on_congestion_event();
                 self.path
                     .congestion
                     .on_congestion_event(now, largest_sent_time, false, true, 0);
@@ -2046,6 +2048,7 @@ impl Connection {
             // Don't apply congestion penalty for lost ack-only packets
             if lost_ack_eliciting {
                 self.stats.path.congestion_events += 1;
+                self.path.pacing.on_congestion_event();
                 self.path.congestion.on_congestion_event(
                     now,
                     largest_lost_sent,

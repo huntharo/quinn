@@ -120,11 +120,11 @@ impl PathData {
         Self {
             remote,
             rtt: prev.rtt,
-            pacing: Pacer::new(
+            pacing: Pacer::from_previous(
                 smoothed_rtt,
                 congestion.window(),
                 prev.current_mtu(),
-                prev.pacing.max_bytes_per_second(),
+                &prev.pacing,
                 now,
             ),
             sending_ecn: true,
