@@ -158,6 +158,13 @@ pub struct PathStats {
     pub packet_threshold_only_losses: u64,
     /// The number of packets declared lost on this path
     pub lost_packets: u64,
+    /// The number of non-in-flight (ACK-only, zero congestion-controlled size) packets declared
+    /// lost on this path.
+    ///
+    /// These are a subset of [`Self::lost_packets`] that are never tracked for
+    /// [`Self::spurious_lost_packets`] and never trigger [`Self::congestion_events`]. Excludes MTU
+    /// probes, as does [`Self::lost_packets`].
+    pub lost_ack_only_packets: u64,
     /// The amount of bytes lost on this path
     pub lost_bytes: u64,
     /// The amount of packets sent on this path

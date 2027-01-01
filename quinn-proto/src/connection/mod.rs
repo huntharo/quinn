@@ -2010,6 +2010,8 @@ impl Connection {
                             time_sent: info.time_sent,
                         },
                     );
+                } else if info.size == 0 {
+                    self.stats.path.lost_ack_only_packets += 1;
                 }
             }
 

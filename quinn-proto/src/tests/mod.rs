@@ -5675,6 +5675,11 @@ fn late_ack_only_packet_is_not_a_spurious_congestion_event() {
         "the held packets are deemed lost"
     );
     assert_eq!(
+        stats.path.lost_ack_only_packets, stats.path.lost_packets,
+        "every lost packet here was ACK-only"
+    );
+    assert_eq!(stats.path.lost_bytes, 0, "ACK-only losses have zero size");
+    assert_eq!(
         stats.path.congestion_events, 0,
         "ACK-only losses are no congestion event"
     );
@@ -5683,6 +5688,11 @@ fn late_ack_only_packet_is_not_a_spurious_congestion_event() {
     pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(
+        stats.path.lost_ack_only_packets, stats.path.lost_packets,
+        "ACK-only loss count stays equal to total lost packets"
+    );
+    assert_eq!(stats.path.lost_bytes, 0);
     assert_eq!(stats.path.congestion_events, 0, "no congestion event");
     assert_eq!(stats.path.spurious_lost_packets, 0);
     assert_eq!(
@@ -5719,9 +5729,342 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(stats.path.lost_ack_only_packets, 0);
     assert_eq!(stats.path.spurious_congestion_events, 1);
     assert_eq!(stats.path.spurious_lost_packets, 1);
+    assert_eq!(
+        stats.path.spurious_lost_packets,
+        stats.path.lost_packets - stats.path.lost_ack_only_packets
+    );
     assert_eq!(stats.path.packet_threshold_only_losses, 1);
+}
+
+#[test]
+fn mixed_late_ack_only_and_data_packets_reconcile_exact_spurious_loss() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(20);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // Trigger client ACK-only packet(s) and hold them in flight.
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[0; 4000]).unwrap();
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.drive_client();
+    let held_ack_only: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!held_ack_only.is_empty());
+
+    // Trigger client data packet(s) and hold them in flight as well.
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0; 1000]).unwrap();
+    pair.drive_client();
+    let held_data: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!held_data.is_empty());
+
+    // Send enough subsequent client packets to trigger packet-threshold loss for both held sets.
+    pair.client_send(client_ch, c).write(&[0; 8000]).unwrap();
+    while pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .path
+        .congestion_events
+        == 0
+    {
+        assert!(pair.step());
+    }
+
+    let before_late = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(
+        before_late.lost_ack_only_packets,
+        held_ack_only.len() as u64,
+        "only the held ACK-only packets should increment lost_ack_only_packets: {before_late:?}"
+    );
+    assert_eq!(
+        before_late.lost_packets - before_late.lost_ack_only_packets,
+        held_data.len() as u64,
+        "only the held data packets should remain after subtracting lost_ack_only_packets: {before_late:?}"
+    );
+    assert!(before_late.lost_bytes > 0);
+    assert_eq!(before_late.spurious_lost_packets, 0);
+
+    // Deliver all held packets late; only the in-flight data packets can increment
+    // `spurious_lost_packets`, reconciling exactly with `lost_packets - lost_ack_only_packets`.
+    pair.server.inbound.extend(held_ack_only);
+    pair.server.inbound.extend(held_data);
+    pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
+    pair.drive();
+
+    let after_late = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(
+        after_late.lost_ack_only_packets,
+        before_late.lost_ack_only_packets
+    );
+    assert_eq!(
+        after_late.spurious_lost_packets,
+        after_late.lost_packets - after_late.lost_ack_only_packets,
+        "all lost in-flight packets arrived late: {after_late:?}"
+    );
+    assert_eq!(
+        after_late.lost_ack_only_packets + after_late.spurious_lost_packets,
+        after_late.lost_packets
+    );
+}
+
+#[test]
+fn lost_old_path_data_packet_after_migration_is_not_counted_as_ack_only() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // Server sends an in-flight data packet on the initial path; drop it so it will be declared
+    // lost after the server migrates to a new path generation.
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[0xab; 1000]).unwrap();
+    pair.drive_server();
+    let dropped = pair.client.inbound.drain(..).count();
+    assert!(dropped > 0);
+
+    // Client migrates to a new IPv4 address so the server allocates a new PathData generation.
+    let new_addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 2).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client.addr = new_addr;
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0xcd; 200]).unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new_addr);
+
+    // Send more server data on the new path so the dropped old-path data packet is declared lost.
+    pair.server_send(server_ch, s).write(&[0xef; 8000]).unwrap();
+    pair.drive();
+
+    let stats = pair.server_conn_mut(server_ch).stats().path;
+    assert!(
+        stats.lost_packets >= dropped as u64,
+        "dropped old-path data packet should be declared lost: {stats:?}"
+    );
+    assert!(
+        stats.lost_bytes > 0,
+        "dropped old-path data packet had non-zero size: {stats:?}"
+    );
+    assert_eq!(
+        stats.lost_ack_only_packets, 0,
+        "old-path data packet with non-zero size must not be counted as ACK-only: {stats:?}"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 32, failure_persistence: None, ..Default::default() })]
+
+    #[test]
+    fn lost_ack_only_packets_invariants_under_reordering_and_drops(
+        steps in proptest::collection::vec(
+            (0u8..3, 0u8..3, 0u8..3, proptest::bool::ANY),
+            2..=12,
+        ),
+        allow_permanent_drops in proptest::bool::ANY,
+    ) {
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(20);
+        let (client_ch, server_ch) = pair.connect();
+        pair.drive();
+
+        let client_stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let server_stream = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+
+        let mut held = Vec::new();
+        let mut prev_client = pair.client_conn_mut(client_ch).stats().path;
+        let mut prev_server = pair.server_conn_mut(server_ch).stats().path;
+        let mut any_permanent_drop = false;
+        let mut any_expired_hold = false;
+
+        let check_invariants = |prev: &mut PathStats, cur: PathStats| -> Result<(), proptest::test_runner::TestCaseError> {
+            proptest::prop_assert!(cur.lost_packets >= prev.lost_packets);
+            proptest::prop_assert!(cur.lost_ack_only_packets >= prev.lost_ack_only_packets);
+            proptest::prop_assert!(
+                cur.lost_packets - cur.lost_ack_only_packets
+                    >= prev.lost_packets - prev.lost_ack_only_packets
+            );
+            proptest::prop_assert!(cur.spurious_lost_packets >= prev.spurious_lost_packets);
+            proptest::prop_assert!(cur.lost_ack_only_packets <= cur.lost_packets);
+            proptest::prop_assert!(
+                cur.lost_ack_only_packets + cur.spurious_lost_packets <= cur.lost_packets,
+                "lost_ack_only_packets ({}) + spurious_lost_packets ({}) > lost_packets ({})",
+                cur.lost_ack_only_packets,
+                cur.spurious_lost_packets,
+                cur.lost_packets
+            );
+            if cur.lost_ack_only_packets == cur.lost_packets {
+                proptest::prop_assert_eq!(cur.lost_bytes, 0);
+                proptest::prop_assert_eq!(cur.spurious_lost_packets, 0);
+            }
+            *prev = cur;
+            Ok(())
+        };
+
+        for (server_chunks, client_chunks, fault, release) in steps {
+            if server_chunks > 0 {
+                let len = usize::from(server_chunks) * 1800;
+                let _ = pair.server_send(server_ch, server_stream).write(&vec![0x11; len]);
+                pair.drive_server();
+                pair.time += pair.latency;
+                pair.drive_client();
+            }
+
+            if client_chunks > 0 {
+                let len = usize::from(client_chunks) * 1200;
+                let _ = pair.client_send(client_ch, client_stream).write(&vec![0x22; len]);
+                pair.drive_client();
+            }
+
+            match fault {
+                0 if !pair.server.inbound.is_empty() => {
+                    // Hold client->server packets for out-of-order late delivery.
+                    let batch: Vec<_> = pair.server.inbound.drain(..).collect();
+                    held.push((pair.time, batch));
+                }
+                1 if allow_permanent_drops && !pair.server.inbound.is_empty() => {
+                    // Permanently drop one client->server packet.
+                    pair.server.inbound.pop_front();
+                    any_permanent_drop = true;
+                }
+                _ => {}
+            }
+
+            // Advance a bounded number of steps so packet-threshold losses trigger without
+            // unnecessarily letting held packets age past 2 PTOs.
+            for _ in 0..6 {
+                if !pair.step() {
+                    break;
+                }
+            }
+
+            if release && !held.is_empty() {
+                // `drain_lost_packets` retains entries for `2 * pto_base` (>= 2 * rtt).
+                let safe_window = pair
+                    .client_conn_mut(client_ch)
+                    .stats()
+                    .path
+                    .rtt
+                    .saturating_mul(2);
+                for (held_at, batch) in held.drain(..) {
+                    if pair.time.saturating_duration_since(held_at) >= safe_window {
+                        any_expired_hold = true;
+                    }
+                    pair.server.inbound.extend(batch);
+                }
+            }
+
+            check_invariants(&mut prev_client, pair.client_conn_mut(client_ch).stats().path)?;
+            check_invariants(&mut prev_server, pair.server_conn_mut(server_ch).stats().path)?;
+        }
+
+        // Release any remaining held packets and let both endpoints settle.
+        if !held.is_empty() {
+            let safe_window = pair
+                .client_conn_mut(client_ch)
+                .stats()
+                .path
+                .rtt
+                .saturating_mul(2);
+            for (held_at, batch) in held.drain(..) {
+                if pair.time.saturating_duration_since(held_at) >= safe_window {
+                    any_expired_hold = true;
+                }
+                pair.server.inbound.extend(batch);
+            }
+        }
+        let _ = pair.client_send(client_ch, client_stream).write(&[0x33; 1200]);
+        pair.drive();
+
+        let final_client = pair.client_conn_mut(client_ch).stats().path;
+        let final_server = pair.server_conn_mut(server_ch).stats().path;
+        check_invariants(&mut prev_client, final_client)?;
+        check_invariants(&mut prev_server, final_server)?;
+
+        if !any_permanent_drop && !any_expired_hold {
+            proptest::prop_assert_eq!(
+                final_client.spurious_lost_packets,
+                final_client.lost_packets - final_client.lost_ack_only_packets,
+                "every reordered in-flight client packet should reconcile as spurious: {:?}",
+                final_client
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_ack_only_and_data_packets_always_reconcile_without_drops(
+        rounds in proptest::collection::vec((0usize..=2, 0usize..=2), 1..=6),
+    ) {
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(20);
+        let (client_ch, server_ch) = pair.connect();
+        pair.drive();
+
+        let client_stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let server_stream = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+
+        let mut expected_ack_only_lost = 0u64;
+        let mut expected_data_lost = 0u64;
+
+        for (ack_only_bursts, data_bursts) in rounds {
+            let mut held_ack_only = Vec::new();
+            for _ in 0..ack_only_bursts {
+                let _ = pair.server_send(server_ch, server_stream).write(&[0x11; 4000]);
+                pair.drive_server();
+                pair.time += pair.latency;
+                pair.drive_client();
+                held_ack_only.extend(pair.server.inbound.drain(..));
+            }
+
+            let mut held_data = Vec::new();
+            for _ in 0..data_bursts {
+                let _ = pair.client_send(client_ch, client_stream).write(&[0x22; 1000]);
+                pair.drive_client();
+                held_data.extend(pair.server.inbound.drain(..));
+            }
+
+            if held_ack_only.is_empty() && held_data.is_empty() {
+                continue;
+            }
+
+            let before = pair.client_conn_mut(client_ch).stats().path;
+            // Send enough following packets to trigger packet-threshold loss within one RTT.
+            let _ = pair.client_send(client_ch, client_stream).write(&[0x33; 8000]);
+            let target_lost = before.lost_packets + (held_ack_only.len() + held_data.len()) as u64;
+            while pair.client_conn_mut(client_ch).stats().path.lost_packets < target_lost {
+                proptest::prop_assert!(pair.step());
+            }
+
+            expected_ack_only_lost += held_ack_only.len() as u64;
+            expected_data_lost += held_data.len() as u64;
+
+            // Deliver all held packets immediately after loss declaration so they arrive well
+            // within the 2-PTO spurious-loss tracking window.
+            pair.server.inbound.extend(held_ack_only);
+            pair.server.inbound.extend(held_data);
+            let _ = pair.client_send(client_ch, client_stream).write(&[0x44; 2000]);
+            pair.drive();
+
+            let stats = pair.client_conn_mut(client_ch).stats().path;
+            proptest::prop_assert_eq!(stats.lost_ack_only_packets, expected_ack_only_lost);
+            proptest::prop_assert_eq!(
+                stats.lost_packets - stats.lost_ack_only_packets,
+                expected_data_lost
+            );
+            proptest::prop_assert_eq!(stats.spurious_lost_packets, expected_data_lost);
+            proptest::prop_assert_eq!(
+                stats.lost_ack_only_packets + stats.spurious_lost_packets,
+                stats.lost_packets
+            );
+        }
+    }
 }
 
 #[test]
