@@ -534,7 +534,9 @@ impl Controller for Bbr {
         if self.recovery_window != 0 {
             self.recovery_window = self.recovery_window.max(self.min_cwnd);
         }
-        self.cwnd = self.cwnd.max(self.min_cwnd);
+        if self.resume_phase() != Some(ResumePhase::SafeRetreat) {
+            self.cwnd = self.cwnd.max(self.min_cwnd);
+        }
     }
 
     fn window(&self) -> u64 {

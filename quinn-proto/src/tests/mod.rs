@@ -5675,6 +5675,11 @@ fn late_ack_only_packet_is_not_a_spurious_congestion_event() {
         "the held packets are deemed lost"
     );
     assert_eq!(
+        stats.path.lost_ack_only_packets, stats.path.lost_packets,
+        "every lost packet here was ACK-only"
+    );
+    assert_eq!(stats.path.lost_bytes, 0, "ACK-only losses have zero size");
+    assert_eq!(
         stats.path.congestion_events, 0,
         "ACK-only losses are no congestion event"
     );
@@ -5683,6 +5688,11 @@ fn late_ack_only_packet_is_not_a_spurious_congestion_event() {
     pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(
+        stats.path.lost_ack_only_packets, stats.path.lost_packets,
+        "ACK-only loss count stays equal to total lost packets"
+    );
+    assert_eq!(stats.path.lost_bytes, 0);
     assert_eq!(stats.path.congestion_events, 0, "no congestion event");
     assert_eq!(stats.path.spurious_lost_packets, 0);
     assert_eq!(
@@ -5719,9 +5729,553 @@ fn late_data_packet_is_a_spurious_congestion_event() {
     pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
     pair.drive();
     let stats = pair.client_conn_mut(client_ch).stats();
+    assert_eq!(stats.path.lost_ack_only_packets, 0);
     assert_eq!(stats.path.spurious_congestion_events, 1);
     assert_eq!(stats.path.spurious_lost_packets, 1);
+    assert_eq!(
+        stats.path.spurious_lost_packets,
+        stats.path.lost_packets - stats.path.lost_ack_only_packets
+    );
     assert_eq!(stats.path.packet_threshold_only_losses, 1);
+}
+
+#[test]
+fn mixed_late_ack_only_and_data_packets_reconcile_exact_spurious_loss() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(20);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // Trigger client ACK-only packet(s) and hold them in flight.
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[0; 4000]).unwrap();
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.drive_client();
+    let held_ack_only: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!held_ack_only.is_empty());
+
+    // Trigger client data packet(s) and hold them in flight as well.
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0; 1000]).unwrap();
+    pair.drive_client();
+    let held_data: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!held_data.is_empty());
+
+    // Send enough subsequent client packets to trigger packet-threshold loss for both held sets.
+    pair.client_send(client_ch, c).write(&[0; 8000]).unwrap();
+    while pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .path
+        .congestion_events
+        == 0
+    {
+        assert!(pair.step());
+    }
+
+    let before_late = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(
+        before_late.lost_ack_only_packets,
+        held_ack_only.len() as u64,
+        "only the held ACK-only packets should increment lost_ack_only_packets: {before_late:?}"
+    );
+    assert_eq!(
+        before_late.lost_packets - before_late.lost_ack_only_packets,
+        held_data.len() as u64,
+        "only the held data packets should remain after subtracting lost_ack_only_packets: {before_late:?}"
+    );
+    assert!(before_late.lost_bytes > 0);
+    assert_eq!(before_late.spurious_lost_packets, 0);
+
+    // Deliver all held packets late before any queued client packets can prune the server's
+    // pending ACK ranges; only the in-flight data packets can increment `spurious_lost_packets`,
+    // reconciling exactly with `lost_packets - lost_ack_only_packets`.
+    let queued: Vec<_> = pair.server.inbound.drain(..).collect();
+    pair.server.inbound.extend(held_ack_only);
+    pair.server.inbound.extend(held_data);
+    pair.drive_server();
+    pair.server.inbound.extend(queued);
+    pair.client_send(client_ch, c).write(&[0; 2000]).unwrap();
+    pair.drive();
+
+    let after_late = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(
+        after_late.lost_ack_only_packets,
+        before_late.lost_ack_only_packets
+    );
+    assert_eq!(
+        after_late.spurious_lost_packets,
+        after_late.lost_packets - after_late.lost_ack_only_packets,
+        "all lost in-flight packets arrived late: {after_late:?}"
+    );
+    assert_eq!(
+        after_late.lost_ack_only_packets + after_late.spurious_lost_packets,
+        after_late.lost_packets
+    );
+}
+
+#[test]
+fn lost_old_path_data_packet_after_migration_is_not_counted_as_ack_only() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    // Server sends an in-flight data packet on the initial path; drop it so it will be declared
+    // lost after the server migrates to a new path generation.
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[0xab; 1000]).unwrap();
+    pair.drive_server();
+    let dropped = pair.client.inbound.drain(..).count();
+    assert!(dropped > 0);
+
+    // Client migrates to a new IPv4 address so the server allocates a new PathData generation.
+    let new_addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 2).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client.addr = new_addr;
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0xcd; 200]).unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(pair.server_conn_mut(server_ch).remote_address(), new_addr);
+
+    // Send more server data on the new path so the dropped old-path data packet is declared lost.
+    pair.server_send(server_ch, s).write(&[0xef; 8000]).unwrap();
+    pair.drive();
+
+    let stats = pair.server_conn_mut(server_ch).stats().path;
+    assert!(
+        stats.lost_packets >= dropped as u64,
+        "dropped old-path data packet should be declared lost: {stats:?}"
+    );
+    assert!(
+        stats.lost_bytes > 0,
+        "dropped old-path data packet had non-zero size: {stats:?}"
+    );
+    assert_eq!(
+        stats.lost_ack_only_packets, 0,
+        "old-path data packet with non-zero size must not be counted as ACK-only: {stats:?}"
+    );
+    assert_eq!(
+        stats.lost_old_path_packets, dropped as u64,
+        "old-path data packet must be counted in lost_old_path_packets: {stats:?}"
+    );
+    assert_eq!(
+        stats.lost_packets - stats.lost_ack_only_packets - stats.lost_old_path_packets,
+        0,
+        "no current-path in-flight packets were lost: {stats:?}"
+    );
+}
+
+#[test]
+fn padded_ack_only_packet_is_in_flight_and_tracks_spurious_loss() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.pad_to_mtu(true);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(config);
+    pair.drive();
+
+    // Server sends data to elicit a client ACK-only packet; with `pad_to_mtu(true)`, that packet
+    // is padded (`size > 0`), so per RFC 9002 it is in-flight and tracked for spurious loss.
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[0; 4000]).unwrap();
+    pair.drive_server();
+    pair.drive_client();
+    let held: Vec<_> = pair.server.inbound.drain(..).collect();
+    assert!(!held.is_empty());
+
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0; 8000]).unwrap();
+    while pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .path
+        .congestion_events
+        == 0
+    {
+        assert!(pair.step());
+    }
+    let before_late = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(
+        before_late.lost_ack_only_packets, 0,
+        "padded ACK-only packet has non-zero size and must not increment lost_ack_only_packets"
+    );
+    assert!(before_late.lost_bytes > 0);
+
+    // Late arrival reconciles via `spurious_lost_packets` without double-counting.
+    // Deliver the held padded ACK-only packet and have the server emit an ACK before the client
+    // acknowledges the server's earlier ACK (which would otherwise prune the old PN from the
+    // server's pending ACK ranges since a non-ack-eliciting packet does not trigger an immediate
+    // ACK on its own).
+    pair.server.inbound.extend(held);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive_server();
+    pair.drive();
+    let after_late = pair.client_conn_mut(client_ch).stats().path;
+    assert_eq!(after_late.lost_ack_only_packets, 0);
+    assert_eq!(after_late.lost_old_path_packets, 0);
+    assert_eq!(after_late.spurious_lost_packets, after_late.lost_packets);
+    assert_eq!(
+        after_late.lost_ack_only_packets + after_late.spurious_lost_packets,
+        after_late.lost_packets
+    );
+}
+
+#[test]
+fn plpmtud_probe_loss_does_not_increment_lost_ack_only_packets() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let mut transport = TransportConfig::default();
+    let mut mtu_config = MtuDiscoveryConfig::default();
+    mtu_config.upper_bound(1500);
+    transport.mtu_discovery_config(Some(mtu_config));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let (client_ch, _) = pair.connect_with(config);
+    pair.drive();
+
+    // Drop oversized MTU probes only; normal packets pass.
+    let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, c).write(&[0x55; 4000]).unwrap();
+    let deadline = pair.time + Duration::from_secs(30);
+    while pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .path
+        .lost_plpmtud_probes
+        == 0
+    {
+        pair.client.drive(pair.time, pair.server.addr);
+        pair.server
+            .inbound
+            .retain(|(_, _, data)| data.len() <= usize::from(INITIAL_MTU));
+        if !pair.step() {
+            pair.client_send(client_ch, c).write(&[0x55; 2000]).unwrap();
+        }
+        assert!(pair.time < deadline, "MTU probe was never declared lost");
+    }
+
+    let stats = pair.client_conn_mut(client_ch).stats().path;
+    assert!(stats.lost_plpmtud_probes > 0);
+    assert_eq!(stats.lost_packets, 0);
+    assert_eq!(stats.lost_ack_only_packets, 0);
+}
+
+#[test]
+fn scaling_audit_ack_only_and_reordered_losses_stay_linear_and_bounded() {
+    // Scaling audit (ge-scaling-audit): replay matched n=20, 2n=40, 4n=80 rounds of
+    // mixed ACK-only and reordered data losses and verify strictly linear counter
+    // and packet-transmit growth with exact reconciliation.
+    let run = |rounds: u64| -> (u64, u64, u64, u64, u64, u64) {
+        let mut client_transport = TransportConfig::default();
+        client_transport
+            .deterministic_packet_numbers(true)
+            .mtu_discovery_config(None);
+        let mut client_cfg = client_config();
+        client_cfg.transport_config(Arc::new(client_transport));
+
+        let mut server_transport = TransportConfig::default();
+        server_transport
+            .deterministic_packet_numbers(true)
+            .mtu_discovery_config(None);
+        let mut server_cfg = server_config();
+        server_cfg.transport_config(Arc::new(server_transport));
+
+        let mut endpoint_cfg = EndpointConfig::default();
+        endpoint_cfg.rng_seed(Some([0; 32]));
+        let mut pair = Pair::new(Arc::new(endpoint_cfg), server_cfg);
+        pair.latency = Duration::from_millis(20);
+        let (client_ch, server_ch) = pair.connect_with(client_cfg);
+        pair.drive();
+        // Complete the one-time initial routine key update (otherwise randomly armed in
+        // `10..1000` packets) and expire its `KeyDiscard` timer before the measured n/2n/4n
+        // rounds so a single key update cannot split the series across different pacing/ACK
+        // piggybacking alignments.
+        pair.client_conn_mut(client_ch).force_key_update();
+        pair.client_conn_mut(client_ch).ping();
+        pair.drive();
+        pair.time += Duration::from_secs(1);
+        pair.drive();
+        let c = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+        let sent_base = pair.client_conn_mut(client_ch).stats().path.sent_packets;
+        let mut expected_ack = 0u64;
+        let mut expected_data = 0u64;
+
+        for _ in 0..rounds {
+            pair.server_send(server_ch, s).write(&[0x11; 4000]).unwrap();
+            pair.drive_server();
+            pair.time += pair.latency;
+            pair.drive_client();
+            if pair.server.inbound.is_empty() {
+                pair.time += Duration::from_millis(30);
+                pair.drive_client();
+            }
+            let held_ack: Vec<_> = pair.server.inbound.drain(..).collect();
+            assert!(!held_ack.is_empty());
+
+            pair.client_send(client_ch, c).write(&[0x22; 1000]).unwrap();
+            pair.drive_client();
+            let held_data: Vec<_> = pair.server.inbound.drain(..).collect();
+            assert!(!held_data.is_empty());
+
+            expected_ack += held_ack.len() as u64;
+            expected_data += held_data.len() as u64;
+
+            let target = pair.client_conn_mut(client_ch).stats().path.lost_packets
+                + (held_ack.len() + held_data.len()) as u64;
+            pair.client_send(client_ch, c).write(&[0x33; 8000]).unwrap();
+            while pair.client_conn_mut(client_ch).stats().path.lost_packets < target {
+                assert!(pair.step());
+            }
+
+            // Deliver held packets to the server before any queued client packets can acknowledge
+            // the server's earlier ACK and prune `pending_acks` below the late packet numbers.
+            let queued: Vec<_> = pair.server.inbound.drain(..).collect();
+            pair.server.inbound.extend(held_ack);
+            pair.server.inbound.extend(held_data);
+            pair.drive_server();
+            pair.server.inbound.extend(queued);
+            pair.client_send(client_ch, c).write(&[0x44; 2000]).unwrap();
+            pair.drive();
+        }
+
+        let stats = pair.client_conn_mut(client_ch).stats().path;
+        (
+            stats.sent_packets - sent_base,
+            stats.lost_packets,
+            stats.lost_ack_only_packets,
+            stats.spurious_lost_packets,
+            expected_ack,
+            expected_data,
+        )
+    };
+
+    let (tx20, l20, a20, s20, ea20, ed20) = run(20);
+    let (tx40, l40, a40, s40, ea40, ed40) = run(40);
+    let (tx80, l80, a80, s80, ea80, ed80) = run(80);
+
+    assert_eq!((a20, s20, a20 + s20), (ea20, ed20, l20));
+    assert_eq!((a40, s40, a40 + s40), (ea40, ed40, l40));
+    assert_eq!((a80, s80, a80 + s80), (ea80, ed80, l80));
+    assert!(a20 >= 20 && s20 >= 20);
+    assert!(a40 <= a20 * 2 + 2 && a80 <= a40 * 2 + 2);
+    assert!(s40 <= s20 * 2 + 2 && s80 <= s40 * 2 + 2);
+    // Total sent packets scale strictly linearly across n, 2n, 4n (no quadratic retransmit storm).
+    assert!(
+        tx40 <= tx20 * 2 + 10 && tx80 <= tx40 * 2 + 10,
+        "superlinear sent_packets growth across n/2n/4n: tx20={tx20}, tx40={tx40}, tx80={tx80}"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 32, failure_persistence: None, ..Default::default() })]
+
+    #[test]
+    fn lost_ack_only_packets_invariants_under_reordering_and_drops(
+        steps in proptest::collection::vec(
+            (0u8..3, 0u8..3, 0u8..3, proptest::bool::ANY, proptest::bool::ANY),
+            2..=12,
+        ),
+        allow_permanent_drops in proptest::bool::ANY,
+        pad_to_mtu in proptest::bool::ANY,
+    ) {
+        let mut transport = TransportConfig::default();
+        transport.pad_to_mtu(pad_to_mtu);
+        let mut config = client_config();
+        config.transport_config(Arc::new(transport));
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(20);
+        let (client_ch, server_ch) = pair.connect_with(config);
+        pair.drive();
+
+        let client_stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let server_stream = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+
+        let mut held = Vec::new();
+        let mut prev_client = pair.client_conn_mut(client_ch).stats().path;
+        let mut prev_server = pair.server_conn_mut(server_ch).stats().path;
+
+        let check_invariants = |prev: &mut PathStats, cur: PathStats| -> Result<(), proptest::test_runner::TestCaseError> {
+            proptest::prop_assert!(cur.lost_packets >= prev.lost_packets);
+            proptest::prop_assert!(cur.lost_ack_only_packets >= prev.lost_ack_only_packets);
+            proptest::prop_assert!(cur.lost_old_path_packets >= prev.lost_old_path_packets);
+            proptest::prop_assert!(cur.lost_bytes >= prev.lost_bytes);
+            let d_lost = cur.lost_packets - prev.lost_packets;
+            let d_ack = cur.lost_ack_only_packets - prev.lost_ack_only_packets;
+            let d_old = cur.lost_old_path_packets - prev.lost_old_path_packets;
+            let d_bytes = cur.lost_bytes - prev.lost_bytes;
+            proptest::prop_assert!(d_lost >= d_ack + d_old);
+            // Exact bi-implication: a lost packet contributes zero bytes iff it is ACK-only (`size == 0`).
+            proptest::prop_assert_eq!(
+                d_bytes == 0,
+                d_lost == d_ack,
+                "lost_bytes delta ({}) inconsistent with non-ACK-only loss delta ({} - {})",
+                d_bytes,
+                d_lost,
+                d_ack
+            );
+            proptest::prop_assert!(cur.spurious_lost_packets >= prev.spurious_lost_packets);
+            proptest::prop_assert!(cur.lost_ack_only_packets + cur.lost_old_path_packets <= cur.lost_packets);
+            proptest::prop_assert!(
+                cur.lost_ack_only_packets + cur.lost_old_path_packets + cur.spurious_lost_packets <= cur.lost_packets,
+                "lost_ack_only ({}) + lost_old_path ({}) + spurious_lost ({}) > lost_packets ({})",
+                cur.lost_ack_only_packets,
+                cur.lost_old_path_packets,
+                cur.spurious_lost_packets,
+                cur.lost_packets
+            );
+            if cur.lost_ack_only_packets == cur.lost_packets {
+                proptest::prop_assert_eq!(cur.lost_bytes, 0);
+                proptest::prop_assert_eq!(cur.spurious_lost_packets, 0);
+            }
+            *prev = cur;
+            Ok(())
+        };
+
+        for (server_chunks, client_chunks, fault, release, duplicate_on_release) in steps {
+            if server_chunks > 0 {
+                let len = usize::from(server_chunks) * 1800;
+                let _ = pair.server_send(server_ch, server_stream).write(&vec![0x11; len]);
+                pair.drive_server();
+                pair.time += pair.latency;
+                pair.drive_client();
+            }
+
+            if client_chunks > 0 {
+                let len = usize::from(client_chunks) * 1200;
+                let _ = pair.client_send(client_ch, client_stream).write(&vec![0x22; len]);
+                pair.drive_client();
+            }
+
+            match fault {
+                0 if !pair.server.inbound.is_empty() => {
+                    // Hold client->server packets for out-of-order late delivery.
+                    let batch: Vec<_> = pair.server.inbound.drain(..).collect();
+                    held.push(batch);
+                }
+                1 if allow_permanent_drops && !pair.server.inbound.is_empty() => {
+                    // Permanently drop one client->server packet.
+                    pair.server.inbound.pop_front();
+                }
+                _ => {}
+            }
+
+            // Advance a bounded number of steps so packet-threshold losses trigger.
+            for _ in 0..6 {
+                if !pair.step() {
+                    break;
+                }
+            }
+
+            if release && !held.is_empty() {
+                for batch in held.drain(..) {
+                    if duplicate_on_release {
+                        pair.server.inbound.extend(batch.clone());
+                    }
+                    pair.server.inbound.extend(batch);
+                }
+            }
+
+            let cur_client = pair.client_conn_mut(client_ch).stats().path;
+            if pad_to_mtu {
+                proptest::prop_assert_eq!(cur_client.lost_ack_only_packets, 0);
+            }
+            check_invariants(&mut prev_client, cur_client)?;
+            check_invariants(&mut prev_server, pair.server_conn_mut(server_ch).stats().path)?;
+        }
+
+        // Release any remaining held packets and let both endpoints settle.
+        for batch in held.drain(..) {
+            pair.server.inbound.extend(batch);
+        }
+        let _ = pair.client_send(client_ch, client_stream).write(&[0x33; 1200]);
+        pair.drive();
+
+        let final_client = pair.client_conn_mut(client_ch).stats().path;
+        let final_server = pair.server_conn_mut(server_ch).stats().path;
+        check_invariants(&mut prev_client, final_client)?;
+        check_invariants(&mut prev_server, final_server)?;
+    }
+
+    #[test]
+    fn reordered_ack_only_and_data_packets_always_reconcile_without_drops(
+        rounds in proptest::collection::vec((0usize..=2, 0usize..=2), 1..=6),
+    ) {
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(20);
+        let (client_ch, server_ch) = pair.connect();
+        pair.drive();
+
+        let client_stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        let server_stream = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+
+        let mut expected_ack_only_lost = 0u64;
+        let mut expected_data_lost = 0u64;
+
+        for (ack_only_bursts, data_bursts) in rounds {
+            let mut held_ack_only = Vec::new();
+            for _ in 0..ack_only_bursts {
+                let _ = pair.server_send(server_ch, server_stream).write(&[0x11; 4000]);
+                pair.drive_server();
+                pair.time += pair.latency;
+                pair.drive_client();
+                held_ack_only.extend(pair.server.inbound.drain(..));
+            }
+
+            let mut held_data = Vec::new();
+            for _ in 0..data_bursts {
+                let _ = pair.client_send(client_ch, client_stream).write(&[0x22; 1000]);
+                pair.drive_client();
+                held_data.extend(pair.server.inbound.drain(..));
+            }
+
+            if held_ack_only.is_empty() && held_data.is_empty() {
+                continue;
+            }
+
+            let before = pair.client_conn_mut(client_ch).stats().path;
+            // Send enough following packets to trigger packet-threshold loss within one RTT.
+            let _ = pair.client_send(client_ch, client_stream).write(&[0x33; 8000]);
+            let target_lost = before.lost_packets + (held_ack_only.len() + held_data.len()) as u64;
+            while pair.client_conn_mut(client_ch).stats().path.lost_packets < target_lost {
+                proptest::prop_assert!(pair.step());
+            }
+
+            expected_ack_only_lost += held_ack_only.len() as u64;
+            expected_data_lost += held_data.len() as u64;
+
+            // Deliver all held packets immediately after loss declaration, before any queued
+            // client packet can acknowledge the server's earlier ACK and prune `pending_acks`.
+            let queued: Vec<_> = pair.server.inbound.drain(..).collect();
+            pair.server.inbound.extend(held_ack_only);
+            pair.server.inbound.extend(held_data);
+            pair.drive_server();
+            pair.server.inbound.extend(queued);
+            let _ = pair.client_send(client_ch, client_stream).write(&[0x44; 2000]);
+            pair.drive();
+
+            let stats = pair.client_conn_mut(client_ch).stats().path;
+            proptest::prop_assert_eq!(stats.lost_ack_only_packets, expected_ack_only_lost);
+            proptest::prop_assert_eq!(
+                stats.lost_packets - stats.lost_ack_only_packets,
+                expected_data_lost
+            );
+            proptest::prop_assert_eq!(stats.spurious_lost_packets, expected_data_lost);
+            proptest::prop_assert_eq!(
+                stats.lost_ack_only_packets + stats.spurious_lost_packets,
+                stats.lost_packets
+            );
+        }
+    }
 }
 
 #[test]
@@ -5884,7 +6438,7 @@ fn cubic_startup_pacing_ignores_initial_rtt_on_reordered_ack_after_path_changed(
     let _guard = subscribe();
     const RTT: Duration = Duration::from_millis(20);
 
-    let mut client = client_config();
+    let mut client = client_config_with_deterministic_pns();
     Arc::get_mut(&mut client.transport)
         .unwrap()
         .congestion_controller_factory(Arc::new(congestion::CubicConfig::default()))
@@ -5892,7 +6446,9 @@ fn cubic_startup_pacing_ignores_initial_rtt_on_reordered_ack_after_path_changed(
 
     let mut server = server_config();
     let mut server_transport = TransportConfig::default();
-    server_transport.mtu_discovery_config(None);
+    server_transport
+        .deterministic_packet_numbers(true)
+        .mtu_discovery_config(None);
     server.transport_config(Arc::new(server_transport));
 
     let mut pair = Pair::new(Default::default(), server);
@@ -6315,5 +6871,275 @@ fn cubic_startup_pacing_deterministic_simulation() {
         }
 
         assert_eq!(received, payload, "seed {seed} payload mismatch");
+    }
+}
+
+#[test]
+fn bbr_resume_deterministic_simulation() {
+    use congestion::{Bbr, BbrConfig, BbrResume, Controller, ResumeOutcome, ResumePhase};
+    use rand::{RngExt, SeedableRng};
+    use rand_pcg::Pcg32;
+
+    #[derive(Clone, Copy, Debug)]
+    enum FaultMode {
+        /// Clean continuous transfer with jump <= 2 * entry_flight.
+        ModerateJumpClean,
+        /// Reordered delivery plus single packet drop during Unvalidated.
+        ReorderAndDropInUnvalidated,
+        /// MTU discovery enabled with ECN congestion during Unvalidated.
+        MtudAndEcnInUnvalidated,
+        /// Local address change during SafeRetreat after loss.
+        LocalAddressChangeInSafeRetreat,
+        /// Path MTU black hole dropping packets > 1200 during Unvalidated.
+        BlackHoleInUnvalidated,
+    }
+
+    let cases = [
+        (FaultMode::ModerateJumpClean, 64_000u64, 101u64),
+        (FaultMode::ReorderAndDropInUnvalidated, 240_000u64, 202u64),
+        (FaultMode::MtudAndEcnInUnvalidated, 240_000u64, 303u64),
+        (
+            FaultMode::LocalAddressChangeInSafeRetreat,
+            240_000u64,
+            404u64,
+        ),
+        (FaultMode::BlackHoleInUnvalidated, 240_000u64, 505u64),
+    ];
+
+    for (mode, saved_bytes, seed) in cases {
+        let mut rng = Pcg32::seed_from_u64(seed);
+        let mut config = server_config();
+        let mut bbr = BbrConfig::default();
+        bbr.test_seed = Some(seed);
+        bbr.initial_window(12_000).careful_resume(BbrResume::new(
+            Ipv6Addr::LOCALHOST.into(),
+            Duration::from_millis(80),
+            saved_bytes,
+            Instant::now(),
+        ));
+        let mut transport = TransportConfig::default();
+        transport
+            .deterministic_packet_numbers(true)
+            .congestion_controller_factory(Arc::new(bbr));
+        if !matches!(
+            mode,
+            FaultMode::MtudAndEcnInUnvalidated | FaultMode::BlackHoleInUnvalidated
+        ) {
+            transport.mtu_discovery_config(None);
+        }
+        if matches!(mode, FaultMode::BlackHoleInUnvalidated) {
+            transport.initial_mtu(1452).min_mtu(1200);
+        }
+        config.transport_config(Arc::new(transport));
+
+        let mut client_cfg = client_config();
+        let mut client_transport = TransportConfig::default();
+        client_transport
+            .deterministic_packet_numbers(true)
+            .stream_receive_window((4u32 << 20).into());
+        if !matches!(mode, FaultMode::MtudAndEcnInUnvalidated) {
+            client_transport.mtu_discovery_config(None);
+        }
+        client_cfg.transport_config(Arc::new(client_transport));
+
+        let mut pair = Pair::new(Default::default(), config);
+        pair.latency = Duration::from_millis(40);
+        let (client, server) = pair.connect_with(client_cfg);
+
+        let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
+        let payload = vec![0x5a; 256 * 1024];
+        assert_eq!(
+            pair.server_send(server, stream).write(&payload).unwrap(),
+            payload.len()
+        );
+        pair.server_send(server, stream).finish().unwrap();
+
+        let mut saw_unvalidated = false;
+        let mut saw_safe_retreat = false;
+        let mut dropped_probe = false;
+        let mut migrated = false;
+        let mut received = 0usize;
+        let mut stream_finished = false;
+        let mut prev_phase = None;
+        let mut prev_window = 0u64;
+        let deadline = pair.time + Duration::from_secs(20);
+        let mut steps = 0usize;
+
+        while steps < 50_000 {
+            steps += 1;
+            assert!(
+                pair.time < deadline,
+                "simulation timed out for {mode:?} (seed={seed})"
+            );
+
+            pair.client.drive(pair.time, pair.server.addr);
+            for (packet, buffer) in pair.client.outbound.drain(..) {
+                if packet.destination == pair.server.addr {
+                    let jitter = if matches!(mode, FaultMode::ReorderAndDropInUnvalidated) {
+                        Duration::from_millis(rng.random_range(0..=4))
+                    } else {
+                        Duration::ZERO
+                    };
+                    pair.server.inbound.push_back((
+                        pair.time + pair.latency + jitter,
+                        packet.ecn,
+                        buffer.as_ref().into(),
+                    ));
+                }
+            }
+
+            pair.server.drive(pair.time, pair.client.addr);
+            let server_phase = pair
+                .server_conn_mut(server)
+                .congestion_state()
+                .clone_box()
+                .into_any()
+                .downcast::<Bbr>()
+                .unwrap()
+                .resume_phase();
+            for (packet, buffer) in pair.server.outbound.drain(..) {
+                if packet.destination != pair.client.addr {
+                    continue;
+                }
+                if matches!(mode, FaultMode::BlackHoleInUnvalidated)
+                    && saw_unvalidated
+                    && buffer.len() > 1200
+                {
+                    continue;
+                }
+                if matches!(
+                    mode,
+                    FaultMode::ReorderAndDropInUnvalidated
+                        | FaultMode::LocalAddressChangeInSafeRetreat
+                ) && server_phase == Some(ResumePhase::Unvalidated)
+                    && !dropped_probe
+                {
+                    dropped_probe = true;
+                    continue;
+                }
+                let jitter = if matches!(mode, FaultMode::ReorderAndDropInUnvalidated) {
+                    Duration::from_millis(rng.random_range(0..=6))
+                } else {
+                    Duration::ZERO
+                };
+                let mark_ecn = matches!(mode, FaultMode::MtudAndEcnInUnvalidated)
+                    && server_phase == Some(ResumePhase::Unvalidated);
+                let ecn = match (packet.ecn, mark_ecn) {
+                    (Some(_), true) => Some(EcnCodepoint::Ce),
+                    (ecn, _) => ecn,
+                };
+                pair.client.inbound.push_back((
+                    pair.time + pair.latency + jitter,
+                    ecn,
+                    buffer.as_ref().into(),
+                ));
+            }
+            // Keep inbound queues ordered by delivery time when jitter reorders packets.
+            pair.client
+                .inbound
+                .make_contiguous()
+                .sort_by_key(|(at, _, _)| *at);
+            pair.server
+                .inbound
+                .make_contiguous()
+                .sort_by_key(|(at, _, _)| *at);
+
+            let state = pair
+                .server_conn_mut(server)
+                .congestion_state()
+                .clone_box()
+                .into_any()
+                .downcast::<Bbr>()
+                .unwrap();
+            let phase = state.resume_phase();
+            let window = state.window();
+            if phase == Some(ResumePhase::Unvalidated) {
+                saw_unvalidated = true;
+            }
+            if phase == Some(ResumePhase::SafeRetreat) {
+                saw_safe_retreat = true;
+            }
+            if prev_phase == Some(ResumePhase::SafeRetreat)
+                && phase == Some(ResumePhase::SafeRetreat)
+            {
+                assert!(
+                    window <= prev_window,
+                    "{mode:?}: SafeRetreat cwnd grew from {prev_window} to {window}"
+                );
+            }
+            if prev_phase == Some(ResumePhase::Normal) {
+                assert_eq!(phase, Some(ResumePhase::Normal), "{mode:?}: resumed twice");
+            }
+            if matches!(mode, FaultMode::LocalAddressChangeInSafeRetreat)
+                && phase == Some(ResumePhase::SafeRetreat)
+                && !migrated
+            {
+                migrated = true;
+                pair.server_conn_mut(server).local_address_changed();
+            }
+            prev_phase = phase;
+            prev_window = window;
+
+            // Drain client receive buffer so flow control never stalls the transfer.
+            if !stream_finished && let Ok(mut chunks) = pair.client_recv(client, stream).read(true)
+            {
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chunk)) => received += chunk.bytes.len(),
+                        Ok(None) => {
+                            stream_finished = true;
+                            break;
+                        }
+                        Err(ReadError::Blocked) => break,
+                        Err(e) => panic!("{mode:?}: unexpected read error {e:?}"),
+                    }
+                }
+            }
+
+            if pair.client.inbound.is_empty()
+                && pair.server.inbound.is_empty()
+                && pair.client_conn_mut(client).is_idle()
+                && pair.server_conn_mut(server).is_idle()
+            {
+                break;
+            }
+            let next = match (pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => break,
+            };
+            pair.time = pair.time.max(next);
+        }
+
+        assert!(steps < 50_000, "{mode:?}: hit step limit (possible spin)");
+        assert!(saw_unvalidated, "{mode:?}: never entered Unvalidated");
+        // Verify full payload reached the client.
+        assert!(stream_finished, "{mode:?}: stream did not finish cleanly");
+        assert_eq!(received, payload.len(), "{mode:?}: byte count mismatch");
+        let state = pair
+            .server_conn_mut(server)
+            .congestion_state()
+            .clone_box()
+            .into_any()
+            .downcast::<Bbr>()
+            .unwrap();
+        match mode {
+            FaultMode::ModerateJumpClean => {
+                assert_eq!(state.resume_phase(), Some(ResumePhase::Normal));
+                assert_eq!(state.resume_outcome(), Some(ResumeOutcome::Validated));
+            }
+            FaultMode::ReorderAndDropInUnvalidated
+            | FaultMode::MtudAndEcnInUnvalidated
+            | FaultMode::BlackHoleInUnvalidated => {
+                assert!(saw_safe_retreat, "{mode:?}: never entered SafeRetreat");
+                assert_eq!(state.resume_phase(), Some(ResumePhase::Normal));
+                assert_eq!(state.resume_outcome(), Some(ResumeOutcome::Retreated));
+            }
+            FaultMode::LocalAddressChangeInSafeRetreat => {
+                assert!(saw_safe_retreat, "{mode:?}: never entered SafeRetreat");
+                assert!(migrated);
+                assert_eq!(state.resume_phase(), None);
+            }
+        }
     }
 }

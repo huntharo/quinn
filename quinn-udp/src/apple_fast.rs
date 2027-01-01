@@ -18,6 +18,15 @@ pub(crate) fn send(
     io: SockRef<'_>,
     transmit: &Transmit<'_>,
 ) -> io::Result<()> {
+    send_with_resolver(state, io, transmit, sendmsg_x_fn)
+}
+
+fn send_with_resolver(
+    state: &UdpSocketState,
+    io: SockRef<'_>,
+    transmit: &Transmit<'_>,
+    resolver: fn() -> Option<SendmsgXFn>,
+) -> io::Result<()> {
     if state
         .apple_peer
         .is_some_and(|peer| peer != transmit.destination)
@@ -26,7 +35,7 @@ pub(crate) fn send(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     if state.is_apple_fast_path_enabled()
-        && let Some(sendmsg_x) = state.resolve_apple_fast_fn(sendmsg_x_fn)
+        && let Some(sendmsg_x) = state.resolve_apple_fast_fn(resolver)
         && !transmit.contents.is_empty()
     {
         return send_via_sendmsg_x(state, io, transmit, sendmsg_x);
@@ -67,12 +76,21 @@ fn send_via_sendmsg_x(
     }
 
     // Destination, traffic class and source address are common to all
-    // segments. The kernel only reads their storage on send.
-    let addr = socket2::SockAddr::from(transmit.destination);
+    // segments. The kernel only reads their storage on send. Omit msg_name on
+    // connected sockets so we avoid per-header destination copies and match
+    // Darwin sendmsg's connected-socket contract.
+    let addr = state
+        .apple_peer
+        .is_none()
+        .then(|| socket2::SockAddr::from(transmit.destination));
+    let (msg_name, msg_namelen) = match &addr {
+        Some(addr) => (addr.as_ptr() as *mut _, addr.len()),
+        None => (std::ptr::null_mut(), 0),
+    };
     let mut ctrl = cmsg::Aligned([0u8; cmsg::LEN]);
     let mut template = msghdr_x {
-        msg_name: addr.as_ptr() as *mut _,
-        msg_namelen: addr.len(),
+        msg_name,
+        msg_namelen,
         msg_iov: std::ptr::null_mut(),
         msg_iovlen: 1,
         msg_control: std::ptr::null_mut(),
@@ -202,6 +220,404 @@ fn enobufs_preserves_every_reported_prefix() {
     })
     .unwrap_err();
     assert!(crate::send_retry(&err).is_none());
+}
+
+#[cfg(test)]
+mod simulation_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    use std::time::Duration;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    #[test]
+    fn dst_missing_sendmsg_x_symbol_falls_back_on_connected_and_unconnected_sockets() {
+        for connected in [false, true] {
+            for ip in [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ] {
+                let send = UdpSocket::bind((ip, 0)).unwrap();
+                let peer = UdpSocket::bind((ip, 0)).unwrap();
+                let other = UdpSocket::bind((ip, 0)).unwrap();
+                if connected {
+                    send.connect(peer.local_addr().unwrap()).unwrap();
+                    peer.connect(send.local_addr().unwrap()).unwrap();
+                }
+                let tx = UdpSocketState::new((&send).into()).unwrap();
+                let rx = UdpSocketState::new((&peer).into()).unwrap();
+                // SAFETY: resolver is mocked to return None so sendmsg_x is never invoked.
+                unsafe { tx.set_apple_fast_path() };
+                assert!(tx.is_apple_fast_path_enabled());
+                assert_eq!(tx.max_gso_segments(), BATCH_SIZE);
+
+                // Off-peer send must still fail before symbol resolution or any send.
+                if connected {
+                    let wrong = Transmit {
+                        destination: other.local_addr().unwrap(),
+                        ecn: Some(crate::EcnCodepoint::Ect0),
+                        contents: b"wrongpeer",
+                        segment_size: Some(4),
+                        src_ip: Some(ip),
+                    };
+                    assert_eq!(
+                        send_with_resolver(&tx, SockRef::from(&send), &wrong, || None)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    // Off-peer rejection happens before symbol lookup, so fast path state is unchanged.
+                    assert!(tx.is_apple_fast_path_enabled());
+                    assert_eq!(tx.max_gso_segments(), BATCH_SIZE);
+                }
+
+                // First valid send hits missing symbol -> disables fast path and completes via send_single.
+                let payload = b"alpha12345beta67890omega";
+                let packet = Transmit {
+                    destination: peer.local_addr().unwrap(),
+                    ecn: Some(crate::EcnCodepoint::Ect0),
+                    contents: payload,
+                    segment_size: Some(10),
+                    src_ip: Some(ip),
+                };
+                send_with_resolver(&tx, SockRef::from(&send), &packet, || None).unwrap();
+                assert!(!tx.is_apple_fast_path_enabled());
+                assert_eq!(tx.max_gso_segments(), 1);
+
+                peer.set_nonblocking(false).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                for expected in payload.chunks(10) {
+                    let mut buf = [0u8; 64];
+                    let mut meta = [RecvMeta::default()];
+                    let n = rx
+                        .recv((&peer).into(), &mut [IoSliceMut::new(&mut buf)], &mut meta)
+                        .unwrap();
+                    assert_eq!(n, 1);
+                    assert_eq!(&buf[..meta[0].len], expected);
+                    assert_eq!(meta[0].ecn, packet.ecn);
+                    assert_eq!(meta[0].addr, send.local_addr().unwrap());
+                }
+
+                // Empty datagram after fallback on connected and unconnected sockets.
+                let empty = Transmit {
+                    destination: peer.local_addr().unwrap(),
+                    ecn: None,
+                    contents: &[],
+                    segment_size: None,
+                    src_ip: None,
+                };
+                send_with_resolver(&tx, SockRef::from(&send), &empty, || None).unwrap();
+                let mut buf = [0u8; 16];
+                let mut meta = [RecvMeta::default()];
+                let n = rx
+                    .recv((&peer).into(), &mut [IoSliceMut::new(&mut buf)], &mut meta)
+                    .unwrap();
+                assert_eq!(n, 1);
+                assert_eq!(meta[0].len, 0);
+                assert_eq!(meta[0].addr, send.local_addr().unwrap());
+
+                other.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    other.recv_from(&mut [0u8; 16]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dst_send_batch_partial_faults_converge_without_replay_or_loss() {
+        let mut rng = Rng(0x5eed_cafe_babe_1234);
+        let mut saw_partial_would_block = false;
+        let mut saw_partial_enobufs = false;
+
+        for _case in 0..256 {
+            let count = 1 + rng.range(BATCH_SIZE);
+            let seg_size = 1 + rng.range(16);
+            let last_len = 1 + rng.range(seg_size);
+            let total_bytes = (count - 1) * seg_size + last_len;
+            let payload: Vec<u8> = (0..total_bytes)
+                .map(|i| ((i * 31 + _case) & 0xff) as u8)
+                .collect();
+            let expected_datagrams: Vec<Vec<u8>> =
+                payload.chunks(seg_size).map(|c| c.to_vec()).collect();
+            assert_eq!(expected_datagrams.len(), count);
+
+            // Simulate retry loop using PartialSend::bytes across arbitrary short writes and backpressure.
+            let mut delivered: Vec<Vec<u8>> = Vec::new();
+            let mut byte_offset = 0usize;
+            let mut attempts = 0usize;
+            let max_attempts = count * 8 + 16;
+
+            while byte_offset < payload.len() {
+                attempts += 1;
+                assert!(attempts <= max_attempts, "retry loop did not converge");
+                let remaining = &payload[byte_offset..];
+                let rem_chunks: Vec<&[u8]> = remaining.chunks(seg_size).collect();
+                let rem_count = rem_chunks.len();
+
+                let res = send_batch(rem_count, seg_size, |sent| {
+                    let roll = rng.range(10);
+                    match roll {
+                        // Accept 1..=left datagrams
+                        0..=5 => {
+                            let left = rem_count - sent;
+                            let accept = 1 + rng.range(left);
+                            for chunk in &rem_chunks[sent..sent + accept] {
+                                delivered.push(chunk.to_vec());
+                            }
+                            Ok(accept)
+                        }
+                        // WouldBlock
+                        6..=7 => Err(io::ErrorKind::WouldBlock.into()),
+                        // ENOBUFS (macOS retryable partial error)
+                        8 if cfg!(target_os = "macos") => {
+                            Err(io::Error::from_raw_os_error(libc::ENOBUFS))
+                        }
+                        _ => {
+                            let left = rem_count - sent;
+                            for chunk in &rem_chunks[sent..sent + left] {
+                                delivered.push(chunk.to_vec());
+                            }
+                            Ok(left)
+                        }
+                    }
+                });
+
+                match res {
+                    Ok(()) => {
+                        byte_offset = payload.len();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        // Must never return raw WouldBlock after advancing within this send_batch call.
+                        assert_eq!(delivered.len(), byte_offset / seg_size);
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                        assert_eq!(delivered.len(), byte_offset / seg_size);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WriteZero => {
+                        let partial = e
+                            .get_ref()
+                            .and_then(|inner| inner.downcast_ref::<crate::PartialSend>())
+                            .expect("WriteZero from backpressure must carry PartialSend");
+                        assert!(partial.bytes > 0);
+                        assert!(partial.bytes < remaining.len());
+                        assert_eq!(partial.bytes % seg_size, 0);
+                        if partial.error.kind() == io::ErrorKind::WouldBlock {
+                            saw_partial_would_block = true;
+                        } else if partial.error.raw_os_error() == Some(libc::ENOBUFS) {
+                            saw_partial_enobufs = true;
+                        }
+                        byte_offset += partial.bytes;
+                        assert_eq!(delivered.len(), byte_offset / seg_size);
+                    }
+                    Err(other) => panic!("unexpected error in retry simulation: {other:?}"),
+                }
+            }
+
+            assert_eq!(delivered, expected_datagrams);
+        }
+
+        // Verify error classification for abnormal kernel results.
+        let err = send_batch(3, 10, |_| Ok(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert!(err.get_ref().is_none());
+
+        let err = send_batch(3, 10, |_| Ok(4)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let err = send_batch(3, 10, |sent| {
+            if sent == 0 {
+                Ok(1)
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EMSGSIZE))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMSGSIZE));
+
+        assert!(saw_partial_would_block);
+        if cfg!(target_os = "macos") {
+            assert!(saw_partial_enobufs);
+        }
+    }
+
+    #[test]
+    fn scaling_send_batch_retry_is_linear_in_segment_count() {
+        // Measure syscall/call count and total datagrams transmitted at n = 4, 8, 16, 32
+        // under adversarial 1-datagram-per-call partial WouldBlock backpressure.
+        let seg_size = 1200;
+        let mut results = Vec::new();
+        for n in [4usize, 8, 16, 32] {
+            let payload = vec![0xABu8; n * seg_size];
+            let mut byte_offset = 0usize;
+            let mut calls = 0usize;
+            let mut datagrams_sent = 0usize;
+
+            while byte_offset < payload.len() {
+                let rem_count = (payload.len() - byte_offset).div_ceil(seg_size);
+                let mut accepted_in_call = false;
+                let res = send_batch(rem_count, seg_size, |_sent| {
+                    calls += 1;
+                    if !accepted_in_call {
+                        accepted_in_call = true;
+                        datagrams_sent += 1;
+                        Ok(1)
+                    } else {
+                        Err(io::ErrorKind::WouldBlock.into())
+                    }
+                });
+                match res {
+                    Ok(()) => byte_offset = payload.len(),
+                    Err(e) if e.kind() == io::ErrorKind::WriteZero => {
+                        let partial = e
+                            .get_ref()
+                            .unwrap()
+                            .downcast_ref::<crate::PartialSend>()
+                            .unwrap();
+                        byte_offset += partial.bytes;
+                    }
+                    Err(e) => panic!("unexpected error at n={n}: {e:?}"),
+                }
+            }
+
+            // Strictly linear: exact `n` datagrams sent (no replay) and `2*n - 1` calls.
+            assert_eq!(datagrams_sent, n);
+            assert_eq!(calls, 2 * n - 1);
+            results.push((n, calls, datagrams_sent));
+        }
+
+        // Verify doubling n keeps calls/n bounded by 2 (rules out O(n^2) replay).
+        for &(n, calls, datagrams_sent) in &results {
+            assert!(calls <= 2 * n, "super-linear calls {calls} for n={n}");
+            assert_eq!(datagrams_sent, n);
+        }
+    }
+
+    #[test]
+    fn scaling_connected_off_peer_rejection_is_constant_work() {
+        let send = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let other = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        send.connect(peer.local_addr().unwrap()).unwrap();
+        let state = UdpSocketState::new((&send).into()).unwrap();
+
+        let peer_addr: SocketAddr = peer.local_addr().unwrap();
+        let other_addr: SocketAddr = other.local_addr().unwrap();
+        assert_eq!(state.apple_peer, Some(peer_addr));
+
+        static RESOLVER_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        fn counting_resolver() -> Option<SendmsgXFn> {
+            RESOLVER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+
+        for n in [1usize, 8, 16, 32] {
+            let payload = vec![0xCDu8; n * 64];
+            let wrong = Transmit {
+                destination: other_addr,
+                ecn: Some(crate::EcnCodepoint::Ect0),
+                contents: &payload,
+                segment_size: Some(64),
+                src_ip: None,
+            };
+            assert_eq!(
+                send_with_resolver(&state, SockRef::from(&send), &wrong, counting_resolver)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            RESOLVER_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "off-peer rejection must fail before symbol resolution or sending"
+        );
+    }
+
+    #[test]
+    fn connected_sendmsg_x_omits_msg_name() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static CAPTURED: RefCell<Vec<(bool, libc::socklen_t, usize)>> =
+                const { RefCell::new(Vec::new()) };
+        }
+
+        unsafe extern "C" fn capture_sendmsg_x(
+            _fd: libc::c_int,
+            hdrs: *const msghdr_x,
+            cnt: libc::c_uint,
+            _flags: libc::c_int,
+        ) -> isize {
+            let slice = unsafe { std::slice::from_raw_parts(hdrs, cnt as usize) };
+            CAPTURED.with(|captured| {
+                let mut captured = captured.borrow_mut();
+                captured.extend(
+                    slice
+                        .iter()
+                        .map(|h| (h.msg_name.is_null(), h.msg_namelen, h.msg_datalen)),
+                );
+            });
+            cnt as isize
+        }
+
+        for ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let peer = UdpSocket::bind((ip, 0)).unwrap();
+            let dst = peer.local_addr().unwrap();
+            let expected_namelen = socket2::SockAddr::from(dst).len();
+
+            for connected in [false, true] {
+                let send = UdpSocket::bind((ip, 0)).unwrap();
+                if connected {
+                    send.connect(dst).unwrap();
+                }
+                let state = UdpSocketState::new((&send).into()).unwrap();
+                let transmit = Transmit {
+                    destination: dst,
+                    ecn: Some(crate::EcnCodepoint::Ect0),
+                    contents: b"firstotherend",
+                    segment_size: Some(5),
+                    src_ip: None,
+                };
+
+                CAPTURED.with(|captured| captured.borrow_mut().clear());
+                send_via_sendmsg_x(&state, SockRef::from(&send), &transmit, capture_sendmsg_x)
+                    .unwrap();
+
+                let observed = CAPTURED.with(|captured| captured.borrow().clone());
+                let expected = if connected {
+                    vec![(true, 0, 5), (true, 0, 5), (true, 0, 3)]
+                } else {
+                    vec![
+                        (false, expected_namelen, 5),
+                        (false, expected_namelen, 5),
+                        (false, expected_namelen, 3),
+                    ]
+                };
+                assert_eq!(observed, expected, "ip={ip} connected={connected}");
+            }
+        }
+    }
 }
 
 fn prepare_control(
