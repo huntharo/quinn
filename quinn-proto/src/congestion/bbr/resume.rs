@@ -230,6 +230,9 @@ impl Bbr {
         self.interrupt_resume();
         if self.controlling() {
             self.cwnd = self.cwnd.min(self.init_cwnd);
+            self.recovery_state = super::RecoveryState::NotInRecovery;
+            self.recovery_window = 0;
+            self.loss_state.reset();
             self.enter_startup_mode();
         }
         self.resume = None;
@@ -304,23 +307,34 @@ impl Bbr {
         if r.phase != Unvalidated {
             return None;
         }
-        if now.saturating_duration_since(r.start) >= r.rtt {
+        let deadline = r.start + r.rtt;
+        if now >= deadline {
             self.validate_flight(flight);
             return None;
         }
         // Quinn BBR can start with 200 packets. Never issue that as a burst.
         let burst = self.init_cwnd.min(10 * self.current_mtu);
-        let credit = now.saturating_duration_since(r.refill).as_nanos() * u128::from(r.jump)
-            / r.rtt.as_nanos();
+        r.tokens = r.tokens.min(burst);
+        let elapsed = now.saturating_duration_since(r.refill).as_nanos();
+        let credit = elapsed * u128::from(r.jump) / r.rtt.as_nanos();
         if credit != 0 {
-            r.tokens = (r.tokens + credit as u64).min(burst);
-            r.refill = now;
+            let next = r.tokens.saturating_add(credit as u64);
+            if next >= burst {
+                r.tokens = burst;
+                r.refill = now;
+            } else {
+                r.tokens = next;
+                let consumed = (credit * r.rtt.as_nanos()).div_ceil(u128::from(r.jump));
+                r.refill += Duration::from_nanos(consumed as u64);
+            }
         }
         if bytes <= r.tokens {
             return None;
         }
-        let delay = (r.rtt.as_nanos() * u128::from(burst - r.tokens)).div_ceil(u128::from(r.jump));
-        Some(now + Duration::from_nanos(delay as u64))
+        let needed = burst.max(bytes).saturating_sub(r.tokens);
+        let delay = (r.rtt.as_nanos() * u128::from(needed)).div_ceil(u128::from(r.jump));
+        let wake = now + Duration::from_nanos(u64::try_from(delay).unwrap_or(u64::MAX));
+        Some(wake.min(deadline))
     }
 
     fn validate_flight(&mut self, flight: u64) {

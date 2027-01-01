@@ -1713,11 +1713,12 @@ impl Connection {
         {
             let data = &self.spaces[space];
             let bbr = self.path.congestion.bbr_mut().unwrap();
+            let largest = data.largest_acked_packet.unwrap();
             let oldest = if bbr.resume_phase() == Some(crate::congestion::ResumePhase::Normal) {
                 None
             } else {
                 data.sent_packets
-                    .range(..)
+                    .range(..=largest)
                     .find(|(_, p)| p.ack_eliciting)
                     .map(|(pn, _)| pn)
             };
@@ -1726,7 +1727,7 @@ impl Connection {
                 sample,
                 self.path.rtt.min(),
                 delivered,
-                data.largest_acked_packet.unwrap(),
+                largest,
                 oldest,
                 self.path.in_flight.bytes,
             );
