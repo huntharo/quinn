@@ -6370,44 +6370,25 @@ fn cubic_startup_pacing_split_client_hello_no_first_ack_stall() {
     let start = pair.time;
     let client_ch = pair.begin_connect(client);
 
-    // First Initial leaves immediately; the second half of the split ClientHello is
-    // pacing-blocked under the 333ms initial_rtt, keeping app_limited == false.
+    // Both halves of the split ClientHello leave immediately in the initial unpaced
+    // burst without waiting for an ACK or a 333ms-based pacing timer.
     pair.drive_client();
-    assert_eq!(pair.server.inbound.len(), 1);
-    assert!(
-        pair.client_conn_mut(client_ch).poll_timeout().unwrap() > start + Duration::from_millis(20)
-    );
+    assert_eq!(pair.server.inbound.len(), 2);
+    for (arrival, _, _) in &pair.server.inbound {
+        assert_eq!(*arrival, start + pair.latency);
+    }
 
-    // Server receives the first Initial fragment and immediately sends an Initial ACK.
+    // Server receives the complete ClientHello at t = RTT/2 and responds immediately.
     pair.time += pair.latency;
     pair.drive_server();
     let server_ch = pair.server.assert_accept();
-    assert_eq!(pair.client.inbound.len(), 1);
+    assert!(!pair.client.inbound.is_empty());
 
-    // Client processes the first ACK at t = RTT. RTT must be updated before CUBIC
-    // computes startup_rate so the second Initial fragment leaves immediately without
-    // a ~11-12ms pacing stall from the stale 333ms initial_rtt placeholder.
-    pair.time += pair.latency;
-    pair.drive_client();
-    assert_eq!(pair.server.inbound.len(), 1);
-    assert_eq!(pair.server.inbound[0].0, start + RTT + pair.latency);
-
-    let conn = pair.client_conn_mut(client_ch);
-    assert_eq!(conn.rtt(), RTT);
-    let expected_rate = (2.0 * conn.congestion_state().window() as f64 / RTT.as_secs_f64()) as u64;
-    assert_eq!(
-        conn.congestion_state()
-            .pacing_bytes_per_second()
-            .unwrap()
-            .get(),
-        expected_rate
-    );
-
-    // Handshake completes promptly without any pacing stall:
-    // t = 3ms server gets 2nd Initial & sends ServerHello+Handshake,
-    // t = 4ms client connects & sends Handshake Finished,
-    // t = 5ms server confirms & sends HANDSHAKE_DONE,
-    // t = 6ms client confirms.
+    // Handshake completes in 1 RTT without any pacing stall:
+    // t = 1ms server gets full ClientHello & sends ServerHello+Handshake,
+    // t = 2ms client connects & sends Handshake Finished,
+    // t = 3ms server connects & sends HANDSHAKE_DONE,
+    // t = 4ms client confirms.
     let mut client_connected_at = None;
     let mut server_connected_at = None;
     let mut client_confirmed_at = None;
@@ -6427,9 +6408,33 @@ fn cubic_startup_pacing_split_client_hello_no_first_ack_stall() {
             }
         }
     }
-    assert_eq!(client_connected_at, Some(2 * RTT));
-    assert_eq!(server_connected_at, Some(2 * RTT + pair.latency));
-    assert_eq!(client_confirmed_at, Some(3 * RTT));
+    assert_eq!(client_connected_at, Some(RTT));
+    assert_eq!(server_connected_at, Some(RTT + pair.latency));
+    assert_eq!(client_confirmed_at, Some(2 * RTT));
+    assert_eq!(pair.client_conn_mut(client_ch).rtt(), RTT);
+    assert!(!pair.drive_bounded());
+
+    // Verify CUBIC's first non-app-limited ACK computes startup_rate from the real RTT,
+    // not the 333ms initial_rtt placeholder.
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, stream)
+        .write(&[0x5a; 20_000])
+        .unwrap();
+    pair.drive_client();
+    pair.time += pair.latency;
+    pair.drive_server();
+    pair.time += pair.latency;
+    pair.drive_client();
+    let conn = pair.client_conn_mut(client_ch);
+    assert_eq!(conn.rtt(), RTT);
+    let expected_rate = (2.0 * conn.congestion_state().window() as f64 / RTT.as_secs_f64()) as u64;
+    assert_eq!(
+        conn.congestion_state()
+            .pacing_bytes_per_second()
+            .unwrap()
+            .get(),
+        expected_rate
+    );
     assert!(!pair.drive_bounded());
 }
 
@@ -6491,10 +6496,10 @@ fn cubic_startup_pacing_ignores_initial_rtt_on_reordered_ack_after_path_changed(
         None
     );
 
-    // Queue enough data to become pacing-blocked under the 333ms placeholder so app_limited
-    // is false when the reordered ACK arrives.
+    // Queue enough data to fill the initial congestion window on the reset path so
+    // app_limited is false when the reordered ACK arrives.
     pair.client_send(client_ch, stream)
-        .write(&[4; 4000])
+        .write(&[4; 16_000])
         .unwrap();
     pair.drive_client();
     // Hold the new-path packet so only the old reordered packet is ACKed first.
