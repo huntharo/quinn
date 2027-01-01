@@ -54,6 +54,15 @@ enum Scenario {
     Step,
     Short,
     CoarseTimer,
+    Ecn,
+    ShallowQueue,
+    SustainedLoss,
+}
+struct TransferResult {
+    elapsed: Duration,
+    overflow: u64,
+    random: u64,
+    ce: u64,
 }
 struct Link {
     free: Instant,
@@ -61,6 +70,7 @@ struct Link {
     wire: usize,
     overflow: u64,
     random: u64,
+    ce: u64,
 }
 impl Link {
     fn new(t: Instant, seed: u64) -> Self {
@@ -70,6 +80,7 @@ impl Link {
             wire: 0,
             overflow: 0,
             random: 0,
+            ce: 0,
         }
     }
     fn forward(
@@ -81,28 +92,56 @@ impl Link {
         scenario: Scenario,
     ) {
         for (packet, data) in from.outbound.drain(..) {
-            let mbps = if scenario == Scenario::Step && self.wire >= MIB {
-                10
-            } else {
-                100
+            let mbps = match scenario {
+                Scenario::Step if self.wire >= MIB => 10,
+                Scenario::ShallowQueue | Scenario::SustainedLoss => 10,
+                _ => 100,
             };
-            if self.free.saturating_duration_since(now) >= Duration::from_millis(100) {
+            let queue_limit = match scenario {
+                Scenario::ShallowQueue | Scenario::SustainedLoss => Duration::from_millis(15),
+                _ => Duration::from_millis(100),
+            };
+            let backlog = self.free.saturating_duration_since(now);
+            if backlog >= queue_limit {
                 self.overflow += 1;
                 continue;
             }
             self.wire += data.len();
             self.free = self.free.max(now) + Duration::from_nanos(data.len() as u64 * 8000 / mbps);
-            if scenario == Scenario::Loss && self.rng.random_range(0..100) == 0 {
+            let loss_pct = match scenario {
+                Scenario::Loss => 1,
+                Scenario::SustainedLoss => 2,
+                _ => 0,
+            };
+            if loss_pct > 0 && self.rng.random_range(0..100) < loss_pct {
                 self.random += 1;
                 continue;
             }
+            let ecn = if scenario == Scenario::Ecn
+                && packet.ecn.is_some()
+                && backlog >= Duration::from_millis(10)
+            {
+                self.ce += 1;
+                Some(EcnCodepoint::Ce)
+            } else {
+                packet.ecn
+            };
             to.inbound
-                .push_back((self.free + delay, packet.ecn, data.as_ref().into()));
+                .push_back((self.free + delay, ecn, data.as_ref().into()));
         }
     }
 }
 
-fn transfer(sender: Sender, scenario: Scenario, size: usize) {
+fn transfer(sender: Sender, scenario: Scenario, size: usize) -> TransferResult {
+    transfer_with_seed(sender, scenario, size, SEED)
+}
+
+fn transfer_with_seed(
+    sender: Sender,
+    scenario: Scenario,
+    size: usize,
+    seed: u64,
+) -> TransferResult {
     let mut server = server_config();
     let mut tx = TransportConfig::default();
     tx.deterministic_packet_numbers(true)
@@ -120,7 +159,9 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
     let mut p = Pair::new(Default::default(), server);
     p.latency = Duration::from_millis(match scenario {
         Scenario::Short => 6,
+        Scenario::ShallowQueue | Scenario::SustainedLoss => 10,
         Scenario::CoarseTimer => 12,
+        Scenario::Ecn => 20,
         _ => 40,
     });
     let (c, s) = p.connect_with(client);
@@ -129,8 +170,8 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
     assert_eq!(p.server_send(s, stream).write(&payload).unwrap(), size);
     p.server_send(s, stream).finish().unwrap();
     let start = p.time;
-    let mut forward = Link::new(start, SEED);
-    let mut reverse = Link::new(start, SEED + 1);
+    let mut forward = Link::new(start, seed);
+    let mut reverse = Link::new(start, seed + 1);
     let mut received = 0;
     let mut incoming = None;
     let mut server_wake = Some(start);
@@ -164,10 +205,13 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
             if done {
                 assert_eq!(received, size);
                 let stats = p.server_conn_mut(s).stats().path;
-                let elapsed = (t - start).as_secs_f64();
+                let elapsed_dur = t - start;
+                let elapsed = elapsed_dur.as_secs_f64();
                 let drops = forward.random + reverse.random;
+                let overflow = forward.overflow + reverse.overflow;
+                let ce = forward.ce + reverse.ce;
                 if scenario == Scenario::CoarseTimer {
-                    assert_eq!(forward.overflow + reverse.overflow, 0);
+                    assert_eq!(overflow, 0);
                     assert_eq!(stats.lost_packets, 0);
                     assert!(elapsed < 2.0, "{sender:?} took {elapsed:.3}s");
                 }
@@ -175,12 +219,16 @@ fn transfer(sender: Sender, scenario: Scenario, size: usize) {
                     assert!(drops > 0);
                 }
                 println!(
-                    "cc,{sender:?},{scenario:?},{size},{elapsed:.6},{:.3},{},{drops},{}",
+                    "cc,{sender:?},{scenario:?},{size},{elapsed:.6},{:.3},{},{drops},{overflow},{ce}",
                     size as f64 / MIB as f64 / elapsed,
                     stats.lost_packets,
-                    forward.overflow + reverse.overflow
                 );
-                return;
+                return TransferResult {
+                    elapsed: elapsed_dur,
+                    overflow,
+                    random: drops,
+                    ce,
+                };
             }
         }
         server_wake = p.server.next_wakeup();
@@ -221,6 +269,83 @@ fn coarse_sender_timer_does_not_trap_startup() {
 }
 
 #[test]
+fn ecn_marking_does_not_collapse_model_bbr() {
+    for version in [BbrVersion::V1, BbrVersion::V2, BbrVersion::V3] {
+        let res = transfer(Sender::Model(version), Scenario::Ecn, 4 * MIB);
+        assert!(res.ce > 0, "{version:?} never triggered ECN CE marking");
+        assert!(
+            res.elapsed < Duration::from_millis(750),
+            "{version:?} collapsed under ECN marking: {:.3}s (ce={})",
+            res.elapsed.as_secs_f64(),
+            res.ce
+        );
+    }
+}
+
+#[test]
+fn sustained_loss_probe_cycles_do_not_collapse_model_bbr() {
+    for version in [BbrVersion::V2, BbrVersion::V3] {
+        let shallow = transfer(Sender::Model(version), Scenario::ShallowQueue, 4 * MIB);
+        assert!(
+            shallow.overflow > 0,
+            "{version:?} never hit shallow queue drops"
+        );
+        assert!(
+            shallow.elapsed < Duration::from_secs(5),
+            "{version:?} collapsed on shallow queue: {:.3}s",
+            shallow.elapsed.as_secs_f64()
+        );
+
+        let res = transfer(Sender::Model(version), Scenario::SustainedLoss, 4 * MIB);
+        assert!(
+            res.random > 0 && res.overflow > 0,
+            "{version:?} expected both random and queue drops: random={}, overflow={}",
+            res.random,
+            res.overflow
+        );
+        assert!(
+            res.elapsed < Duration::from_secs(10),
+            "{version:?} collapsed under sustained loss: {:.3}s",
+            res.elapsed.as_secs_f64()
+        );
+    }
+}
+
+#[test]
+#[ignore = "multi-seed comparison under sustained loss and ECN"]
+fn loss_and_ecn_seeds() {
+    for version in [BbrVersion::V1, BbrVersion::V2, BbrVersion::V3] {
+        let ecn = transfer(Sender::Model(version), Scenario::Ecn, 8 * MIB);
+        println!(
+            "summary,Ecn8M,{version:?},{:.3}s,{:.3}MiB/s,ce={}",
+            ecn.elapsed.as_secs_f64(),
+            8.0 / ecn.elapsed.as_secs_f64(),
+            ecn.ce
+        );
+    }
+    for version in [BbrVersion::V2, BbrVersion::V3] {
+        let mut total_s = 0.0;
+        let mut max_s = 0.0f64;
+        for seed in 0..10u64 {
+            let res = transfer_with_seed(
+                Sender::Model(version),
+                Scenario::SustainedLoss,
+                4 * MIB,
+                100 + seed * 7,
+            );
+            let s = res.elapsed.as_secs_f64();
+            total_s += s;
+            max_s = max_s.max(s);
+        }
+        println!(
+            "summary,SustainedLoss10seeds,{version:?},avg={:.3}s,max={:.3}s",
+            total_s / 10.0,
+            max_s
+        );
+    }
+}
+
+#[test]
 fn progress_and_integrity() {
     for sender in SENDERS {
         for scenario in [Scenario::Clean, Scenario::Loss] {
@@ -232,7 +357,9 @@ fn progress_and_integrity() {
 #[test]
 #[ignore = "extended congestion comparison, run with --ignored --nocapture"]
 fn matrix() {
-    println!("cc,sender,scenario,bytes,seconds,MiB/s,declared_lost,random_drops,queue_drops");
+    println!(
+        "cc,sender,scenario,bytes,seconds,MiB/s,declared_lost,random_drops,queue_drops,ce_marks"
+    );
     for sender in SENDERS {
         for scenario in [
             Scenario::Short,
