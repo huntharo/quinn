@@ -115,6 +115,16 @@ struct Round {
 struct Recovery {
     end_id: u64,
     cut: bool,
+    probe_exit: Option<Instant>,
+}
+
+impl Round {
+    fn clear_congestion(&mut self) {
+        self.lost = 0;
+        self.events = 0;
+        self.ce = false;
+        self.ce_cwnd = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +349,10 @@ impl ModelBbr {
                     .max(floor);
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
                 if self.phase != Startup {
+                    if let Some(recovery) = self.recovery.as_mut() {
+                        recovery.cut = true;
+                        recovery.probe_exit.get_or_insert(now);
+                    }
                     self.enter(now, Down);
                 }
             } else if !probing && (round.lost > 0 || round.ce) && self.phase != ProbeRtt {
@@ -395,6 +409,7 @@ impl ModelBbr {
                     if now >= exit && stamp >= self.phase_start {
                         self.min_rtt = Some((rtt, now));
                         self.cwnd = self.cwnd.max(self.saved_window);
+                        self.round.clear_congestion();
                         if self.filled {
                             self.start_probe_bw(now);
                         } else {
@@ -624,7 +639,7 @@ impl Controller for ModelBbr {
     fn on_congestion_event(
         &mut self,
         now: Instant,
-        _sent: Instant,
+        sent: Instant,
         persistent: bool,
         ecn: bool,
         lost: u64,
@@ -643,15 +658,24 @@ impl Controller for ModelBbr {
             return;
         }
         let fresh_ecn = ecn && !self.recovery.is_some_and(|r| r.cut);
+        // Losses from packets sent before an Up->Down probe exit in the same
+        // recovery epoch belong to the already-penalized probe flight. Keep
+        // packet conservation via recovery_window without re-penalizing the
+        // round's short-term Down/Cruise bounds.
+        let prior_probe_loss = self
+            .recovery
+            .is_some_and(|r| r.probe_exit.is_some_and(|exit| sent < exit));
+        let fresh_loss = if prior_probe_loss { 0 } else { lost };
         self.round.ce |= fresh_ecn;
-        self.round.lost = self.round.lost.saturating_add(lost);
-        if fresh_ecn || lost > 0 {
+        self.round.lost = self.round.lost.saturating_add(fresh_loss);
+        if fresh_ecn || fresh_loss > 0 {
             self.round.events = self.round.events.saturating_add(1);
         }
         if self.recovery.is_none() {
             self.recovery = Some(Recovery {
                 end_id: self.delivery.last_id,
                 cut: false,
+                probe_exit: None,
             });
             self.recovery_window = self.cwnd;
         }
@@ -667,14 +691,14 @@ impl Controller for ModelBbr {
             }
             if self.modern() && self.phase == Up {
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
+                if let Some(recovery) = self.recovery.as_mut() {
+                    recovery.probe_exit = Some(now);
+                }
                 // This probe-up congestion already capped inflight_hi and
                 // exited Up; clear it so finish_round does not penalize it
                 // again as Down-phase congestion while still recording any new
                 // Down-phase congestion in the remainder of the round.
-                self.round.lost = 0;
-                self.round.ce = false;
-                self.round.events = 0;
-                self.round.ce_cwnd = None;
+                self.round.clear_congestion();
                 self.enter(now, Down);
             } else if fresh_ecn {
                 self.round.ce_cwnd.get_or_insert(pre_cut);
