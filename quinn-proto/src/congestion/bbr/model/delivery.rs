@@ -41,6 +41,11 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    #[cfg(test)]
+    pub(super) fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
     pub(super) fn send(&mut self, now: Instant, prior: u64, app_limited: bool) -> NonZeroU64 {
         if prior == 0 {
             // A new flight need not deliver the previous one: losses can
