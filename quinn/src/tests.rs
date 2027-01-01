@@ -1758,6 +1758,276 @@ async fn check_cid_lease_exhaustion(fail_close: bool) {
     drop(connecting);
 }
 
+#[derive(Default)]
+struct LeasePoolState {
+    pool: std::collections::VecDeque<ConnectionId>,
+    issued: Vec<ConnectionId>,
+    released: Vec<ConnectionId>,
+    drained: Vec<proto::ConnectionHandle>,
+    fail_on_exhaust: Option<Arc<SocketFailure>>,
+}
+
+struct LeasePool {
+    state: Arc<Mutex<LeasePoolState>>,
+}
+
+impl crate::ConnectionIdGenerator for LeasePool {
+    fn generate_cid(&mut self) -> ConnectionId {
+        panic!("unexpected stateless packet")
+    }
+
+    fn try_generate_cid(&mut self) -> Option<ConnectionId> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(cid) = state.pool.pop_front() {
+            state.issued.push(cid);
+            Some(cid)
+        } else {
+            if let Some(failure) = state.fail_on_exhaust.take() {
+                failure.fail_next_send.store(true, Ordering::SeqCst);
+            }
+            None
+        }
+    }
+
+    fn on_cid_event(&mut self, event: crate::ConnectionIdEvent<'_>) {
+        let mut state = self.state.lock().unwrap();
+        match event {
+            crate::ConnectionIdEvent::Released(cid) => state.released.push(cid),
+            crate::ConnectionIdEvent::Drained(ch) => state.drained.push(ch),
+            _ => {}
+        }
+    }
+
+    fn cid_len(&self) -> usize {
+        16
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn make_lease_pool_server(
+    factory: &mut EndpointFactory,
+    pool_state: Arc<Mutex<LeasePoolState>>,
+    failure: Arc<SocketFailure>,
+) -> Endpoint {
+    factory.endpoint_config.cid_generator(Arc::new(move || {
+        Box::new(LeasePool {
+            state: pool_state.clone(),
+        })
+    }));
+    let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
+    let config =
+        crate::ServerConfig::with_single_cert(vec![factory.cert.cert.der().clone()], key).unwrap();
+    Endpoint::new_with_abstract_socket(
+        factory.endpoint_config.clone(),
+        Some(config),
+        Box::new(FailingSocket {
+            inner: localhost_socket(),
+            failure,
+        }),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap()
+}
+
+fn assert_same_cids(actual: &[ConnectionId], expected: &[ConnectionId]) {
+    let mut actual: Vec<&[u8]> = actual.iter().map(|cid| &cid[..]).collect();
+    let mut expected: Vec<&[u8]> = expected.iter().map(|cid| &cid[..]).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
+async fn exchange_bi_ping_pong(server_conn: &crate::Connection, client_conn: &crate::Connection) {
+    timeout(Duration::from_secs(5), async {
+        let ((s_send, mut s_recv), (mut c_send, c_recv)) = join!(
+            async {
+                let (mut send, recv) = server_conn.open_bi().await.unwrap();
+                send.write_all(b"ping").await.unwrap();
+                send.finish().unwrap();
+                (send, recv)
+            },
+            async {
+                let (send, mut recv) = client_conn.accept_bi().await.unwrap();
+                let msg = recv.read_to_end(16).await.unwrap();
+                assert_eq!(msg, b"ping");
+                (send, recv)
+            }
+        );
+        c_send.write_all(b"pong").await.unwrap();
+        c_send.finish().unwrap();
+        let reply = s_recv.read_to_end(16).await.unwrap();
+        assert_eq!(reply, b"pong");
+        let _ = s_send.stopped().await;
+        drop(c_recv);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cid_lease_exhaustion_drains_when_close_send_fails_with_held_handle() {
+    let _guard = subscribe();
+    let mut factory = EndpointFactory::new();
+    let client1 = factory.endpoint();
+    let client2 = factory.endpoint();
+    let failure = Arc::new(SocketFailure::default());
+    let cid1 = ConnectionId::new(&[1; 16]);
+    let pool_state = Arc::new(Mutex::new(LeasePoolState {
+        pool: std::collections::VecDeque::from([cid1]),
+        fail_on_exhaust: Some(failure.clone()),
+        ..Default::default()
+    }));
+    let server = make_lease_pool_server(&mut factory, pool_state.clone(), failure.clone());
+    let server_addr = server.local_addr().unwrap();
+
+    let connecting1 = client1.connect(server_addr, "localhost").unwrap();
+    // Convert immediately via 0.5-RTT so we always hold a live `Connection` handle across
+    // CidsExhausted and the failed CONNECTION_CLOSE transmit.
+    let server_conn1 = timeout(Duration::from_secs(5), server.accept())
+        .await
+        .unwrap()
+        .unwrap()
+        .accept()
+        .unwrap()
+        .into_0rtt()
+        .unwrap();
+
+    let reason = timeout(Duration::from_secs(5), server_conn1.closed())
+        .await
+        .unwrap();
+    assert!(matches!(reason, crate::ConnectionError::CidsExhausted));
+    assert!(failure.send_failed.load(Ordering::SeqCst));
+
+    // Even while `server_conn1` is still held, the driver's early exit must have drained the
+    // connection so local CID leases are released and `wait_idle` completes without hanging.
+    wait_idle(&server).await;
+    assert_eq!(server.open_connections(), 0);
+    let first_handle = {
+        let state = pool_state.lock().unwrap();
+        assert_eq!(state.released, [cid1]);
+        assert_eq!(state.drained.len(), 1);
+        state.drained[0]
+    };
+
+    // Refill the CID pool and establish a second connection that reuses the freed handle.
+    {
+        let mut state = pool_state.lock().unwrap();
+        state.fail_on_exhaust = None;
+        for i in 2u8..=17 {
+            state.pool.push_back(ConnectionId::new(&[i; 16]));
+        }
+    }
+    let client2_addr = client2.local_addr().unwrap();
+    let (client_conn2, server_conn2) = timeout(Duration::from_secs(5), async {
+        let (c, s) = join!(client2.connect(server_addr, "localhost").unwrap(), async {
+            loop {
+                let incoming = server.accept().await.unwrap();
+                if incoming.remote_address() == client2_addr {
+                    break incoming.await;
+                }
+                incoming.ignore();
+            }
+        });
+        (c.unwrap(), s.unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.open_connections(), 1);
+
+    // Dropping the old handle must not emit a duplicate Drained event for the reused handle.
+    drop(server_conn1);
+    exchange_bi_ping_pong(&server_conn2, &client_conn2).await;
+    assert_eq!(server.open_connections(), 1);
+    assert_eq!(pool_state.lock().unwrap().drained.len(), 1);
+
+    server_conn2.close(0u32.into(), b"done");
+    client_conn2.close(0u32.into(), b"done");
+    wait_idle(&server).await;
+    wait_idle(&client2).await;
+    drop(connecting1);
+    let state = pool_state.lock().unwrap();
+    assert_eq!(state.drained, [first_handle, first_handle]);
+    assert_same_cids(&state.released, &state.issued);
+}
+
+#[tokio::test]
+async fn transmit_error_drains_open_connection_with_held_handles() {
+    let _guard = subscribe();
+    let mut factory = EndpointFactory::new();
+    let client1 = factory.endpoint();
+    let client2 = factory.endpoint();
+    let failure = Arc::new(SocketFailure::default());
+    let pool_state = Arc::new(Mutex::new(LeasePoolState {
+        pool: (1u8..=32).map(|i| ConnectionId::new(&[i; 16])).collect(),
+        ..Default::default()
+    }));
+    let server = make_lease_pool_server(&mut factory, pool_state.clone(), failure.clone());
+    let server_addr = server.local_addr().unwrap();
+
+    let (client_conn1, server_conn1) = timeout(Duration::from_secs(5), async {
+        let (c, s) = join!(client1.connect(server_addr, "localhost").unwrap(), async {
+            server.accept().await.unwrap().await
+        },);
+        (c.unwrap(), s.unwrap())
+    })
+    .await
+    .unwrap();
+    let (send1, recv1) = server_conn1.open_bi().await.unwrap();
+
+    // Inject a fatal transmit error on the open connection while Connection and stream handles
+    // are still held.
+    failure.fail_next_send.store(true, Ordering::SeqCst);
+    server_conn1.ping();
+
+    let reason = timeout(Duration::from_secs(5), server_conn1.closed())
+        .await
+        .unwrap();
+    assert!(matches!(reason, crate::ConnectionError::LocallyClosed));
+    assert!(failure.send_failed.load(Ordering::SeqCst));
+
+    wait_idle(&server).await;
+    assert_eq!(server.open_connections(), 0);
+    let first_handle = {
+        let state = pool_state.lock().unwrap();
+        assert!(!state.issued.is_empty());
+        assert_same_cids(&state.released, &state.issued);
+        assert_eq!(state.drained.len(), 1);
+        state.drained[0]
+    };
+
+    client_conn1.close(0u32.into(), b"done");
+
+    // Establish a second connection reusing the freed handle, then drop all handles from the
+    // first connection and confirm the second connection stays alive.
+    let (client_conn2, server_conn2) = timeout(Duration::from_secs(5), async {
+        let (c, s) = join!(client2.connect(server_addr, "localhost").unwrap(), async {
+            server.accept().await.unwrap().await
+        },);
+        (c.unwrap(), s.unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.open_connections(), 1);
+
+    drop(send1);
+    drop(recv1);
+    drop(server_conn1);
+    exchange_bi_ping_pong(&server_conn2, &client_conn2).await;
+    assert_eq!(server.open_connections(), 1);
+    assert_eq!(pool_state.lock().unwrap().drained.len(), 1);
+
+    server_conn2.close(0u32.into(), b"done");
+    client_conn2.close(0u32.into(), b"done");
+    wait_idle(&server).await;
+    wait_idle(&client2).await;
+    let state = pool_state.lock().unwrap();
+    assert_eq!(state.drained, [first_handle, first_handle]);
+    assert_same_cids(&state.released, &state.issued);
+}
+
 #[tokio::test]
 async fn multiple_conns_with_zero_length_cids() {
     let _guard = subscribe();

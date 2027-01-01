@@ -290,6 +290,9 @@ impl Future for ConnectionDriver {
             } else {
                 conn.implicit_close(&self.conn.shared);
             }
+            // The driver is exiting before Timer::Close can drain the connection, so notify the
+            // endpoint now rather than waiting until every Connection and stream handle is dropped.
+            conn.send_drained();
         })?;
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
@@ -1195,6 +1198,7 @@ pub(crate) struct State {
     on_handshake_data: Option<oneshot::Sender<()>>,
     connected: bool,
     handshake_confirmed: bool,
+    drained_sent: bool,
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
     conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
@@ -1243,6 +1247,7 @@ impl State {
             on_handshake_data: Some(on_handshake_data),
             connected: false,
             handshake_confirmed: false,
+            drained_sent: false,
             timer: None,
             timer_deadline: None,
             conn_events,
@@ -1349,8 +1354,24 @@ impl State {
 
     fn forward_endpoint_events(&mut self) {
         while let Some(event) = self.inner.poll_endpoint_events() {
+            if self.drained_sent {
+                continue;
+            }
+            if event.is_drained() {
+                self.drained_sent = true;
+            }
             // If the endpoint driver is gone, noop.
             let _ = self.endpoint_events.send((self.handle, event));
+        }
+    }
+
+    fn send_drained(&mut self) {
+        if !self.drained_sent {
+            self.drained_sent = true;
+            // Ensure the endpoint can tidy up
+            let _ = self
+                .endpoint_events
+                .send((self.handle, EndpointEvent::drained()));
         }
     }
 
@@ -1545,12 +1566,7 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        if !self.inner.is_drained() {
-            // Ensure the endpoint can tidy up
-            let _ = self
-                .endpoint_events
-                .send((self.handle, EndpointEvent::drained()));
-        }
+        self.send_drained();
     }
 }
 
@@ -1648,6 +1664,9 @@ fn linux_batch_bounds() {
         assert!(n * usize::from(mtu) <= MAX_KERNEL_GSO_PAYLOAD);
     }
 }
+
+#[cfg(all(test, feature = "runtime-tokio", feature = "rustls-ring"))]
+mod drain_audit;
 
 #[cfg(all(test, feature = "runtime-tokio", feature = "rustls-ring"))]
 mod initial_retry;
