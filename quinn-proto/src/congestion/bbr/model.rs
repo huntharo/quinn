@@ -648,6 +648,13 @@ impl Controller for ModelBbr {
             self.cwnd = self.cwnd.min(safe);
             if self.modern() && self.phase == Up {
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
+                // This probe-up congestion already capped inflight_hi and
+                // exited Up; clear it so finish_round does not penalize it
+                // again as Down-phase congestion while still recording any new
+                // Down-phase congestion in the remainder of the round.
+                self.round.lost = 0;
+                self.round.ce = false;
+                self.round.events = 0;
                 self.enter(now, Down);
             }
         }

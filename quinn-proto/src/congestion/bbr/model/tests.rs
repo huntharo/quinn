@@ -185,19 +185,81 @@ fn short_term_limits_clear_on_refill() {
 fn probe_loss_caps_growth_and_exits_up() {
     for v in [BbrVersion::V2, BbrVersion::V3] {
         let t = Instant::now();
+        let rtt = Duration::from_millis(50);
         let mut b = sender(v, t);
-        flight(&mut b, t, Duration::from_millis(50), 10);
+        flight(&mut b, t, rtt, 10);
+        let bw = b.bandwidth();
         b.enter(t, Up);
         let before = b.window();
         b.on_congestion_event(t, t, false, false, 1200);
         assert_eq!(b.phase(), Down);
         assert!(b.window() < before);
         let cap = b.bounds.inflight_hi;
-        b.enter(t, Refill);
+        flight(&mut b, t + rtt, rtt, 4);
+        assert_eq!(b.bounds.inflight_hi, cap);
+        assert_eq!(b.bounds.inflight_lo, u64::MAX);
+        assert_eq!(b.bounds.bw_lo, u64::MAX);
+        assert_eq!(b.bandwidth(), bw);
+        b.enter(t + 2 * rtt, Refill);
         assert_eq!(b.inflight_limit(), cap);
-        b.enter(t, Up);
-        b.update_window(t, cap, cap, false, Duration::from_millis(20));
+        b.enter(t + 2 * rtt, Up);
+        b.update_window(t + 2 * rtt, cap, cap, false, Duration::from_millis(20));
         assert!(b.bounds.inflight_hi > cap);
+    }
+}
+
+#[test]
+fn probe_up_exit_does_not_double_penalize_round_completion() {
+    let rtt = Duration::from_millis(50);
+    for v in [BbrVersion::V2, BbrVersion::V3] {
+        for (ecn, lost) in [(false, 1200), (true, 0)] {
+            let t = Instant::now();
+            let mut b = sender(v, t);
+            flight(&mut b, t, rtt, 10);
+            let bw = b.bandwidth();
+            b.enter(t + rtt, Up);
+            let before = b.cwnd;
+            let expected_cap = scale(before, 0.7).max(b.floor());
+            b.on_congestion_event(t + rtt, t, false, ecn, lost);
+            assert_eq!(b.phase(), Down, "{v:?} ecn={ecn}");
+            assert_eq!(b.bounds.inflight_hi, expected_cap, "{v:?} ecn={ecn}");
+
+            // Finishing the same round via on_end_acks must not re-apply the
+            // probe-up congestion event to short-term inflight_lo / bw_lo bounds.
+            flight(&mut b, t + rtt, rtt, 4);
+            assert_eq!(b.bounds.inflight_hi, expected_cap, "{v:?} ecn={ecn}");
+            assert_eq!(b.bounds.inflight_lo, u64::MAX, "{v:?} ecn={ecn}");
+            assert_eq!(b.bounds.bw_lo, u64::MAX, "{v:?} ecn={ecn}");
+            assert_eq!(b.bandwidth(), bw, "{v:?} ecn={ecn}");
+            assert_eq!(
+                b.inflight_limit(),
+                scale(expected_cap, 0.85).max(b.floor()),
+                "{v:?} ecn={ecn}"
+            );
+
+            // Genuine new loss in Cruise still lowers inflight_lo (and bw_lo for V2).
+            assert_eq!(b.phase(), Cruise, "{v:?} ecn={ecn}");
+            b.on_congestion_event(t + 2 * rtt, t + rtt, false, false, 1200);
+            flight(&mut b, t + 2 * rtt, rtt, 4);
+            assert!(b.bounds.inflight_lo < u64::MAX, "{v:?} ecn={ecn}");
+            assert_eq!(b.bounds.bw_lo < u64::MAX, v == BbrVersion::V2);
+            assert_eq!(b.bandwidth() < bw, v == BbrVersion::V2);
+        }
+
+        // Genuine new loss in Down during the same round as a probe-up exit
+        // must still be recorded and applied when that round completes.
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, rtt, 10);
+        let bw = b.bandwidth();
+        b.enter(t + rtt, Up);
+        b.on_congestion_event(t + rtt, t, false, false, 1200);
+        assert_eq!(b.phase(), Down, "{v:?}");
+        b.on_congestion_event(t + rtt, t, false, false, 1200);
+        flight(&mut b, t + rtt, rtt, 4);
+        assert!(b.bounds.inflight_lo < u64::MAX, "{v:?}");
+        assert_eq!(b.bounds.bw_lo < u64::MAX, v == BbrVersion::V2);
+        assert_eq!(b.bandwidth() < bw, v == BbrVersion::V2);
     }
 }
 
