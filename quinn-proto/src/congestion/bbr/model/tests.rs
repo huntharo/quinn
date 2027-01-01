@@ -606,8 +606,11 @@ fn round_end_probe_exit_preserves_recovery_across_prior_recovery_end() {
             // recovery_window for packet conservation without cutting cwnd again
             // or penalizing inflight_lo / bw_lo.
             assert!(
-                b.recovery_window < u64::MAX,
-                "{v:?} {start_phase:?} ecn={ecn}: new recovery epoch must initialize recovery_window"
+                b.recovery_window <= b.cwnd.max(above_bdp + 1200),
+                "{v:?} {start_phase:?} ecn={ecn}: recovery_window={} exceeded max(cwnd={}, prior_inflight={})",
+                b.recovery_window,
+                b.cwnd,
+                above_bdp + 1200
             );
             let rec_before = b.recovery_window;
             let cwnd_after_exit = b.cwnd;
@@ -659,6 +662,13 @@ fn round_end_probe_exit_preserves_recovery_across_prior_recovery_end() {
         b.on_end_acks(exit_at, above_bdp, false, None);
         assert_eq!(b.phase(), Down, "{v:?}");
         assert_eq!(b.recovery.unwrap().end_id, p3.get(), "{v:?}");
+        assert!(
+            b.recovery_window <= b.cwnd.max(above_bdp + 1200),
+            "{v:?}: stale pre-exit recovery_window={} exceeded max(cwnd={}, prior_inflight={})",
+            b.recovery_window,
+            b.cwnd,
+            above_bdp + 1200
+        );
 
         // Next ACK acknowledges p2 (> old end_id, <= p3); p3 loss afterwards
         // must still be suppressed.
@@ -673,6 +683,43 @@ fn round_end_probe_exit_preserves_recovery_across_prior_recovery_end() {
         assert_eq!(b.bounds.inflight_lo, u64::MAX, "{v:?}");
         assert_eq!(b.bounds.bw_lo, u64::MAX, "{v:?}");
         assert_eq!(b.bandwidth(), bw, "{v:?}");
+
+        // Case C: when prior_inflight is at or below the post-exit clamped cwnd,
+        // a single pre-exit probe loss immediately constrains window() below cwnd
+        // instead of burning through a stale pre-exit cwnd surplus.
+        let t = Instant::now();
+        let mut b = sender(v, t);
+        flight(&mut b, t, rtt, 10);
+        b.cwnd = 100 * b.mtu;
+        b.enter(t + rtt, Up);
+
+        let _p1 = b.on_packet_sent(t + rtt, 1200, 10, 0, false).unwrap();
+        b.on_congestion_event(
+            t + rtt + Duration::from_millis(1),
+            t + rtt,
+            false,
+            false,
+            1200,
+        );
+        let probe_sent = t + rtt + Duration::from_millis(5);
+        let p2 = b.on_packet_sent(probe_sent, 1200, 11, 1200, false).unwrap();
+        let _p3 = b.on_packet_sent(probe_sent, 1200, 12, 2400, false).unwrap();
+
+        let exit_at = t + 2 * rtt;
+        b.on_delivery(p2, probe_sent);
+        b.on_ack(exit_at, probe_sent, 1200, false, &RttEstimator::new(rtt));
+        b.on_end_acks(exit_at, 1200, false, None);
+        assert_eq!(b.recovery_window, b.cwnd, "{v:?}");
+        let post_exit_cwnd = b.cwnd;
+        assert!(post_exit_cwnd > b.floor(), "{v:?}");
+
+        b.on_congestion_event(exit_at, probe_sent, false, false, 1200);
+        assert_eq!(
+            b.window(),
+            post_exit_cwnd.saturating_sub(1200).max(b.floor()),
+            "{v:?}: packet conservation must immediately constrain window()"
+        );
+        assert!(b.window() < post_exit_cwnd, "{v:?}");
     }
 }
 

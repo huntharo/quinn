@@ -552,6 +552,11 @@ impl congestion::Controller for AuditedModelBbr {
                 after.recovery_window < u64::MAX,
                 "finish_round probe exit left recovery_window uninitialized: after={after:?}"
             );
+            let prior_inflight = in_flight.saturating_add(acked);
+            assert!(
+                after.recovery_window <= after.cwnd.max(prior_inflight),
+                "finish_round probe exit left recovery_window above max(cwnd, prior_inflight): prior_inflight={prior_inflight} before={before:?} after={after:?}"
+            );
             let prior_cleared = before
                 .recovery
                 .is_none_or(|(end_id, _, _)| acked_id > end_id);

@@ -413,6 +413,7 @@ impl ModelBbr {
                 self.bounds.inflight_hi = self.bounds.inflight_hi.min(safe);
                 if self.phase != Startup {
                     self.exit_probe_on_congestion(now);
+                    self.recovery_window = self.recovery_window.min(self.inflight_limit());
                 }
             } else if !probing && (round.lost > 0 || round.ce) && self.phase != ProbeRtt {
                 let baseline = self.bounds.inflight_lo.min(cwnd);
