@@ -16,6 +16,7 @@ pub(super) struct Pacer {
     capacity: u64,
     last_window: u64,
     last_mtu: u16,
+    last_rtt: Duration,
     rate_waiting: bool,
     draining_catch_up: bool,
     tokens: u64,
@@ -38,6 +39,7 @@ impl Pacer {
             capacity,
             last_window: window,
             last_mtu: mtu,
+            last_rtt: smoothed_rtt,
             rate_waiting: false,
             draining_catch_up: false,
             tokens: capacity,
@@ -163,13 +165,14 @@ impl Pacer {
         self.rate_waiting = false;
         self.draining_catch_up = false;
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
-        if window != self.last_window || mtu != self.last_mtu {
+        if window != self.last_window || mtu != self.last_mtu || smoothed_rtt != self.last_rtt {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 
             // Clamp the tokens
             self.tokens = self.capacity.min(self.tokens);
             self.last_window = window;
             self.last_mtu = mtu;
+            self.last_rtt = smoothed_rtt;
         }
 
         // if we can already send a packet, there is no need for delay
@@ -480,6 +483,71 @@ mod tests {
         // Should be able to send after a while
         let now = old_instant + expected_delay / 2;
         assert_eq!(pacer.delay(rtt, 500, mtu, window, now), None);
+    }
+
+    #[test]
+    fn delay_burst_wakeups_stay_bounded_when_rtt_drops() {
+        // Scaling audit across n, 2n, 4n MTUs: after RTT drops from 333ms initial_rtt
+        // to 1ms with unchanged cwnd and mtu, capacity must expand to match 1ms RTT so
+        // sending a full burst takes O(1) pacing wakeups rather than O(n).
+        let mtu = 1200u16;
+        let initial_rtt = Duration::from_millis(333);
+        let low_rtt = Duration::from_millis(1);
+        for packets in [10u64, 20, 40] {
+            let window = packets * u64::from(mtu);
+            let t0 = Instant::now();
+            let mut pacer = Pacer::new(initial_rtt, window, mtu, None, t0);
+            // Spend the single initial packet allowed under 333ms RTT.
+            assert_eq!(pacer.delay(initial_rtt, mtu.into(), mtu, window, t0), None);
+            pacer.on_transmit(mtu);
+
+            // One RTT (1ms) later, RTT estimate updates to 1ms while window is unchanged.
+            let mut now = t0 + low_rtt;
+            let mut wakeups = 0u64;
+            for _ in 0..packets {
+                if let Some(next) = pacer.delay(low_rtt, mtu.into(), mtu, window, now) {
+                    wakeups += 1;
+                    now = next;
+                    assert_eq!(pacer.delay(low_rtt, mtu.into(), mtu, window, now), None);
+                }
+                pacer.on_transmit(mtu);
+            }
+            assert!(
+                wakeups <= 1,
+                "expected O(1) pacing wakeups for {packets} packets after RTT drop, got {wakeups}"
+            );
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    proptest::proptest! {
+        #[test]
+        fn delay_capacity_matches_oracle_across_rtt_changes(
+            steps in proptest::collection::vec(
+                (
+                    1u64..=500_000, // smoothed_rtt micros
+                    0usize..3,      // window choice (biased for equal-window RTT changes)
+                    0usize..2,      // mtu choice (biased for equal-mtu RTT changes)
+                    0u64..=50_000,  // dt micros
+                ),
+                1..60
+            )
+        ) {
+            const WINDOWS: [u64; 3] = [12_000, 48_000, 120_000];
+            const MTUS: [u16; 2] = [1200, 1452];
+            let mut now = Instant::now();
+            let mut pacer = Pacer::new(Duration::from_millis(333), WINDOWS[0], MTUS[0], None, now);
+            for (rtt_us, w_idx, m_idx, dt_us) in steps {
+                now += Duration::from_micros(dt_us);
+                let rtt = Duration::from_micros(rtt_us);
+                let window = WINDOWS[w_idx];
+                let mtu = MTUS[m_idx];
+                let _ = pacer.delay(rtt, u64::from(mtu), mtu, window, now);
+                let expected = optimal_capacity(rtt, window, mtu);
+                proptest::prop_assert_eq!(pacer.capacity, expected);
+                proptest::prop_assert!(pacer.tokens <= pacer.capacity);
+            }
+        }
     }
 }
 

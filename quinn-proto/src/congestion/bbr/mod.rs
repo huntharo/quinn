@@ -230,8 +230,7 @@ impl Bbr {
         }
     }
 
-    // Consume the shortest positive sample in this ACK batch. The connection
-    // updates its path RTT estimator only after calling on_end_acks.
+    // Consume the shortest positive sample in this ACK batch.
     fn update_min_rtt(&mut self, now: Instant, app_limited: bool) -> bool {
         let Some(sent) = self.latest_acked_send_time.take() else {
             return false;
