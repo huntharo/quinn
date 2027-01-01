@@ -434,6 +434,49 @@ mod tests {
     }
 
     #[test]
+    fn bounded_prefix_scan_ignores_unacked_ack_only_tail() {
+        // Scaling audit: Careful Resume checks whether any ack-eliciting packet <= largest
+        // remains unacknowledged. Bounding the scan to ..=largest stays O(1) as the unacked
+        // ACK-only tail grows (128, 256, 512, 1000).
+        for tail in [128u64, 256, 512, 1000] {
+            let mut packets = SentPackets::default();
+            let largest = 10;
+            // Two unacked packets just below largest (within packet_threshold = 3).
+            let mut p8 = packet(1200);
+            p8.ack_eliciting = true;
+            packets.insert(8, p8);
+            packets.insert(9, packet(0));
+            for pn in (largest + 1)..=(largest + tail) {
+                packets.insert(pn, packet(0));
+            }
+            let unbounded_visits = packets.range(..).count();
+            let bounded_visits = packets.range(..=largest).count();
+            assert_eq!(unbounded_visits, 2 + tail as usize);
+            assert!(
+                bounded_visits <= 2,
+                "tail={tail}: bounded scan visited {bounded_visits} entries"
+            );
+            assert_eq!(
+                packets
+                    .range(..=largest)
+                    .find(|(_, p)| p.ack_eliciting)
+                    .map(|(pn, _)| pn),
+                Some(8)
+            );
+            // Once pn 8 is removed, bounded scan still visits O(1) entries instead of the full tail.
+            packets.remove(8);
+            assert_eq!(packets.range(..=largest).count(), 1);
+            assert_eq!(
+                packets
+                    .range(..=largest)
+                    .find(|(_, p)| p.ack_eliciting)
+                    .map(|(pn, _)| pn),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn ack_ranges_clip_both_ends_of_a_dense_suffix() {
         let mut map = SentPackets::default();
         map.insert(5, packet(0));

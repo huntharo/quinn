@@ -6332,3 +6332,273 @@ fn bbr_resume_over_simulated_path() {
         assert_eq!(pair.server_conn_mut(server).stats().path.lost_packets, 0);
     }
 }
+
+#[test]
+fn bbr_resume_deterministic_simulation() {
+    use congestion::{Bbr, BbrConfig, BbrResume, Controller, ResumeOutcome, ResumePhase};
+    use rand::{RngExt, SeedableRng};
+    use rand_pcg::Pcg32;
+
+    #[derive(Clone, Copy, Debug)]
+    enum FaultMode {
+        /// Clean continuous transfer with jump <= 2 * entry_flight.
+        ModerateJumpClean,
+        /// Reordered delivery plus single packet drop during Unvalidated.
+        ReorderAndDropInUnvalidated,
+        /// MTU discovery enabled with ECN congestion during Unvalidated.
+        MtudAndEcnInUnvalidated,
+        /// Local address change during SafeRetreat after loss.
+        LocalAddressChangeInSafeRetreat,
+        /// Path MTU black hole dropping packets > 1200 during Unvalidated.
+        BlackHoleInUnvalidated,
+    }
+
+    let cases = [
+        (FaultMode::ModerateJumpClean, 64_000u64, 101u64),
+        (FaultMode::ReorderAndDropInUnvalidated, 240_000u64, 202u64),
+        (FaultMode::MtudAndEcnInUnvalidated, 240_000u64, 303u64),
+        (
+            FaultMode::LocalAddressChangeInSafeRetreat,
+            240_000u64,
+            404u64,
+        ),
+        (FaultMode::BlackHoleInUnvalidated, 240_000u64, 505u64),
+    ];
+
+    for (mode, saved_bytes, seed) in cases {
+        let mut rng = Pcg32::seed_from_u64(seed);
+        let mut config = server_config();
+        let mut bbr = BbrConfig::default();
+        bbr.test_seed = Some(seed);
+        bbr.initial_window(12_000).careful_resume(BbrResume::new(
+            Ipv6Addr::LOCALHOST.into(),
+            Duration::from_millis(80),
+            saved_bytes,
+            Instant::now(),
+        ));
+        let mut transport = TransportConfig::default();
+        transport
+            .deterministic_packet_numbers(true)
+            .congestion_controller_factory(Arc::new(bbr));
+        if !matches!(
+            mode,
+            FaultMode::MtudAndEcnInUnvalidated | FaultMode::BlackHoleInUnvalidated
+        ) {
+            transport.mtu_discovery_config(None);
+        }
+        if matches!(mode, FaultMode::BlackHoleInUnvalidated) {
+            transport.initial_mtu(1452).min_mtu(1200);
+        }
+        config.transport_config(Arc::new(transport));
+
+        let mut client_cfg = client_config();
+        let mut client_transport = TransportConfig::default();
+        client_transport
+            .deterministic_packet_numbers(true)
+            .stream_receive_window((4u32 << 20).into());
+        if !matches!(mode, FaultMode::MtudAndEcnInUnvalidated) {
+            client_transport.mtu_discovery_config(None);
+        }
+        client_cfg.transport_config(Arc::new(client_transport));
+
+        let mut pair = Pair::new(Default::default(), config);
+        pair.latency = Duration::from_millis(40);
+        let (client, server) = pair.connect_with(client_cfg);
+
+        let stream = pair.server_streams(server).open(Dir::Uni).unwrap();
+        let payload = vec![0x5a; 256 * 1024];
+        assert_eq!(
+            pair.server_send(server, stream).write(&payload).unwrap(),
+            payload.len()
+        );
+        pair.server_send(server, stream).finish().unwrap();
+
+        let mut saw_unvalidated = false;
+        let mut saw_safe_retreat = false;
+        let mut dropped_probe = false;
+        let mut migrated = false;
+        let mut received = 0usize;
+        let mut stream_finished = false;
+        let mut prev_phase = None;
+        let mut prev_window = 0u64;
+        let deadline = pair.time + Duration::from_secs(20);
+        let mut steps = 0usize;
+
+        while steps < 50_000 {
+            steps += 1;
+            assert!(
+                pair.time < deadline,
+                "simulation timed out for {mode:?} (seed={seed})"
+            );
+
+            pair.client.drive(pair.time, pair.server.addr);
+            for (packet, buffer) in pair.client.outbound.drain(..) {
+                if packet.destination == pair.server.addr {
+                    let jitter = if matches!(mode, FaultMode::ReorderAndDropInUnvalidated) {
+                        Duration::from_millis(rng.random_range(0..=4))
+                    } else {
+                        Duration::ZERO
+                    };
+                    pair.server.inbound.push_back((
+                        pair.time + pair.latency + jitter,
+                        packet.ecn,
+                        buffer.as_ref().into(),
+                    ));
+                }
+            }
+
+            pair.server.drive(pair.time, pair.client.addr);
+            let server_phase = pair
+                .server_conn_mut(server)
+                .congestion_state()
+                .clone_box()
+                .into_any()
+                .downcast::<Bbr>()
+                .unwrap()
+                .resume_phase();
+            for (packet, buffer) in pair.server.outbound.drain(..) {
+                if packet.destination != pair.client.addr {
+                    continue;
+                }
+                if matches!(mode, FaultMode::BlackHoleInUnvalidated)
+                    && saw_unvalidated
+                    && buffer.len() > 1200
+                {
+                    continue;
+                }
+                if matches!(
+                    mode,
+                    FaultMode::ReorderAndDropInUnvalidated
+                        | FaultMode::LocalAddressChangeInSafeRetreat
+                ) && server_phase == Some(ResumePhase::Unvalidated)
+                    && !dropped_probe
+                {
+                    dropped_probe = true;
+                    continue;
+                }
+                let jitter = if matches!(mode, FaultMode::ReorderAndDropInUnvalidated) {
+                    Duration::from_millis(rng.random_range(0..=6))
+                } else {
+                    Duration::ZERO
+                };
+                let mark_ecn = matches!(mode, FaultMode::MtudAndEcnInUnvalidated)
+                    && server_phase == Some(ResumePhase::Unvalidated);
+                let ecn = match (packet.ecn, mark_ecn) {
+                    (Some(_), true) => Some(EcnCodepoint::Ce),
+                    (ecn, _) => ecn,
+                };
+                pair.client.inbound.push_back((
+                    pair.time + pair.latency + jitter,
+                    ecn,
+                    buffer.as_ref().into(),
+                ));
+            }
+            // Keep inbound queues ordered by delivery time when jitter reorders packets.
+            pair.client
+                .inbound
+                .make_contiguous()
+                .sort_by_key(|(at, _, _)| *at);
+            pair.server
+                .inbound
+                .make_contiguous()
+                .sort_by_key(|(at, _, _)| *at);
+
+            let state = pair
+                .server_conn_mut(server)
+                .congestion_state()
+                .clone_box()
+                .into_any()
+                .downcast::<Bbr>()
+                .unwrap();
+            let phase = state.resume_phase();
+            let window = state.window();
+            if phase == Some(ResumePhase::Unvalidated) {
+                saw_unvalidated = true;
+            }
+            if phase == Some(ResumePhase::SafeRetreat) {
+                saw_safe_retreat = true;
+            }
+            if prev_phase == Some(ResumePhase::SafeRetreat)
+                && phase == Some(ResumePhase::SafeRetreat)
+            {
+                assert!(
+                    window <= prev_window,
+                    "{mode:?}: SafeRetreat cwnd grew from {prev_window} to {window}"
+                );
+            }
+            if prev_phase == Some(ResumePhase::Normal) {
+                assert_eq!(phase, Some(ResumePhase::Normal), "{mode:?}: resumed twice");
+            }
+            if matches!(mode, FaultMode::LocalAddressChangeInSafeRetreat)
+                && phase == Some(ResumePhase::SafeRetreat)
+                && !migrated
+            {
+                migrated = true;
+                pair.server_conn_mut(server).local_address_changed();
+            }
+            prev_phase = phase;
+            prev_window = window;
+
+            // Drain client receive buffer so flow control never stalls the transfer.
+            if !stream_finished && let Ok(mut chunks) = pair.client_recv(client, stream).read(true)
+            {
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chunk)) => received += chunk.bytes.len(),
+                        Ok(None) => {
+                            stream_finished = true;
+                            break;
+                        }
+                        Err(ReadError::Blocked) => break,
+                        Err(e) => panic!("{mode:?}: unexpected read error {e:?}"),
+                    }
+                }
+            }
+
+            if pair.client.inbound.is_empty()
+                && pair.server.inbound.is_empty()
+                && pair.client_conn_mut(client).is_idle()
+                && pair.server_conn_mut(server).is_idle()
+            {
+                break;
+            }
+            let next = match (pair.client.next_wakeup(), pair.server.next_wakeup()) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => break,
+            };
+            pair.time = pair.time.max(next);
+        }
+
+        assert!(steps < 50_000, "{mode:?}: hit step limit (possible spin)");
+        assert!(saw_unvalidated, "{mode:?}: never entered Unvalidated");
+        // Verify full payload reached the client.
+        assert!(stream_finished, "{mode:?}: stream did not finish cleanly");
+        assert_eq!(received, payload.len(), "{mode:?}: byte count mismatch");
+        let state = pair
+            .server_conn_mut(server)
+            .congestion_state()
+            .clone_box()
+            .into_any()
+            .downcast::<Bbr>()
+            .unwrap();
+        match mode {
+            FaultMode::ModerateJumpClean => {
+                assert_eq!(state.resume_phase(), Some(ResumePhase::Normal));
+                assert_eq!(state.resume_outcome(), Some(ResumeOutcome::Validated));
+            }
+            FaultMode::ReorderAndDropInUnvalidated
+            | FaultMode::MtudAndEcnInUnvalidated
+            | FaultMode::BlackHoleInUnvalidated => {
+                assert!(saw_safe_retreat, "{mode:?}: never entered SafeRetreat");
+                assert_eq!(state.resume_phase(), Some(ResumePhase::Normal));
+                assert_eq!(state.resume_outcome(), Some(ResumeOutcome::Retreated));
+            }
+            FaultMode::LocalAddressChangeInSafeRetreat => {
+                assert!(saw_safe_retreat, "{mode:?}: never entered SafeRetreat");
+                assert!(migrated);
+                assert_eq!(state.resume_phase(), None);
+            }
+        }
+    }
+}
